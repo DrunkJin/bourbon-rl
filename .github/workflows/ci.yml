@@ -16,8 +16,8 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: rustup toolchain install stable --profile minimal && rustup default stable
@@ -39,14 +39,16 @@ jobs:
   wheels:
     needs: test
     strategy:
+      fail-fast: false
       matrix:
+        # Ubuntu 24.04 still has Python 3.9, the oldest that the wheels support.
         include:
-          - { os: ubuntu-latest, image: quay.io/pypa/manylinux_2_28_x86_64 }
+          - { os: ubuntu-24.04, image: quay.io/pypa/manylinux_2_28_x86_64 }
           - { os: ubuntu-24.04-arm, image: quay.io/pypa/manylinux_2_28_aarch64 }
           - { os: macos-latest }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build in an old Linux image, so the wheel runs on most distributions
         if: matrix.image
         run: |
@@ -55,7 +57,7 @@ jobs:
             . "$HOME/.cargo/env"
             /opt/python/cp312-cp312/bin/pip wheel --no-deps -w raw ./python
             auditwheel repair raw/*.whl -w dist'
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.9"
       - if: runner.os == 'macOS'
