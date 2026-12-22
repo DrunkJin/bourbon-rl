@@ -22,6 +22,8 @@ run.show()                                              # watch the result
 One package with nothing else to set up: the physics engine, neural networks, PPO, renderer, and
 video encoder are written from scratch in Rust. It needs no GPU, and can use one.
 
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DrunkJin/bourbon-rl/blob/main/examples/colab.ipynb) Train your first policy in the browser, with nothing to install.
+
 ## Install
 
 For Linux (x86-64 and ARM) and Macs with Apple chips, with Python 3.9 or newer:

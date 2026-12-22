@@ -47,11 +47,20 @@ def _drop(world, seconds):
     return recorder
 
 
+class Page(str):
+    """HTML that a notebook shows as a picture."""
+
+    def _repr_html_(self):
+        return str(self)
+
+    def __repr__(self):
+        return "<3D replay>"
+
+
 def _inline(recorder: Recorder):
-    from IPython.display import HTML
     with tempfile.TemporaryDirectory() as d:
         page = Path(recorder.save(Path(d) / "a.html")).read_text(encoding="utf-8")
-    return HTML(f'<iframe srcdoc="{html.escape(page)}" width="100%" height="420" '
+    return Page(f'<iframe srcdoc="{html.escape(page)}" width="100%" height="420" '
                 'style="border:0"></iframe>')
 
 

@@ -20,6 +20,8 @@ run = bb.train("cartpole", preset="quick", live=True)   # 학습 과정이 브�
 run.show()                                              # 학습된 결과 보기
 ```
 
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DrunkJin/bourbon-rl/blob/main/examples/colab.ipynb) 설치 없이 브라우저에서 첫 학습을 해볼 수 있습니다.
+
 ## 설치
 
 Linux(x86-64, ARM)와 Apple 칩 Mac에서 됩니다. Python 3.9 이상이 필요합니다.
