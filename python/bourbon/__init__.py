@@ -14,7 +14,7 @@ from .gym import to_gym
 from .show import show
 from .train import Learner, Live, Policies, Policy, Run, evaluate, record, train
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = ["Body", "Env", "Error", "Learner", "Live", "Policies", "Policy", "Recorder", "Role", "Run", "Sim",
            "check", "euler", "evaluate", "gpu_name", "load_urdf", "make", "quadruped", "record", "show",
            "task",
