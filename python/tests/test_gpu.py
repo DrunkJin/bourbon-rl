@@ -232,11 +232,11 @@ def test_what_the_gpu_cannot_do_is_said():
     dict(choices=(3, 2, 5), hidden=(64, 64)),
 ])
 def test_learning_gives_the_same_policy(sizes, tmp_path):
-    def learn(device, resume=None):
+    def learn(device, clip, resume=None):
         rng = np.random.default_rng(0)
         # Minibatches of 9100 steps: longer than one piece of the GPU's, and no multiple of it.
         n, last = (2800, 13), None
-        l = bb.Learner(7, num_envs=n[0], horizon=n[1], device=device, **sizes)
+        l = bb.Learner(7, num_envs=n[0], horizon=n[1], device=device, clip=clip, **sizes)
         if resume:
             l.resume(resume)
         for _ in range(2):
@@ -246,18 +246,23 @@ def test_learning_gives_the_same_policy(sizes, tmp_path):
                 l.record(obs[:, 0] + rng.normal(size=n[0]), rng.random(n[0]) < .02, np.zeros(n[0]))
             last = l.update(obs)
         l.save(tmp_path / f"{device}.policy")
-        return last, l
+        return last, l.policy()(np.random.default_rng(1).normal(size=(500, 7)))
 
-    (a, la), (b, lb) = learn("cpu"), learn("gpu")
-    assert abs(a["kl"] - b["kl"]) < .02 * a["kl"]
-    obs = np.random.default_rng(1).normal(size=(500, 7))
-    x, y = la.policy()(obs), lb.policy()(obs)
-    if "choices" in sizes:
-        assert (x != y).mean() < .01
-    else:
-        assert np.abs(x - y).max() < .02 * np.abs(x).max()
+    def apart(x, y):
+        return (x != y).mean() if "choices" in sizes else np.sqrt(((x - y) ** 2).mean() / (x ** 2).mean())
+
+    # Practically without clipping, only rounding differs.
+    (a, x), (b, y) = learn("cpu", .999), learn("gpu", .999)
+    assert abs(a["kl"] - b["kl"]) < .01 * a["kl"]
+    assert apart(x, y) < .005
+    # With it, one sample at the edge that is cut on one device only already moves the policy by
+    # some percent. It must stay much closer to the other device than to learning without clipping.
+    (a, cut), (b, y) = learn("cpu", .05), learn("gpu", .05)
+    assert abs(a["kl"] - b["kl"]) < .1 * a["kl"]
+    print("apart", apart(cut, y), "clipping changes", apart(cut, x))
+    assert apart(cut, y) < .4 * apart(cut, x)
     # A checkpoint moves between devices.
-    c, _ = learn("cpu", tmp_path / "gpu.policy")
+    c, _ = learn("cpu", .2, tmp_path / "gpu.policy")
     assert c["iteration"] == 4 and np.isfinite(c["kl"])
 
 

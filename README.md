@@ -234,11 +234,13 @@ Seconds per training iteration of a four-legged robot (24 steps per environment,
 - With few environments, keep the physics on the CPU: `bb.train(bb.make(Walk, 1024), device="gpu")`.
 - Your task code (`observe`, `reward`, ...) stays on the CPU.
 - Numbers have single precision, and hard impacts are solved with fewer passes than on the CPU.
-  Learning gives the same policy as on the CPU, up to rounding.
+  Learning takes the same steps as on the CPU. Rounding can
+  still move a policy by some percent: PPO cuts off samples at a sharp edge, and one may fall on the other side.
 - It runs `@bourbon.task` classes with everything they can do, except `integrator="rk4"`. Built-in tasks
   run on the CPU.
 - **Tested on an Apple M1 only.** The CUDA kernels pass the same tests when compiled for the CPU, but have
-  not run on an NVIDIA chip yet, and neither have Vulkan and Direct3D 12. There is no comparison with
+  not run on an NVIDIA chip yet. Vulkan and Direct3D 12 pass the same tests on drivers that imitate a chip on the
+  processor, but have not run on a real one. There is no comparison with
   other GPU simulators yet.
 
 ## Accuracy
@@ -257,7 +259,8 @@ comparison favors bourbon. Method, all results, and limits: [docs/accuracy.md](d
 
 ## Limits
 
-- Tested on Apple M1 macOS. CI runs the tests on Linux (x86-64 and ARM) and macOS, without a GPU there. Windows is untested.
+- Tested on Apple M1 macOS. CI runs the tests on Windows (x86-64), Linux (x86-64 and ARM), and macOS, on
+  machines without a GPU.
 - No mesh collision, closed joint loops, soft bodies, or learning from camera images.
 - PPO is the only algorithm. One policy uses either continuous actions or choices, not both.
 - All players of a world finish an episode together, and always face the newest opponent.
