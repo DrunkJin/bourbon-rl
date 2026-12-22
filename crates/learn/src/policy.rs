@@ -198,6 +198,11 @@ impl Policy {
         write_file(path, &self.to_bytes())
     }
 
+    /// Write an ONNX model for other programs; see `onnx.rs`.
+    pub fn export(&self, path: &Path) -> io::Result<()> {
+        write_file(path, &crate::onnx::write(self))
+    }
+
     pub fn load(path: &Path) -> io::Result<Policy> {
         Ok(load(path)?.0)
     }

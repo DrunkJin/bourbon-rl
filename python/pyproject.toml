@@ -9,6 +9,19 @@ description = "Easy 3D and 2D reinforcement learning simulator: physics, trainin
 license = { text = "MIT OR Apache-2.0" }
 requires-python = ">=3.9"
 dependencies = ["numpy>=1.22"]
+dynamic = ["readme"]
+keywords = ["reinforcement learning", "simulator", "physics", "robotics", "ppo", "gpu"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Education",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 
 [project.optional-dependencies]
 # The run-time compiler that device="gpu" needs to use CUDA; everything else is in the driver.

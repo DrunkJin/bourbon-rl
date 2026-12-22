@@ -151,6 +151,8 @@ int rl_learner_policy(const rl_learner *, rl_policy **out);
 void rl_learner_free(rl_learner *);
 
 int rl_policy_load(const char *path, rl_policy **out);
+/* Write an ONNX model: input "obs", output "action", both with one row per observation. */
+int rl_policy_export(const rl_policy *, const char *path);
 int rl_policy_size(const rl_policy *, size_t *obs_dim, size_t *act_dim);
 int rl_policy_act(const rl_policy *, size_t count, const float *obs, size_t obs_len,
                   float *actions, size_t actions_len);

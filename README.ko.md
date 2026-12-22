@@ -22,10 +22,10 @@ run.show()                                              # 학습된 결과 보�
 
 ## 설치
 
-아직 PyPI에 올리지 않았습니다. [Rust](https://rustup.rs)와 Python 3.9 이상이 필요합니다.
+Linux(x86-64, ARM)와 Apple 칩 Mac에서 됩니다. Python 3.9 이상이 필요합니다.
 
 ```sh
-pip install ./python
+pip install bourbon-rl
 bourbon new my_task.py && python my_task.py      # 작동하는 예제 파일로 시작
 bourbon new game.py --example pong               # 아래 예제 중 하나로 시작
 ```
@@ -143,6 +143,9 @@ clang++ -std=c++17 examples/train.cpp -Icrates/capi/include \
 
 C 함수를 부를 수 있는 언어라면 같은 라이브러리를 쓸 수 있습니다.
 
+학습한 정책은 `run.policy.export("walk.onnx")`나 `bourbon export runs/biped --out walk.onnx`로 ONNX 파일로 내보내
+게임 엔진, 브라우저, 로봇에서 쓸 수 있습니다. 관측 정규화까지 들어 있어 `obs`를 넣으면 `action`이 나옵니다.
+
 ## Rust 명령줄 도구
 
 `cargo run --release -- list | train | view | replay | video | eval | bench`. `view`는 GPU 창을 엽니다.
@@ -157,7 +160,7 @@ Apple M1에서 장면마다 256개를 동시에 계산한 초당 물리 스텝�
 | 땅 위의 네 발 로봇 | 142,000 | 139,000 | 627,000 | 651,000 |
 | 상자 5개 탑 | 116,000 | **147,000** | 552,000 | **709,000** |
 
-설치 크기는 numpy를 빼고 1.7 MB(MuJoCo 43.5 MB), 시작부터 첫 스텝까지는 0.02초(MuJoCo 0.06초)입니다.
+설치 크기는 numpy를 빼고 7.2 MB(GPU 부분을 빼면 1.8 MB, MuJoCo 43.5 MB), 시작부터 첫 스텝까지는 0.02초(MuJoCo 0.06초)입니다.
 여러 물체가 서로 맞닿아 쌓인 장면은 아직 MuJoCo가 빠릅니다. 상자 5개 탑은 약 1.3배, 10개 탑은 약 2배입니다.
 직접 재려면 `PYTHONPATH=python python benchmarks/speed.py --mujoco`를 실행하세요.
 
@@ -167,13 +170,13 @@ Apple M1에서 장면마다 256개를 동시에 계산한 초당 물리 스텝�
 bb.train(Walk, num_envs=8192, device="gpu")     # make, evaluate, to_gym, bb.Sim에서도 됩니다
 ```
 
-물리 계산과 학습을 모두 GPU에서 합니다. `BOURBON_GPU=1 pip install ./python`으로 설치하며 5 MB가 늘어납니다.
+물리 계산과 학습을 모두 GPU에서 합니다.
 어떤 칩을 어떻게 쓰는지는 `bb.gpu_name()`이 알려줍니다.
 
 | 칩 | 실행 방식 |
 |---|---|
 | Apple | Metal |
-| NVIDIA | `pip install "./python[cuda]"`나 CUDA 툴킷이 있으면 CUDA, 없으면 Vulkan이나 Direct3D 12 |
+| NVIDIA | `pip install "bourbon-rl[cuda]"`나 CUDA 툴킷이 있으면 CUDA, 없으면 Vulkan이나 Direct3D 12 |
 | AMD, Intel | Vulkan이나 Direct3D 12 |
 
 같은 M1에서 16,384개를 동시에 계산한 초당 물리 스텝입니다.
@@ -217,12 +220,16 @@ MuJoCo는 접촉을 일부러 부드럽게 다루므로 단단한 물체를 정�
 
 ## 한계
 
-- 실제로 실행해 시험한 환경은 Apple M1 macOS입니다. Linux(x86_64, aarch64)는 컴파일만 확인했고 실행 시험은 CI에 준비되어 있습니다. Windows는 확인하지 않았습니다.
+- Apple M1에서 시험했고, CI가 Linux(x86-64, ARM)와 macOS에서도 시험을 돌립니다. CI에는 GPU가 없습니다. Windows는 확인하지 않았습니다.
 - 같은 시드라도 CPU 종류가 다르면 학습 결과가 조금 달라집니다.
 - 메시 충돌, 닫힌 고리 관절, 유연체, 카메라 영상 관측은 지원하지 않습니다.
 - 학습 알고리즘은 PPO 하나입니다. 한 과제에서 연속값 행동과 선택 행동을 섞을 수 없습니다.
 - 여러 에이전트의 한 판은 모두 함께 끝납니다. 상대는 항상 최신 정책이며, 과거 정책과 섞어 겨루는 기능은 아직 없습니다.
 - MP4는 H.264 형식입니다. 나라와 용도에 따라 특허 사용 조건이 적용될 수 있습니다. HTML 리플레이에는 해당하지 않습니다.
+
+## 소스에서 설치
+
+[Rust](https://rustup.rs)를 설치하고 `pip install ./python`을 실행합니다. `BOURBON_GPU=0` 환경 변수를 주면 GPU 부분을 뺍니다.
 
 ## 테스트
 

@@ -1,4 +1,4 @@
-"""Command line: bourbon new | list | show | check | train | record"""
+"""Command line: bourbon new | list | show | check | train | record | export"""
 import argparse
 import importlib.util
 import sys
@@ -69,6 +69,9 @@ def main(argv=None):
     r.add_argument("policy", help="policy file or run folder")
     r.add_argument("--out", default="replay.html", help=".html or .mp4")
     r.add_argument("--seconds", type=float, default=10)
+    x = sub.add_parser("export", help="save a policy as ONNX, for other programs")
+    x.add_argument("policy", help="policy file or run folder")
+    x.add_argument("--out", default="policy.onnx")
     c = sub.add_parser("check", help="look for mistakes in a task")
     c.add_argument("task")
     a = vars(p.parse_args(argv))
@@ -90,6 +93,8 @@ def main(argv=None):
             bb.train(find(a.pop("task")), **a)
         elif command == "record":
             print("saved", bb.record(find(a["task"]), a["policy"], a["out"], a["seconds"]))
+        elif command == "export":
+            print("saved", bb.Policy.load(a["policy"]).export(a["out"]))
         else:
             return int(any(level == "error" for level, _ in bb.check(find(a["task"]))))
     except (bb.Error, ValueError, TypeError, OSError) as e:

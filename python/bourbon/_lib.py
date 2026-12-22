@@ -23,7 +23,7 @@ def _find(name="bourbon_core", variable="BOURBON_LIBRARY"):
         if p.is_file():
             return p
     if "gpu" in name:
-        raise Error(f"{name} not found; install with BOURBON_GPU=1 in the environment, "
+        raise Error(f"{name} not found; install without BOURBON_GPU=0, "
                     "or build it with `cargo build --release -p bourbon-gpu`")
     raise ImportError(f"{name} not found; build it with `cargo build --release`")
 
@@ -92,6 +92,7 @@ _SIGNATURES = {
     "rl_learner_resume": [_P, _T],
     "rl_learner_policy": [_P, _P],
     "rl_policy_load": [_T, _P],
+    "rl_policy_export": [_P, _T],
     "rl_policy_size": [_P, _P, _P],
     "rl_policy_act": [_P, _S, _P, _S, _P, _S],
     "rl_train": [_T, _P, Report, _P, _P, _S],

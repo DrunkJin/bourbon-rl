@@ -125,6 +125,12 @@ class Policy:
             path = path / "latest.policy"
         return Policy(Handle("policy", lib.rl_policy_load, encode(path)))
 
+    def export(self, path):
+        """Write an ONNX model for game engines, browsers, or robots. It maps "obs" (n, obs_dim) to
+        "action" (n, act_dim), the same as calling this policy. Returns the path."""
+        lib.rl_policy_export(self._h, encode(path))
+        return Path(path)
+
     def __call__(self, obs):
         o = np.ascontiguousarray(obs, np.float32)
         rows = o.reshape(-1, self.obs_dim) if o.ndim == 1 else o

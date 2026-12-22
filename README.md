@@ -24,10 +24,10 @@ video encoder are written from scratch in Rust. It needs no GPU, and can use one
 
 ## Install
 
-Not on PyPI yet. You need [Rust](https://rustup.rs) and Python 3.9 or newer.
+For Linux (x86-64 and ARM) and Macs with Apple chips, with Python 3.9 or newer:
 
 ```sh
-pip install ./python
+pip install bourbon-rl
 bourbon new my_task.py && python my_task.py      # start from a small working task
 bourbon new game.py --example pong               # or from any example below
 ```
@@ -159,6 +159,8 @@ newest. Any saved policy can be recorded later: `bourbon record biped runs/biped
 - **Gymnasium**: `bb.to_gym(Balance)` or, vectorized, `bb.to_gym(Balance, 64)`.
 - **Your own loop**: `bb.Learner(obs_dim, act_dim)` or `bb.Learner(obs_dim, choices=(3,))` is PPO alone.
   `help(bb.Learner)` shows the loop and every array shape.
+- **Game engines, browsers, robots**: `run.policy.export("walk.onnx")`, or `bourbon export runs/biped --out walk.onnx`,
+  writes an ONNX model. It maps `obs` to `action` as `run.policy(obs)` does, normalization included.
 - **C and C++**: [bourbon.h](crates/capi/include/bourbon.h) and [bourbon.hpp](crates/capi/include/bourbon.hpp).
 
 ```sh
@@ -179,7 +181,7 @@ Physics steps per second on an Apple M1, 256 copies of each scene, 4 ms time ste
 
 | | bourbon | MuJoCo |
 |---|---|---|
-| Installed size, without numpy | 1.7 MB | 43.5 MB |
+| Installed size, without numpy | 7.2 MB (1.8 MB without the GPU part) | 43.5 MB |
 | Start of Python to first step, without Python and numpy | 0.02 s | 0.06 s |
 
 MuJoCo is still faster on piles of touching objects: about 1.3 times for the tower of five, and
@@ -191,13 +193,13 @@ twice for a tower of ten. Measure it yourself: `PYTHONPATH=python python benchma
 bb.train(Walk, num_envs=8192, device="gpu")     # also in make, evaluate, to_gym, and bb.Sim
 ```
 
-Physics and learning then run on the graphics chip. Install it with `BOURBON_GPU=1 pip install ./python`;
-it adds 5 MB. `bb.gpu_name()` tells which chip is used and how:
+Physics and learning then run on the graphics chip.
+`bb.gpu_name()` tells which chip is used and how:
 
 | Chip | Runs through |
 |---|---|
 | Apple | Metal |
-| NVIDIA | CUDA, when `pip install "./python[cuda]"` or the CUDA toolkit is there; otherwise Vulkan or Direct3D 12 |
+| NVIDIA | CUDA, when `pip install "bourbon-rl[cuda]"` or the CUDA toolkit is there; otherwise Vulkan or Direct3D 12 |
 | AMD, Intel | Vulkan or Direct3D 12 |
 
 Physics steps per second on the same M1, 16,384 copies:
@@ -242,11 +244,15 @@ comparison favors bourbon. Method, all results, and limits: [docs/accuracy.md](d
 
 ## Limits
 
-- Tested on Apple M1 macOS. Linux compiles, and tests are set up in CI but have not run yet. Windows is untested.
+- Tested on Apple M1 macOS. CI runs the tests on Linux (x86-64 and ARM) and macOS, without a GPU there. Windows is untested.
 - No mesh collision, closed joint loops, soft bodies, or learning from camera images.
 - PPO is the only algorithm. One policy uses either continuous actions or choices, not both.
 - All players of a world finish an episode together, and always face the newest opponent.
 - MP4 files use H.264, which may need a patent license depending on country and use. 3D replays do not.
+
+## From source
+
+With [Rust](https://rustup.rs): `pip install ./python`. `BOURBON_GPU=0` in the environment leaves out the GPU part.
 
 ## Tests
 

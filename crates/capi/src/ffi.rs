@@ -913,6 +913,15 @@ pub unsafe extern "C" fn rl_policy_load(path: *const c_char, out: *mut *mut Poli
     })
 }
 
+/// Write an ONNX model: input "obs", output "action", both with one row per observation.
+#[no_mangle]
+pub unsafe extern "C" fn rl_policy_export(p: *const Policy, path: *const c_char) -> c_int {
+    guard(|| {
+        let path = text(path, "path")?;
+        handle(p)?.export(path.as_ref()).map_err(|e| format!("cannot write {path}: {e}"))
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rl_policy_size(p: *const Policy, obs_dim: *mut usize, act_dim: *mut usize) -> c_int {
     guard(|| {

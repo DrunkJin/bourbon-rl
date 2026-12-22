@@ -1,8 +1,10 @@
-"""Builds the native library with cargo and puts it inside the wheel.
+"""Builds the native libraries with cargo and puts them inside the wheel.
 
-With BOURBON_GPU=1 in the environment, the library for device="gpu" goes in as well.
+BOURBON_GPU=0 in the environment leaves out the library for device="gpu", which saves 5 MB.
 """
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,15 +19,50 @@ except ImportError:
     from wheel.bdist_wheel import bdist_wheel
 
 ROOT = Path(__file__).resolve().parents[1]
-PARTS = ["core", "gpu"] if os.environ.get("BOURBON_GPU") == "1" else ["core"]
+PARTS = ["core"] if os.environ.get("BOURBON_GPU") == "0" else ["core", "gpu"]
 NAME = {"darwin": "libbourbon_{}.dylib", "win32": "bourbon_{}.dll"}.get(sys.platform, "libbourbon_{}.so")
+PAGE = "https://github.com/DrunkJin/bourbon-rl"
+
+
+def readme():
+    """The README with links that also work outside the repository."""
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    text = re.sub(r'src="(?!http)', f'src="{PAGE}/raw/main/', text)
+    return re.sub(r"\]\((?!http|#)", f"]({PAGE}/blob/main/", text)
+
+
+def licenses():
+    """License texts of everything compiled into the libraries, each text once."""
+    host = re.search(r"host: (\S+)", subprocess.check_output(["rustc", "-vV"], text=True))[1]
+    data = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", host], cwd=ROOT))
+    packages = {p["id"]: p for p in data["packages"]}
+    needs = {n["id"]: [d["pkg"] for d in n["deps"] if any(k["kind"] is None for k in d["dep_kinds"])]
+             for n in data["resolve"]["nodes"]}
+    todo = [i for i, p in packages.items() if p["name"] in {f"bourbon-{part}" for part in PARTS}]
+    seen = set()
+    while todo:
+        i = todo.pop()
+        if i not in seen:
+            seen.add(i)
+            todo += needs[i]
+    texts = {}
+    for p in sorted((packages[i] for i in seen if packages[i]["source"]), key=lambda p: p["name"]):
+        name = f"{p['name']} {p['version']} ({p['license']})"
+        folder = Path(p["manifest_path"]).parent
+        files = [f for f in sorted(folder.iterdir())
+                 if f.is_file() and re.match(r"licen[sc]e|copying|notice|unlicense", f.name, re.I)]
+        for text in [f.read_text(encoding="utf-8", errors="replace").strip() for f in files] or [""]:
+            texts.setdefault(text, []).append(name)
+    line = "\n" + "=" * 80 + "\n"
+    return line.join("\n".join(names) + "\n\n" + text for text, names in texts.items()) + "\n"
 
 
 class Build(build_py):
     def run(self):
         super().run()
         for part in PARTS:
-            subprocess.check_call(["cargo", "build", "--release", "-p", f"bourbon-{part}"], cwd=ROOT)
+            subprocess.check_call(["cargo", "build", "--release", "--locked", "-p", f"bourbon-{part}"], cwd=ROOT)
         target = Path(self.build_lib) / "bourbon"
         target.mkdir(parents=True, exist_ok=True)
         for part in ("core", "gpu"):  # An earlier build may have left other parts here.
@@ -35,6 +72,9 @@ class Build(build_py):
         for part in PARTS:
             name = NAME.format(part)
             shutil.copy2(ROOT / "target" / "release" / name, target / name)
+        for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+            shutil.copy2(ROOT / name, target / name)
+        (target / "LICENSE-THIRD-PARTY").write_text(licenses(), encoding="utf-8")
 
 
 class Wheel(bdist_wheel):
@@ -49,4 +89,5 @@ class Native(Distribution):
         return True  # Installs into the platform folder, as wheels with a library must.
 
 
-setup(distclass=Native, cmdclass={"build_py": Build, "bdist_wheel": Wheel})
+setup(distclass=Native, cmdclass={"build_py": Build, "bdist_wheel": Wheel},
+      long_description=readme(), long_description_content_type="text/markdown")
