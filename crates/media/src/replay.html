@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__</title>
+<style>
+html,body{margin:0;height:100%;background:#aab9c9;overflow:hidden;font:14px system-ui,sans-serif;color:#fff}
+#c{display:block;width:100%;height:100%;touch-action:none;cursor:grab}
+#c:active{cursor:grabbing}
+#title{position:fixed;left:16px;top:14px;font-weight:600;text-shadow:0 1px 3px #0008}
+#state{position:fixed;left:16px;top:36px;text-shadow:0 1px 3px #0008}
+#graph{position:fixed;right:16px;top:14px;width:260px;height:110px;background:#1b222cd9;border-radius:8px}
+#bar{position:fixed;left:16px;right:16px;bottom:14px;display:flex;gap:10px;align-items:center;background:#1b222cd9;border-radius:8px;padding:8px 12px}
+button,select{font:inherit;color:#fff;background:#38465a;border:0;border-radius:6px;padding:6px 10px;min-width:44px}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #8ec5ff}
+input{flex:1;min-width:60px;accent-color:#8ec5ff}
+#time{font-variant-numeric:tabular-nums;min-width:6em;text-align:right}
+</style>
+<canvas id="c"></canvas>
+<div id="title">__TITLE__</div>
+<div id="state"></div>
+<canvas id="graph" width="520" height="220" hidden aria-label="Reward per step over training"></canvas>
+<div id="bar">
+<button id="play" aria-label="Play or pause">Pause</button>
+<input id="seek" type="range" min="0" value="0" aria-label="Frame">
+<span id="time"></span>
+<select id="speed" aria-label="Speed"><option value=".25">0.25x</option><option value=".5">0.5x</option><option value="1" selected>1x</option><option value="2">2x</option></select>
+</div>
+<script>
+'use strict';
+let D=__DATA__,poses,stride,land=null;const LIVE=!D;
+const floats=s=>new Float32Array(Uint8Array.from(atob(s),c=>c.charCodeAt(0)).buffer);
+const $=id=>document.getElementById(id),canvas=$('c');
+const gl=canvas.getContext('webgl2',{antialias:true});
+if(!gl)document.body.textContent='This replay needs WebGL 2.';
+const LIGHT=`const vec3 SUN=vec3(.4100,-.3300,.8500);uniform highp sampler2DShadow sm;uniform vec3 eye;
+in vec3 w;in vec3 n;in vec4 s;out vec4 o;
+float lit(){vec3 p=s.xyz*.5+.5;if(any(lessThan(p,vec3(0)))||any(greaterThan(p,vec3(1))))return 1.;float a=0.;
+for(int i=-1;i<2;i++)for(int j=-1;j<2;j++)a+=texture(sm,vec3(p.xy+vec2(i,j)/2048.,p.z-.0008));return a/9.;}
+vec3 enc(vec3 c){return pow(clamp(c,0.,1.),vec3(1./2.2));}`;
+const HEAD='#version 300 es\nprecision highp float;';
+const VS=HEAD+`layout(location=0)in vec3 p;layout(location=1)in vec3 m;uniform mat4 M,V,S;uniform vec3 z;
+out vec3 w;out vec3 n;out vec4 s;void main(){w=(M*vec4(p*z,1)).xyz;n=mat3(M)*(m/z);s=S*vec4(w+normalize(n)*.006,1);gl_Position=V*vec4(w,1);}`;
+const OBJ=HEAD+LIGHT+`uniform vec3 color;void main(){vec3 N=normalize(n),L=normalize(SUN),E=normalize(eye-w);
+float d=max(dot(N,L),0.)*lit();float a=mix(.22,.45,.5+.5*N.z);float h=pow(max(dot(N,normalize(L+E)),0.),48.)*.25;
+o=vec4(enc(pow(color,vec3(2.2))*(a+.85*d)+h*d),1);}`;
+const GROUND=HEAD+LIGHT+`void main(){vec3 N=normalize(n),L=normalize(SUN);vec2 q=w.xy*2.,f=max(fwidth(q),vec2(1e-4));
+vec2 t=2.*(abs(fract((q-.5*f)*.5)-.5)-abs(fract((q+.5*f)*.5)-.5))/f;float c=clamp(.5-.5*t.x*t.y,0.,1.);
+vec3 b=mix(vec3(.115,.135,.17),vec3(.17,.195,.235),c)*(.42+.58*max(dot(N,L),0.)/L.z*lit());
+float d=distance(w,eye);o=vec4(enc(mix(b,vec3(.5,.6,.72),1.-exp(-d*d*.0012))),1);}`;
+const DEPTH=HEAD+'void main(){}';
+function program(v,f){const p=gl.createProgram();for(const[t,s]of[[gl.VERTEX_SHADER,v],[gl.FRAGMENT_SHADER,f]]){const h=gl.createShader(t);gl.shaderSource(h,s);gl.compileShader(h);
+if(!gl.getShaderParameter(h,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(h));gl.attachShader(p,h);}
+gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(p));
+const u={};for(let i=0;i<gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);i++){const n=gl.getActiveUniform(p,i).name;u[n]=gl.getUniformLocation(p,n);}return{p,u};}
+const objP=program(VS,OBJ),groundP=program(VS,GROUND),depthP=program(VS,DEPTH);
+function mesh(v,i){const a=gl.createVertexArray();gl.bindVertexArray(a);
+const vb=gl.createBuffer(),ib=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,vb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(v),gl.STATIC_DRAW);
+for(const k of[0,1]){gl.enableVertexAttribArray(k);gl.vertexAttribPointer(k,3,gl.FLOAT,false,24,12*k);}
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array(i),gl.STATIC_DRAW);return{a,b:[vb,ib],n:i.length};}
+function rings(R,f){const v=[],i=[],S=32;for(let r=0;r<=R;r++)for(let s=0;s<=S;s++)v.push(...f(r/R,s/S*2*Math.PI));
+for(let r=0;r<R;r++)for(let s=0;s<S;s++){const a=r*(S+1)+s,b=a+S+1;i.push(a,a+1,b+1,a,b+1,b);}return mesh(v,i);}
+const ball=rings(16,(t,a)=>{const l=(t-.5)*Math.PI,x=Math.cos(l)*Math.cos(a),y=Math.cos(l)*Math.sin(a),z=Math.sin(l);return[x,y,z,x,y,z];});
+const tube=rings(1,(t,a)=>[Math.cos(a),Math.sin(a),2*t-1,Math.cos(a),Math.sin(a),0]);
+const cube=(()=>{const v=[],i=[];for(let k=0;k<3;k++)for(const s of[1,-1]){const b=v.length/6;for(const[x,y]of[[-1,-1],[1,-1],[1,1],[-1,1]]){const p=[0,0,0],n=[0,0,0];p[k]=s;p[(k+1)%3]=x;p[(k+2)%3]=y;n[k]=s;v.push(...p,...n);}i.push(b,b+1,b+2,b,b+2,b+3);}return mesh(v,i);})();
+const quad=mesh([-1,-1,0,0,0,1,1,-1,0,0,0,1,1,1,0,0,0,1,-1,1,0,0,0,1],[0,1,2,0,2,3]);
+function load(d){if(!D||!poses)cam.dist=d.dist;D=d;poses=floats(D.poses);stride=6+7*D.bodies;$('title').textContent=D.title;$('seek').max=D.frames-1;frame=0;
+if(land){gl.deleteVertexArray(land.a);land.b.forEach(b=>gl.deleteBuffer(b));land=null;}
+if(D.terrain){const T=D.terrain,h=floats(T.h),v=new Float32Array(6*T.nx*T.ny),ix=[];const H=(i,j)=>h[Math.min(Math.max(j,0),T.ny-1)*T.nx+Math.min(Math.max(i,0),T.nx-1)];
+for(let j=0;j<T.ny;j++)for(let i=0;i<T.nx;i++){const a=H(i-1,j)-H(i+1,j),b=H(i,j-1)-H(i,j+1),l=Math.hypot(a,b,2*T.c);v.set([T.x+i*T.c,T.y+j*T.c,H(i,j),a/l,b/l,2*T.c/l],6*(j*T.nx+i));
+if(i<T.nx-1&&j<T.ny-1){const a=j*T.nx+i,b=a+T.nx;ix.push(a,a+1,b+1,a,b+1,b);}}land=mesh(v,ix);}}
+const sm=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,sm);gl.texStorage2D(gl.TEXTURE_2D,1,gl.DEPTH_COMPONENT24,2048,2048);
+for(const[k,v]of[[gl.TEXTURE_MIN_FILTER,gl.LINEAR],[gl.TEXTURE_MAG_FILTER,gl.LINEAR],[gl.TEXTURE_COMPARE_MODE,gl.COMPARE_REF_TO_TEXTURE],[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]])gl.texParameteri(gl.TEXTURE_2D,k,v);
+const fb=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,fb);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_2D,sm,0);gl.drawBuffers([gl.NONE]);gl.readBuffer(gl.NONE);
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2],cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],unit=a=>{const l=Math.hypot(...a);return a.map(x=>x/l);};
+const rot=(q,v)=>{const u=[q[0],q[1],q[2]],t=cross(u,v).map(x=>2*x),c=cross(u,t);return v.map((x,i)=>x+q[3]*t[i]+c[i]);};
+const mul=(a,b)=>{const c=cross(a,b);return[0,1,2].map(i=>a[3]*b[i]+b[3]*a[i]+c[i]).concat(a[3]*b[3]-dot(a,b));};
+const model=(p,q)=>{const x=rot(q,[1,0,0]),y=rot(q,[0,1,0]),z=rot(q,[0,0,1]);return new Float32Array([...x,0,...y,0,...z,0,...p,1]);};
+const cam={yaw:-1,pitch:.3,dist:2.6};
+function view(eye,t,aspect){const f=unit(t.map((x,i)=>x-eye[i])),r=unit(cross(f,[0,0,1])),u=cross(r,f),h=1/Math.tan(Math.PI/8),n=.05,F=200,k=(F+n)/(n-F),m=2*F*n/(n-F);
+const X=[...r,-dot(r,eye)].map(x=>x*h/aspect),Y=[...u,-dot(u,eye)].map(x=>x*h),W=[...f,-dot(f,eye)],Z=W.map(x=>-x*k);Z[3]+=m;
+return new Float32Array([0,1,2,3].flatMap(c=>[X[c],Y[c],Z[c],W[c]]));}
+function sun(t,R){const b=unit([.41,-.33,.85]),r=unit(cross([0,0,1],b)),u=cross(b,r),e=2*R/2048,sn=x=>Math.round(x/e)*e;
+const X=[...r,-sn(dot(r,t))].map(x=>x/R),Y=[...u,-sn(dot(u,t))].map(x=>x/R),Z=[...b,-dot(b,t)].map(x=>-x/20);
+return new Float32Array([0,1,2,3].flatMap(c=>[X[c],Y[c],Z[c],c==3?1:0]));}
+let next=null,frame=0,playing=true,last=performance.now();
+const I=[0,0,0,1],ONE=[1,1,1];
+function draw(now){requestAnimationFrame(draw);if(!D)return;const dt=Math.min(now-last,100)/1000;last=now;
+if(playing){frame+=dt*D.fps*+$('speed').value;if(frame>=D.frames){frame=0;if(next){load(next);next=null;}}}
+const f=Math.min(Math.floor(frame),D.frames-1),at=f*stride;$('seek').value=f;$('time').textContent=(f/D.fps).toFixed(2)+' s';
+const w=Math.round(canvas.clientWidth*devicePixelRatio),h=Math.round(canvas.clientHeight*devicePixelRatio);if(canvas.width!=w||canvas.height!=h){canvas.width=w;canvas.height=h;}
+const t=[...poses.subarray(at,at+3)],goal=[...poses.subarray(at+3,at+6)],cp=Math.cos(cam.pitch);
+const eye=[t[0]+cam.dist*cp*Math.cos(cam.yaw),t[1]+cam.dist*cp*Math.sin(cam.yaw),t[2]+cam.dist*Math.sin(cam.pitch)];
+if(!D.terrain)eye[2]=Math.max(eye[2],.05);
+const V=view(eye,t,w/h),S=sun(t,Math.min(Math.max(1.6*cam.dist,2),10)),list=[];
+for(const g of D.geoms){const o=at+6+7*g.b,P=[...poses.subarray(o,o+3)],Q=[...poses.subarray(o+3,o+7)],p=rot(Q,g.p).map((x,i)=>x+P[i]),q=mul(Q,g.q);
+if(g.k=='capsule'){list.push([tube,p,q,g.s,g.c]);for(const s of[-1,1])list.push([ball,rot(q,[0,0,s*g.s[2]]).map((x,i)=>x+p[i]),q,[g.s[0],g.s[0],g.s[0]],g.c]);}
+else list.push([g.k=='box'?cube:ball,p,q,g.s,g.c]);}
+if(goal[2]>-100)list.push([ball,goal,I,[.03,.03,.03],[.2,.9,.35]]);
+const put=(P,m,p,q,z)=>{gl.uniformMatrix4fv(P.u.M,false,model(p,q));gl.uniform3fv(P.u.z,z);gl.bindVertexArray(m.a);gl.drawElements(gl.TRIANGLES,m.n,gl.UNSIGNED_INT,0);};
+gl.enable(gl.DEPTH_TEST);gl.bindTexture(gl.TEXTURE_2D,null);gl.bindFramebuffer(gl.FRAMEBUFFER,fb);gl.viewport(0,0,2048,2048);gl.clear(gl.DEPTH_BUFFER_BIT);
+gl.useProgram(depthP.p);gl.uniformMatrix4fv(depthP.u.V,false,S);for(const[m,p,q,z]of list)put(depthP,m,p,q,z);
+gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,w,h);const sky=[.5,.6,.72].map(x=>x**(1/2.2));gl.clearColor(...sky,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.bindTexture(gl.TEXTURE_2D,sm);
+for(const P of[groundP,objP]){gl.useProgram(P.p);gl.uniformMatrix4fv(P.u.V,false,V);gl.uniformMatrix4fv(P.u.S,false,S);gl.uniform3fv(P.u.eye,eye);
+if(P==groundP){if(land)put(P,land,[0,0,0],I,ONE);else if(D.plane)put(P,quad,[eye[0],eye[1],0],I,[120,120,1]);}
+else for(const[m,p,q,z,c]of list){gl.uniform3fv(P.u.color,c);put(P,m,p,q,z);}}}
+const toggle=()=>{playing=!playing;$('play').textContent=playing?'Pause':'Play';},pause=()=>{if(playing)toggle();};
+$('play').onclick=toggle;$('seek').oninput=e=>{pause();frame=+e.target.value;};
+const touch=new Map();let pinch=0;
+canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);touch.set(e.pointerId,[e.clientX,e.clientY]);pinch=0;};
+canvas.onpointerup=canvas.onpointercancel=e=>{touch.delete(e.pointerId);pinch=0;};
+canvas.onpointermove=e=>{const p=touch.get(e.pointerId);if(!p)return;if(touch.size==1){cam.yaw-=(e.clientX-p[0])*.006;cam.pitch=Math.min(Math.max(cam.pitch+(e.clientY-p[1])*.006,-.1),1.5);}
+touch.set(e.pointerId,[e.clientX,e.clientY]);if(touch.size==2){const[a,b]=[...touch.values()],d=Math.hypot(a[0]-b[0],a[1]-b[1]);if(pinch)cam.dist=Math.min(Math.max(cam.dist*pinch/d,.4),30);pinch=d;}};
+canvas.addEventListener('wheel',e=>{e.preventDefault();cam.dist=Math.min(Math.max(cam.dist*Math.exp(e.deltaY*.0015),.4),30);},{passive:false});
+addEventListener('keydown',e=>{if(e.target.tagName=='SELECT')return;if(e.code=='Space'&&e.target.tagName!='BUTTON'){e.preventDefault();toggle();}
+if(e.target.tagName!='INPUT'&&(e.code=='ArrowRight'||e.code=='ArrowLeft')){pause();frame=(Math.floor(frame)+(e.code=='ArrowRight'?1:D.frames-1))%D.frames;}});
+// Live mode: play the newest clip, switching when the current one ends.
+if(LIVE){const G=$('graph');G.hidden=false;let have=-1;
+const INK=['#8ec5ff','#ffb86b','#9be58b','#ff9ecb'];
+const plot=(rows,names)=>{const x=G.getContext('2d'),W=G.width,H=G.height;x.clearRect(0,0,W,H);if(!rows.length)return;
+const n=rows[0].length-1,all=rows.flatMap(r=>r.slice(1)),top=30+26*n,last=rows[rows.length-1];
+const lo=all.reduce((a,b)=>Math.min(a,b),0),hi=all.reduce((a,b)=>Math.max(a,b),lo+1e-6);x.lineWidth=3;x.font='22px system-ui';
+x.fillStyle='#fff';x.fillText('reward/step   iter '+last[0],10,26);
+for(let k=1;k<=n;k++){x.strokeStyle=x.fillStyle=INK[(k-1)%INK.length];x.fillText((names[k-1]||'mean')+' '+last[k].toFixed(3),10,26+26*k);
+x.beginPath();rows.forEach((r,i)=>x.lineTo(8+(W-16)*i/Math.max(1,rows.length-1),H-10-(H-top-14)*(r[k]-lo)/(hi-lo)));x.stroke();}};
+const poll=async()=>{try{const s=await(await fetch('stats')).json();plot(s.rows,s.names);$('state').textContent=s.done?'training finished':'training';
+if(s.clip>have){const d=await(await fetch('clip')).json();have=s.clip;if(D)next=d;else load(d);}}
+catch(e){$('state').textContent='server not reachable';}setTimeout(poll,2000);};poll();}
+else load(D);
+requestAnimationFrame(draw);
+</script>
+</html>

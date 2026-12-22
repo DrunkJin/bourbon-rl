@@ -1,0 +1,371 @@
+//! Narrow-phase collision between primitives.
+//! Every contact normal points from geom A to geom B; `gap` < 0 means penetration.
+
+use crate::math::*;
+use crate::model::Shape;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Hit {
+    pub p: V3,
+    pub n: V3,
+    pub gap: f64,
+    /// Stable id within the pair, used for warm starting.
+    pub feature: u32,
+}
+
+/// Append contacts whose gap is below `margin`.
+pub fn collide(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, margin: f64, out: &mut Vec<Hit>) {
+    use Shape::*;
+    let start = out.len();
+    match (*sa, *sb) {
+        (Plane, Sphere { r }) => plane_point(a, b.p, r, 0, out),
+        (Plane, Capsule { r, half }) => {
+            let (p, q) = segment(b, half);
+            plane_point(a, p, r, 0, out);
+            plane_point(a, q, r, 1, out);
+        }
+        (Plane, Box { half }) => {
+            for i in 0..8 {
+                plane_point(a, b.apply(corner(half, i)), 0.0, i, out);
+            }
+        }
+        (Sphere { r: ra }, Sphere { r: rb }) => points(a.p, ra, b.p, rb, 0, out),
+        (Sphere { r: ra }, Capsule { r: rb, half }) => {
+            let (p, q) = segment(b, half);
+            points(a.p, ra, closest_on_segment(p, q, a.p), rb, 0, out);
+        }
+        (Capsule { r: ra, half: ha }, Capsule { r: rb, half: hb }) => {
+            capsule_capsule(a, ra, ha, b, rb, hb, out)
+        }
+        (Sphere { r }, Box { half }) => point_box(a.p, r, b, half, 0, out),
+        (Capsule { r, half: h }, Box { half }) => capsule_box(a, r, h, b, half, out),
+        (Box { half: ha }, Box { half: hb }) => box_box(a, ha, b, hb, out),
+        // Terrain is handled by `Terrain::collide`.
+        (Plane | Terrain, Plane | Terrain) | (Terrain, _) | (_, Terrain) => {}
+        // Remaining cases are the mirrored pairs.
+        _ => {
+            collide(sb, b, sa, a, margin, out);
+            for h in &mut out[start..] {
+                h.n = -h.n;
+            }
+        }
+    }
+    let mut i = start;
+    while i < out.len() {
+        if out[i].gap < margin {
+            i += 1;
+        } else {
+            out.swap_remove(i);
+        }
+    }
+}
+
+fn segment(pose: &Pose, half: f64) -> (V3, V3) {
+    let d = pose.q.rotate(V3::Z) * half;
+    (pose.p - d, pose.p + d)
+}
+
+fn corner(h: V3, i: u32) -> V3 {
+    let s = |bit: u32| if i & bit != 0 { 1.0 } else { -1.0 };
+    v3(h.x * s(1), h.y * s(2), h.z * s(4))
+}
+
+fn plane_point(plane: &Pose, c: V3, r: f64, feature: u32, out: &mut Vec<Hit>) {
+    let n = plane.q.rotate(V3::Z);
+    let gap = (c - plane.p).dot(n) - r;
+    out.push(Hit { p: c - n * (r + 0.5 * gap), n, gap, feature });
+}
+
+fn points(a: V3, ra: f64, b: V3, rb: f64, feature: u32, out: &mut Vec<Hit>) {
+    let d = b - a;
+    let n = d.unit_or(V3::Z);
+    let gap = d.norm() - ra - rb;
+    out.push(Hit { p: a + n * (ra + 0.5 * gap), n, gap, feature });
+}
+
+fn closest_on_segment(p: V3, q: V3, x: V3) -> V3 {
+    let d = q - p;
+    let len2 = d.dot(d);
+    if len2 < 1e-18 {
+        return p;
+    }
+    p + d * ((x - p).dot(d) / len2).clamp(0.0, 1.0)
+}
+
+fn capsule_capsule(a: &Pose, ra: f64, ha: f64, b: &Pose, rb: f64, hb: f64, out: &mut Vec<Hit>) {
+    let (p1, q1) = segment(a, ha);
+    let (p2, q2) = segment(b, hb);
+    let (d1, d2) = (q1 - p1, q2 - p2);
+    let parallel = d1.cross(d2).norm() < 1e-3 * d1.norm() * d2.norm();
+    if parallel {
+        // Two contacts keep parallel capsules from rocking.
+        points(closest_on_segment(p1, q1, p2), ra, p2, rb, 0, out);
+        points(closest_on_segment(p1, q1, q2), ra, q2, rb, 1, out);
+        return;
+    }
+    let r = p1 - p2;
+    let (aa, ee, f) = (d1.dot(d1), d2.dot(d2), d2.dot(r));
+    let (c, bb) = (d1.dot(r), d1.dot(d2));
+    let denom = aa * ee - bb * bb;
+    let s = ((bb * f - c * ee) / denom).clamp(0.0, 1.0);
+    let c2 = closest_on_segment(p2, q2, p1 + d1 * s);
+    let c1 = closest_on_segment(p1, q1, c2);
+    let c2 = closest_on_segment(p2, q2, c1);
+    points(c1, ra, c2, rb, 0, out);
+}
+
+/// Signed distance from a local point to a box, plus the outward normal.
+fn box_sdf(l: V3, h: V3) -> (f64, V3) {
+    let clamped = v3(l.x.clamp(-h.x, h.x), l.y.clamp(-h.y, h.y), l.z.clamp(-h.z, h.z));
+    let d = l - clamped;
+    let dist = d.norm();
+    if dist > 1e-10 {
+        return (dist, d * (1.0 / dist));
+    }
+    let mut best = (f64::NEG_INFINITY, V3::Z);
+    for i in 0..3 {
+        let depth = l.get(i).abs() - h.get(i);
+        if depth > best.0 {
+            let mut n = V3::ZERO;
+            n.set(i, if l.get(i) >= 0.0 { 1.0 } else { -1.0 });
+            best = (depth, n);
+        }
+    }
+    best
+}
+
+fn point_box(c: V3, r: f64, b: &Pose, h: V3, feature: u32, out: &mut Vec<Hit>) {
+    let (d, n_local) = box_sdf(b.inverse_apply(c), h);
+    let n = -b.q.rotate(n_local);
+    let gap = d - r;
+    out.push(Hit { p: c + n * (r + 0.5 * gap), n, gap, feature });
+}
+
+fn capsule_box(a: &Pose, r: f64, half: f64, b: &Pose, h: V3, out: &mut Vec<Hit>) {
+    let (p, q) = segment(a, half);
+    let (lp, lq) = (b.inverse_apply(p), b.inverse_apply(q));
+    // Signed distance to a convex set is convex along the segment: ternary search is exact.
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    let f = |t: f64| box_sdf(lp + (lq - lp) * t, h).0;
+    for _ in 0..32 {
+        let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+        if f(m1) <= f(m2) {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    let t = 0.5 * (lo + hi);
+    if f(t) < 0.0 {
+        deep_capsule_box(lp, lq, r, t, b, h, out);
+        return;
+    }
+    point_box(p, r, b, h, 0, out);
+    point_box(q, r, b, h, 1, out);
+    if t > 0.02 && t < 0.98 {
+        point_box(p + (q - p) * t, r, b, h, 2, out);
+    }
+}
+
+/// The capsule core pierces the box. Per-point normals could oppose each other here,
+/// so pick one axis of least penetration for the whole capsule.
+fn deep_capsule_box(lp: V3, lq: V3, r: f64, t: f64, b: &Pose, h: V3, out: &mut Vec<Hit>) {
+    let axes = [V3::X, V3::Y, V3::Z];
+    let mut best = (f64::NEG_INFINITY, V3::Z, false);
+    for (i, axis) in axes.into_iter().enumerate() {
+        for n in [axis, -axis] {
+            let gap = lp.dot(n).min(lq.dot(n)) - h.get(i) - r;
+            if gap > best.0 {
+                best = (gap, n, false);
+            }
+        }
+    }
+    for axis in axes {
+        let c = (lq - lp).cross(axis);
+        if c.norm() < 1e-3 * (lq - lp).norm() {
+            continue;
+        }
+        let mut n = c.unit_or(V3::Z);
+        if n.dot(lp) < 0.0 {
+            n = -n;
+        }
+        let gap = n.dot(lp) - n.x.abs() * h.x - n.y.abs() * h.y - n.z.abs() * h.z - r;
+        if gap > best.0 + 1e-3 {
+            best = (gap, n, true);
+        }
+    }
+    let (gap, n, is_edge) = best;
+    let normal = -b.q.rotate(n);
+    let mut push = |local: V3, gap: f64, feature: u32| {
+        let p = b.apply(local) + normal * (r + 0.5 * gap);
+        out.push(Hit { p, n: normal, gap, feature });
+    };
+    if is_edge {
+        push(lp + (lq - lp) * t, gap, 3);
+    } else {
+        let extent = n.x.abs() * h.x + n.y.abs() * h.y + n.z.abs() * h.z;
+        push(lp, lp.dot(n) - extent - r, 0);
+        push(lq, lq.dot(n) - extent - r, 1);
+    }
+}
+
+/// A corner of the clipped face, and the edges before and after it.
+#[derive(Clone, Copy)]
+struct Corner {
+    p: V3,
+    into: u32,
+    out: u32,
+}
+
+fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, out: &mut Vec<Hit>) {
+    let (ra, rb) = (a.q.matrix(), b.q.matrix());
+    let d = b.p - a.p;
+    let extent = |r: &M3, h: V3, n: V3| {
+        r.c[0].dot(n).abs() * h.x + r.c[1].dot(n).abs() * h.y + r.c[2].dot(n).abs() * h.z
+    };
+    let separation = |n: V3| d.dot(n).abs() - extent(&ra, ha, n) - extent(&rb, hb, n);
+
+    // Separating axis test: 6 face axes, then 9 edge pairs.
+    let mut face = (f64::NEG_INFINITY, 0usize);
+    for i in 0..6 {
+        let n = if i < 3 { ra.c[i] } else { rb.c[i - 3] };
+        let s = separation(n);
+        // Small bias keeps the reference face stable between steps.
+        if s > face.0 + 1e-6 {
+            face = (s, i);
+        }
+    }
+    let mut edge = (f64::NEG_INFINITY, 0usize, 0usize, V3::Z);
+    for i in 0..3 {
+        for j in 0..3 {
+            let c = ra.c[i].cross(rb.c[j]);
+            let len = c.norm();
+            if len < 1e-3 {
+                continue;
+            }
+            let n = c * (1.0 / len);
+            let s = separation(n);
+            if s > edge.0 {
+                edge = (s, i, j, n);
+            }
+        }
+    }
+    // Edge contact must be clearly better, since a face gives a full manifold.
+    if edge.0 > face.0 + 1e-3 {
+        let (gap, i, j, mut n) = edge;
+        if n.dot(d) < 0.0 {
+            n = -n;
+        }
+        let support = |pose: &Pose, r: &M3, h: V3, dir: V3, skip: usize| {
+            let mut p = pose.p;
+            for k in 0..3 {
+                if k != skip {
+                    p += r.c[k] * (h.get(k) * r.c[k].dot(dir).signum());
+                }
+            }
+            p
+        };
+        let pa = support(a, &ra, ha, n, i);
+        let pb = support(b, &rb, hb, -n, j);
+        // Closest points of two infinite lines.
+        let (u, v, w) = (ra.c[i], rb.c[j], pa - pb);
+        let uv = u.dot(v);
+        let denom = 1.0 - uv * uv;
+        let s = (uv * v.dot(w) - u.dot(w)) / denom;
+        let t = (v.dot(w) - uv * u.dot(w)) / denom;
+        let p = (pa + u * s + pb + v * t) * 0.5;
+        out.push(Hit { p, n, gap, feature: 100 + (i * 3 + j) as u32 });
+        return;
+    }
+
+    // Face contact: clip the incident face against the reference face.
+    let ref_is_a = face.1 < 3;
+    let axis = face.1 % 3;
+    let (rp, rr, rh, ip, ir, ih) =
+        if ref_is_a { (a, ra, ha, b, rb, hb) } else { (b, rb, hb, a, ra, ha) };
+    let mut n = rr.c[axis];
+    if n.dot(ip.p - rp.p) < 0.0 {
+        n = -n;
+    }
+    let mut inc = 0;
+    for k in 1..3 {
+        if ir.c[k].dot(n).abs() > ir.c[inc].dot(n).abs() {
+            inc = k;
+        }
+    }
+    let sign = -ir.c[inc].dot(n).signum();
+    let center = ip.p + ir.c[inc] * (ih.get(inc) * sign);
+    let (iu, iv) = ((inc + 1) % 3, (inc + 2) % 3);
+    let (eu, ev) = (ir.c[iu] * ih.get(iu), ir.c[iv] * ih.get(iv));
+    // Corners of the incident face, each with the edges that meet in it: 0-3 are edges of this
+    // face, 4-7 sides of the reference face. The pair names the contact from step to step.
+    let at = |p: V3, into: u32, out: u32| Corner { p, into, out };
+    let mut poly = [at(V3::ZERO, 0, 0); 12];
+    poly[..4].copy_from_slice(&[
+        at(center + eu + ev, 3, 0),
+        at(center - eu + ev, 0, 1),
+        at(center - eu - ev, 1, 2),
+        at(center + eu - ev, 2, 3),
+    ]);
+    let mut count = 4;
+    for (e, k) in [(axis + 1) % 3, (axis + 2) % 3].into_iter().enumerate() {
+        // Corners this close to a side count as inside. Otherwise the slightest turn of equal
+        // boxes would split every corner in two.
+        let slack = 1e-4 * rh.get(k);
+        for (f, side) in [1.0, -1.0].into_iter().enumerate() {
+            let plane_n = rr.c[k] * side;
+            let limit = plane_n.dot(rp.p) + rh.get(k);
+            let cut = 4 + (2 * e + f) as u32;
+            let (old, mut n) = (poly, 0);
+            for m in 0..count {
+                let (p, q) = (old[m], old[(m + 1) % count]);
+                let (dp, dq) = (plane_n.dot(p.p) - limit, plane_n.dot(q.p) - limit);
+                let (p_in, q_in) = (dp <= slack, dq <= slack);
+                if p_in {
+                    poly[n] = p;
+                    n += 1;
+                }
+                if p_in != q_in {
+                    let t = (dp / (dp - dq)).clamp(0.0, 1.0);
+                    let (into, out) = if p_in { (p.out, cut) } else { (cut, p.out) };
+                    poly[n] = at(p.p + (q.p - p.p) * t, into, out);
+                    n += 1;
+                }
+            }
+            count = n;
+            if count == 0 {
+                return;
+            }
+        }
+    }
+    let top = n.dot(rp.p) + rh.get(axis);
+    let normal = if ref_is_a { n } else { -n };
+    let base = face.1 as u32 * 64;
+    for c in &poly[..count] {
+        let gap = n.dot(c.p) - top;
+        let feature = 200 + base + c.into * 8 + c.out;
+        out.push(Hit { p: c.p - n * (0.5 * gap), n: normal, gap, feature });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_boxes_keep_four_named_contacts_while_they_turn() {
+        let half = v3(0.1, 0.1, 0.1);
+        let below = Pose { p: V3::ZERO, q: Quat::IDENTITY };
+        let mut names: Option<Vec<u32>> = None;
+        for turn in [0.0, 1e-9, -1e-9, 1e-6, -1e-6] {
+            let q = Quat { w: 1.0, v: v3(0.0, 0.0, 0.5 * turn) };
+            let above = Pose { p: v3(0.0, 0.0, 0.2), q };
+            let mut hits = vec![];
+            let shape = Shape::Box { half };
+            collide(&shape, &below, &shape, &above, 0.01, &mut hits);
+            let found: Vec<u32> = hits.iter().map(|h| h.feature).collect();
+            assert_eq!(found.len(), 4, "turned by {turn}");
+            assert_eq!(*names.get_or_insert(found.clone()), found, "turned by {turn}");
+        }
+    }
+}

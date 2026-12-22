@@ -1,0 +1,545 @@
+"""Training, playing, recording, and checking tasks."""
+import ctypes as C
+import csv
+import sys
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+
+from . import _lib
+from ._lib import Handle, array, encode, lib
+from .env import Env, join, make, parts, split
+
+RECORD = ("off", "replay", "video", "both")
+PRESETS = {"quick": 0.5, "normal": 1.0, "long": 3.0}
+
+
+def _config(num_envs, threads, seed, settings):
+    c = _lib.Config(envs=num_envs or 0, threads=threads, seed=seed)
+    hidden = settings.pop("hidden", None)
+    if hidden is not None:
+        if len(set(hidden)) != 1:
+            raise ValueError("hidden layers must have equal sizes, for example (128, 128)")
+        c.hidden_units, c.hidden_layers = hidden[0], len(hidden)
+    names = {n for n, _ in c._fields_} - {"envs", "threads", "seed", "hidden_units",
+                                          "hidden_layers", "lambda_"} | {"lam"}
+    for k, v in settings.items():
+        if k not in names:
+            raise TypeError(f"unknown setting {k!r}; available: {', '.join(sorted(names))}, hidden")
+        setattr(c, "lambda_" if k == "lam" else k, v)
+    return c
+
+
+class Learner:
+    """PPO for your own loop. n is num_envs; all arrays have one row per environment.
+
+        obs = env.reset()                                  # (n, obs_dim) float
+        for _ in range(updates):
+            for _ in range(learner.horizon):
+                actions = learner.act(obs)                 # (n, act_dim) float32
+                obs, reward, terminated, truncated, final_obs = env.step(actions)
+                learner.record(reward, terminated, truncated, final_obs)
+            stats = learner.update(obs)
+
+    With `choices=(3, 2)`, actions has one column per choice holding the option index as a
+    float: use actions[:, 0].astype(int).
+
+    Your environment restarts finished episodes itself, so `obs` already belongs to the new
+    episode. `terminated` means the episode really ended: nothing more can be earned.
+    `truncated` means only time ran out: the learner then estimates what would have followed
+    from `final_obs`, the (n, obs_dim) observations before the restart.
+    """
+
+    def __init__(self, obs_dim, act_dim=None, num_envs=64, threads=0, seed=1, choices=(),
+                 device="cpu", **settings):
+        """Give `act_dim` for continuous actions, or `choices`, such as (3, 2), for options.
+        With device="gpu", update() runs on the graphics chip."""
+        c = _config(num_envs, threads, seed, settings)
+        if len(choices):
+            act_dim, options = len(choices), (C.c_size_t * len(choices))(*choices)
+            self._h = Handle("learner", lib.rl_learner_create_choices, obs_dim, options, act_dim,
+                             C.byref(c))
+        elif act_dim:
+            self._h = Handle("learner", lib.rl_learner_create, obs_dim, act_dim, C.byref(c))
+        else:
+            raise ValueError("give act_dim or choices")
+        if _lib.check_device(device) == "gpu":
+            lib.rl_learner_use_gpu(self._h, _lib.gpu_engine())
+        n, h = C.c_size_t(), C.c_size_t()
+        lib.rl_learner_size(self._h, C.byref(n), C.byref(h))
+        self.num_envs, self.horizon, self.obs_dim, self.act_dim = n.value, h.value, obs_dim, act_dim
+
+    def act(self, obs):
+        """Actions with exploration noise: (n, act_dim) float32."""
+        o = array(obs, np.float32, (self.num_envs, self.obs_dim), "observations")
+        a = np.empty((self.num_envs, self.act_dim), np.float32)
+        lib.rl_learner_act(self._h, o.ctypes.data, o.size, a.ctypes.data, a.size)
+        return a
+
+    def record(self, reward, terminated, truncated, final_obs=None):
+        """Results of the last act(): three arrays of shape (n,), and final_obs (n, obs_dim),
+        which is only needed when something was truncated."""
+        n = (self.num_envs,)
+        r = array(reward, np.float32, n, "rewards")
+        t = array(terminated, np.uint8, n, "terminated")
+        u = array(truncated, np.uint8, n, "truncated")
+        f = None
+        if final_obs is not None:
+            f = array(final_obs, np.float32, (self.num_envs, self.obs_dim), "final_obs")
+        lib.rl_learner_record(self._h, r.ctypes.data, t.ctypes.data, u.ctypes.data, len(r),
+                              None if f is None else f.ctypes.data, 0 if f is None else f.size)
+
+    def update(self, next_obs):
+        """Learn from the recorded steps; returns a dict of statistics."""
+        o = array(next_obs, np.float32, (self.num_envs, self.obs_dim), "observations")
+        s = _lib.Stats()
+        lib.rl_learner_update(self._h, o.ctypes.data, o.size, C.byref(s))
+        return {n: getattr(s, n) for n, _ in s._fields_}
+
+    def save(self, path):
+        lib.rl_learner_save(self._h, encode(path))
+
+    def resume(self, path):
+        lib.rl_learner_resume(self._h, encode(path))
+
+    def policy(self):
+        """Copy of the current policy."""
+        return Policy(Handle("policy", lib.rl_learner_policy, self._h))
+
+
+class Policy:
+    """A trained network: policy(obs) maps (n, obs_dim) to the best actions (n, act_dim)."""
+
+    def __init__(self, handle):
+        self._h = handle
+        o, a = C.c_size_t(), C.c_size_t()
+        lib.rl_policy_size(handle, C.byref(o), C.byref(a))
+        self.obs_dim, self.act_dim = o.value, a.value
+
+    @staticmethod
+    def load(path):
+        path = Path(path)
+        if path.is_dir():
+            path = path / "latest.policy"
+        return Policy(Handle("policy", lib.rl_policy_load, encode(path)))
+
+    def __call__(self, obs):
+        o = np.ascontiguousarray(obs, np.float32)
+        rows = o.reshape(-1, self.obs_dim) if o.ndim == 1 else o
+        rows = array(rows, np.float32, (len(rows), self.obs_dim), "observations")
+        a = np.empty((len(rows), self.act_dim), np.float32)
+        lib.rl_policy_act(self._h, len(rows), rows.ctypes.data, rows.size, a.ctypes.data, a.size)
+        return a[0] if o.ndim == 1 else a
+
+
+class Policies(dict):
+    """One policy per role. Replace an entry by any function to try another opponent."""
+
+    def __call__(self, obs):
+        return {role: self[role](o) for role, o in obs.items()}
+
+
+class Run:
+    """Result of a training: its folder, statistics, and policy."""
+
+    def __init__(self, task, path, history, stopped):
+        self.task, self.path, self.history, self.stopped = task, Path(path), history, stopped
+
+    @property
+    def policy(self):
+        return _policy(self.path, _role_names(self.task))
+
+    def record(self, out=None, seconds=10, seed=1, **video):
+        """Save a clip of the trained policy; .html (default) or .mp4."""
+        return record(self.task, self.policy, out or self.path / "replay.html", seconds, seed,
+                      **video)
+
+    def show(self, seconds=8):
+        """Watch the trained policy in the browser or notebook."""
+        from .show import show
+        return show(self, seconds=seconds)
+
+    def __repr__(self):
+        last = "".join(f", {k.replace('_per_', '/')} {v:.3f}" for k, v in (
+            self.history[-1] if self.history else {}).items() if k.endswith("reward_per_step"))
+        return f"<Run {self.path}{last}>"
+
+
+class Live:
+    """Browser view of a running training."""
+
+    def __init__(self, at, title, curves=()):
+        port = C.c_uint16()
+        at = str(at)
+        self._h = Handle("live", lib.rl_live_create, encode(at), encode(title), encode(",".join(curves)),
+                         C.byref(port))
+        host = at.rsplit(":", 1)[0] if ":" in at else "127.0.0.1"
+        self.url = f"http://{host}:{port.value}"
+
+    def point(self, iteration, *rewards):
+        lib.rl_live_point(self._h, iteration, (C.c_double * len(rewards))(*rewards), len(rewards))
+
+    def wanted(self, iteration):
+        return bool(lib.rl_live_wanted(self._h, iteration))
+
+    def clip(self, iteration, recorder):
+        lib.rl_live_clip(self._h, iteration, recorder._h)
+
+    def done(self):
+        lib.rl_live_done(self._h)
+
+
+def _fresh(name):
+    i = 1
+    while True:
+        p = Path("runs") / (name if i == 1 else f"{name}-{i}")
+        try:
+            p.mkdir(parents=True)
+            return p
+        except FileExistsError:
+            i += 1
+
+
+def _line(s, roles=()):
+    if roles:
+        text = "".join(f"  {r} {s[r + '/reward_per_step']:7.3f}" for r in roles)
+        length = s[f"{next(iter(roles))}/episode_length"]
+        text = f"  reward/step{text}" + ("" if np.isnan(length) else f"  length {length:5.0f}")
+    else:
+        text = f"  reward/step {s['reward_per_step']:7.3f}"
+        if not np.isnan(s["episode_return"]):
+            text += f"  return {s['episode_return']:8.1f}  length {s['episode_length']:5.0f}"
+    known = {n for n, _ in _lib.Stats._fields_}
+    for k, v in s.items():
+        if k not in known and "/" not in k and not np.isnan(v):
+            text += f"  {k} {v:.2f}"
+    print(f"iter {s['iteration']:5.0f}{text}", flush=True)
+
+
+def train(task, iterations=None, num_envs=None, preset="normal", dir=None, resume=None, live=None,
+          record="off", record_every=0, clip_seconds=8.0, keep=0, seed=1, threads=0, device="cpu",
+          verbose=True, callback=None, **settings):
+    """Train a built-in task (by name), a @task class, or any Env. Ctrl-C stops and saves.
+
+    preset      "quick", "normal", or "long": how many iterations, unless given
+    live        True: watch in a browser while training. Or a port, or "address:port"
+    record      "off", "replay" (small 3D pages), "video" (MP4), or "both"
+    keep        keep only this many newest clips; 0 keeps all
+    resume      policy file or run folder to continue from
+    device      "gpu" simulates a @task class and learns on the graphics chip; pays off with
+                num_envs=4096 or more. With an Env, only the learning moves: up to a few thousand
+                environments, train(make(Task, 1024), device="gpu") is often the fastest
+    callback    called with the statistics of each iteration; return False to stop
+    settings    learning_rate, gamma, lam, clip, entropy, target_kl, horizon, epochs,
+                minibatches, hidden=(64, 64)
+
+    A task with roles trains one policy per role, saved as <role>.policy. Statistics are then
+    named "<role>/reward_per_step" and so on, and a setting may be a dict by role.
+    """
+    if record not in RECORD:
+        raise ValueError(f"record must be one of {', '.join(RECORD)}, not {record!r}")
+    if preset not in PRESETS:
+        raise ValueError(f"preset must be one of {', '.join(PRESETS)}, not {preset!r}")
+    page = None
+    if live is True:
+        from .show import free_port
+        live = free_port()
+        page = f"http://127.0.0.1:{live}"
+    elif live is False:
+        live = None
+    if resume is not None:
+        resume = Path(resume.path if isinstance(resume, Run) else resume)
+    if _lib.check_device(device) == "gpu" and isinstance(task, str):
+        raise ValueError('device="gpu" works with @bourbon.task classes. Built-in tasks run on the CPU')
+    if isinstance(task, str):
+        if resume is not None and resume.is_dir():
+            resume = resume / "latest.policy"
+        iterations = iterations or max(1, round(_default_iterations(task) * PRESETS[preset]))
+        return _train_builtin(task, iterations, num_envs, dir, resume, live, record, record_every,
+                              clip_seconds, keep, seed, threads, verbose, callback, settings, page)
+    iterations = iterations or round(200 * PRESETS[preset])
+    return _train_env(task, iterations, num_envs or 256, dir, resume, live, record,
+                      record_every or -(-iterations // 10), clip_seconds, keep, seed, threads,
+                      device, verbose, callback, settings, page)
+
+
+def _default_iterations(task):
+    n = lib.rl_task_iterations(encode(task))
+    if n == 0:
+        raise ValueError(f"unknown task {task!r}")
+    return n
+
+
+def _train_builtin(task, iterations, num_envs, dir, resume, live, record, record_every,
+                   clip_seconds, keep, seed, threads, verbose, callback, settings, page):
+    o = _lib.Train(config=_config(num_envs, threads, seed, settings), iterations=iterations,
+                   dir=encode(dir), resume=encode(resume), live=encode(live),
+                   record=encode(record), record_every=record_every, clip_seconds=clip_seconds,
+                   keep=keep)
+    history, failure = [], []
+
+    @_lib.Report
+    def report(stats, _user):
+        try:  # An exception must not travel through the native code.
+            s = {n: getattr(stats.contents, n) for n, _ in _lib.Stats._fields_}
+            history.append(s)
+            if page and len(history) == 1:
+                _open(page)
+            if verbose and (len(history) == 1 or len(history) % max(1, iterations // 20) == 0):
+                _line(s)
+            return int(callback is not None and callback(s) is False)
+        except BaseException as e:
+            failure.append(e)
+            return 1
+
+    out = C.create_string_buffer(4096)
+    lib.rl_train(encode(task), C.byref(o), report, None, out, len(out))
+    if failure and not isinstance(failure[0], KeyboardInterrupt):
+        raise failure[0]
+    run = Run(task, out.value.decode(), history, bool(failure))
+    if verbose:
+        print(f"{'stopped, ' if failure else ''}saved to {run.path}")
+    return run
+
+
+def _train_env(task, iterations, num_envs, dir, resume, live, record, record_every, clip_seconds,
+               keep, seed, threads, device, verbose, callback, settings, page):
+    env = task if isinstance(task, Env) else make(task, num_envs, seed, threads, device)
+    teams, learners = parts(env), {}
+    for i, (role, t) in enumerate(teams.items()):
+        mine = {k: v[role] if isinstance(v, dict) else v for k, v in settings.items()}
+        learners[role] = Learner(t.obs_dim, t.act_dim, t.num_envs, threads, seed + i, t.choices,
+                                 device, **mine)
+        if resume:
+            single = role is None and not resume.is_dir()
+            learners[role].resume(resume if single else resume / _file(role))
+    horizons = {l.horizon for l in learners.values()}
+    if len(horizons) > 1:
+        raise ValueError("all roles need the same horizon")
+    path = Path(dir) if dir else _fresh(env.name)
+    path.mkdir(parents=True, exist_ok=True)
+    view = Live(live, env.name, env.roles) if live is not None else None
+    if view and verbose:
+        print(f"live view: {view.url}")
+    if page:
+        _open(page)
+    show = None if isinstance(task, Env) else make(task, 1, seed + 1, 1)
+    if show is None and (record != "off" or view):
+        raise ValueError("live and record need a task class or name, not an Env object")
+    saving = None  # Video encoding runs beside training; at most one at a time.
+    history, stopped = [], False
+
+    def save():
+        for role, learner in learners.items():
+            learner.save(path / _file(role))
+
+    def clip(iteration, keep_it):
+        nonlocal saving
+        now = Policies({role: l.policy() for role, l in learners.items()})
+        r = _rollout(show, join(env, now), clip_seconds, f"{env.name}  iter {iteration}", seed)
+        if view:
+            view.clip(iteration, r)
+        if keep_it:
+            if saving:
+                saving.join()
+            saving = threading.Thread(
+                target=_save_clip, args=(r, path / "clips", iteration, record, keep))
+            saving.start()
+
+    log = open(path / "log.csv", "w", newline="")
+    try:
+        obs, writer, saved = env.reset(), None, time.monotonic()
+        for k in range(iterations):
+            ended = {}
+            for _ in range(*horizons):
+                view_of = split(env, obs)
+                act = {role: l.act(view_of[role]) for role, l in learners.items()}
+                obs, reward, term, trunc, info = env.step(join(env, act))
+                got = [split(env, x) for x in (reward, term, trunc, info["final_obs"])]
+                for role, learner in learners.items():
+                    learner.record(*(x[role] for x in got))
+                if info.get("metrics"):
+                    done = _finished(env, term, trunc)
+                    for name, x in info["metrics"].items():
+                        ended.setdefault(name, []).extend(x[done])
+            s = _merge({role: l.update(split(env, obs)[role]) for role, l in learners.items()})
+            s.update({k: float(np.mean(x)) if x else float("nan") for k, x in ended.items()})
+            history.append(s)
+            if writer is None:
+                writer = csv.DictWriter(log, s.keys())
+                writer.writeheader()
+            writer.writerow(s)
+            last, i = k == iterations - 1, int(s["iteration"])
+            if verbose and (k == 0 or last or (k + 1) % max(1, iterations // 20) == 0):
+                _line(s, env.roles)
+            if time.monotonic() - saved > 30:
+                save()
+                log.flush()
+                saved = time.monotonic()
+            if view:
+                view.point(i, *(s[k] for k in s if k.endswith("reward_per_step")))
+            keep_it = record != "off" and (k == 0 or last or (k + 1) % record_every == 0)
+            if keep_it or view and (last or view.wanted(i)):
+                clip(i, keep_it)
+            if callback is not None and callback(s) is False:
+                break
+    except KeyboardInterrupt:
+        stopped = True
+    finally:
+        log.close()
+        save()
+        if saving:
+            saving.join()
+        if view:
+            view.done()
+    if verbose:
+        print(f"{'stopped, ' if stopped else ''}saved to {path}")
+    return Run(task, path, history, stopped)
+
+
+def _finished(env, term, trunc):
+    """Worlds whose episode ended: all players of a world end together."""
+    role = next(iter(parts(env)))
+    done = split(env, term)[role] | split(env, trunc)[role]
+    return done.reshape(env.worlds, -1)[:, 0]
+
+
+def _file(role):
+    return f"{role or 'latest'}.policy"
+
+
+def _merge(stats):
+    """Statistics of all roles in one flat dict."""
+    if None in stats:
+        return stats[None]
+    first = next(iter(stats.values()))
+    out = {"iteration": first["iteration"],
+           "total_steps": sum(s["total_steps"] for s in stats.values())}
+    for role, s in stats.items():
+        out.update({f"{role}/{k}": v for k, v in s.items() if k not in out})
+    return out
+
+
+def _open(page):
+    from .show import open_page
+    open_page(page)
+
+
+def _save_clip(r, folder, iteration, kind, keep):
+    try:
+        folder.mkdir(exist_ok=True)
+        base = folder / f"iter_{iteration:05d}"
+        if kind in ("replay", "both"):
+            r.save(f"{base}.html")
+        if kind in ("video", "both"):
+            r.save(f"{base}.mp4", threads=2)
+        if keep:
+            stems = sorted({p.stem for p in folder.glob("iter_*")
+                            if p.stem[5:].isdigit() and p.suffix in (".html", ".mp4")})
+            for old in stems[:-keep]:
+                for end in (".html", ".mp4"):
+                    (folder / (old + end)).unlink(missing_ok=True)
+    except Exception as e:  # A failed clip must not end a long training run.
+        print(f"clip for iteration {iteration} failed: {e}", file=sys.stderr)
+
+
+def _rollout(env, policy, seconds, title, seed):
+    if hasattr(env, "linger"):  # Show what happens right after a hit or a fall.
+        env.linger = round(.6 / env.control_dt)
+    obs = env.reset(seed)
+    r = env.recorder(title)
+    r.push()
+    for _ in range(max(1, round(seconds / env.control_dt))):
+        obs, *_ = env.step(policy(obs))
+        r.push()
+    return r
+
+
+def _role_names(task):
+    if isinstance(task, Env):
+        return tuple(task.roles)
+    return tuple(getattr(task, "_bourbon", {}).get("roles", ()))
+
+
+def _policy(policy, roles=()):
+    """Accept a run, a folder, a file, a function, or (with roles) a dict of those."""
+    if isinstance(policy, Run):
+        policy = policy.path
+    if roles and not callable(policy):
+        return Policies({r: Policy.load(Path(policy) / _file(r)) for r in roles})
+    return policy if callable(policy) else Policy.load(policy)
+
+
+def _player(policy, env, seed):
+    """Like _policy, plus None (no action) and "random", for everyone or by role."""
+    teams = parts(env)
+
+    def simple(kind, t):
+        if kind is None:
+            return lambda obs: np.zeros((len(obs), t.act_dim), np.float32)
+        rng = np.random.default_rng([seed, 1])  # Not the numbers that reset() draws.
+        if t.choices:
+            return lambda obs: rng.integers(0, t.choices, (len(obs), t.act_dim)).astype(np.float32)
+        return lambda obs: rng.uniform(-1, 1, (len(obs), t.act_dim)).astype(np.float32)
+
+    if env.roles and isinstance(policy, dict):
+        if set(policy) != set(teams):
+            raise ValueError(f"policies are needed for the roles {', '.join(teams)}")
+        return Policies({r: simple(p, teams[r]) if p is None or isinstance(p, str)
+                         and p == "random" else _policy(p) for r, p in policy.items()})
+    if policy is None or isinstance(policy, str) and policy == "random":
+        out = Policies({k: simple(policy, t) for k, t in teams.items()})
+        return out if env.roles else out[None]
+    return _policy(policy, tuple(env.roles))
+
+
+def record(task, policy=None, out="replay.html", seconds=10, seed=1, threads=0, **video):
+    """Play a policy and save a clip as .html or .mp4. See evaluate() for what a policy can be."""
+    env = make(task, 1, seed, 1)
+    if threads:
+        video["threads"] = threads
+    return _rollout(env, _player(policy, env, seed), seconds, env.name, seed).save(out, **video)
+
+
+def evaluate(task, policy, episodes=100, seed=1, threads=0, device="cpu"):
+    """Play `episodes` episodes without exploration noise and return the average results.
+
+    policy      a Run, run folder, policy file, Policy, or function from observations to
+                actions; "random"; or None for no action. With roles also a dict by role, as in
+                {"left": run.policy["left"], "right": "random"}
+
+    The result has "return" (sum of rewards), "length" (steps), "failure_rate" (share that ended
+    through terminated()), "success_rate" if the task has succeeded(), and every value of the
+    task's metrics(). A task with roles gives the first three per role.
+
+    `seed` drives reset() and "random". If reset() uses no randomness, a trained policy plays the
+    same episode every time.
+    """
+    env = make(task, episodes, seed, threads, device)
+    p, teams = _player(policy, env, seed), parts(env)
+    obs = env.reset(seed)
+    total = {k: np.zeros(t.num_envs) for k, t in teams.items()}
+    length = {k: np.zeros(t.num_envs, int) for k, t in teams.items()}
+    failed = {k: np.zeros(t.num_envs, bool) for k, t in teams.items()}
+    active = {k: np.ones(t.num_envs, bool) for k, t in teams.items()}
+    playing, metrics = np.ones(episodes, bool), {}
+    while any(a.any() for a in active.values()):
+        obs, *result, info = env.step(p(obs))
+        reward, term, trunc = (split(env, x) for x in result)
+        if info.get("metrics"):
+            done = _finished(env, *result[1:]) & playing
+            for name, x in info["metrics"].items():
+                metrics.setdefault(name, np.zeros(episodes))[done] = x[done]
+            playing &= ~done
+        for k, on in active.items():
+            total[k] += reward[k] * on
+            length[k] += on
+            won = info.get("metrics", {}).get("success_rate", np.zeros(episodes))
+            failed[k] |= term[k] & on & ~np.repeat(won > 0, len(on) // len(won))
+            on &= ~(term[k] | trunc[k])
+    out = join(env, {k: {"return": float(total[k].mean()), "length": float(length[k].mean()),
+                         "failure_rate": float(failed[k].mean())} for k in teams})
+    out.update({k: float(x.mean()) for k, x in metrics.items()})
+    return out

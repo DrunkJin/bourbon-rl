@@ -1,0 +1,15 @@
+[package]
+name = "bourbon"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+physics = { path = "../physics" }
+learn = { path = "../learn" }
+media = { path = "../media" }
+bourbon-core = { path = "../capi" }
+wgpu = "31"
+winit = "0.30"
+pollster = "1"
+bytemuck = { version = "1", features = ["derive"] }

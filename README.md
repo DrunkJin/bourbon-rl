@@ -1,0 +1,260 @@
+# Bourbon
+
+[한국어](README.ko.md)
+
+Build a world, train whatever lives in it, and watch it learn in your browser.
+Robots, cars, 2D games, and players competing with each other all work the same way.
+
+<p align="center">
+  <img src="docs/media/biped.gif" width="24%" alt="A two-legged character walking">
+  <img src="docs/media/jump.gif" width="24%" alt="A 2D platform game player jumping across gaps">
+  <img src="docs/media/tag.gif" width="24%" alt="A tagger hunting two runners among pillars">
+  <img src="docs/media/car.gif" width="24%" alt="A car steering to a goal">
+</p>
+
+```python
+import bourbon as bb
+
+run = bb.train("cartpole", preset="quick", live=True)   # opens a live 3D view
+run.show()                                              # watch the result
+```
+
+One package with nothing else to set up: the physics engine, neural networks, PPO, renderer, and
+video encoder are written from scratch in Rust. It needs no GPU, and can use one.
+
+## Install
+
+Not on PyPI yet. You need [Rust](https://rustup.rs) and Python 3.9 or newer.
+
+```sh
+pip install ./python
+bourbon new my_task.py && python my_task.py      # start from a small working task
+bourbon new game.py --example pong               # or from any example below
+```
+
+## Your own task
+
+A world and a task fit in one file. Every value is a numpy array with one entry per copy of the
+world, because many copies run at once.
+
+```python
+import numpy as np
+import bourbon as bb
+
+world = bb.World("cart", dt=0.01, ground=False)
+cart = world.body("cart").slide("x", axis="x", limits=(-2, 2)).box((.3, .2, .1), mass=1)
+cart.body("pole").hinge("tilt", axis="y").capsule((0, 0, 0), (0, 0, .8), radius=.03, mass=.1)
+world.motor("x", force=20)
+
+@bb.task(world, control_hz=50, seconds=10)
+class Balance:
+    def reset(self, s, rng):
+        s.set("tilt", rng.uniform(-.05, .05, s.n))
+    def observe(self, s):
+        return [s.q, s.v]
+    def reward(self, s):
+        return 1 - np.abs(s.angle("tilt"))
+    def terminated(self, s):
+        return np.abs(s.angle("tilt")) > .4
+
+bb.show(world)                  # look before you train
+bb.check(Balance)               # finds common mistakes
+run = bb.train(Balance, live=True)
+
+print(bb.evaluate(Balance, "random"))   # compare with random actions
+print(bb.evaluate(Balance, run))
+run.record("balance.html")              # a 3D replay in one file; .mp4 makes a video
+```
+
+### The world
+
+| | |
+|---|---|
+| Moves freely in 3D | `world.body("ball", at=(0, 0, 1), free=True)` |
+| Moves in 2D (x and z) | `world.body("hero", planar=True)`: joints `hero_x`, `hero_z`, `hero_angle` |
+| Moves along or around an axis | `.slide("x", axis="x")`, `.hinge("knee", axis="y", limits=(0, 2))` |
+| Attached to another body | `arm.body("hand", at=(0, 0, .5))` |
+| Shapes | `.box((x, y, z), mass=1)` with full side lengths, `.sphere(r, mass=1)`, `.capsule(start, end, radius=r, mass=1)` |
+| Surface | `friction=0.8`, `bounce=0.8`, `color="red"`, `collide=False` |
+| Walls and platforms | `world.fixed.box(...)` |
+| Hills | `world.terrain(heights, cell=0.1)`: `heights[y, x]`, centered on (0, 0) |
+| Still, but somewhere new in every episode | `world.body("pad").box((2, 1, .2))` without joints, then `s.place("pad", position)` in `reset` |
+| Lifts, ferries, turntables | the same body, moved in `control`: `s.move("pad", position=path(s.time + s.dt))` or `velocity=v`. It keeps to its path and carries what lies on it |
+| Motors | `world.motor("x", force=20)`, `world.servo("knee", stiffness=50, force=30)` |
+| From a file | `robot = bb.load_urdf("robot.urdf")`, then `robot.motor(joint, force=effort)` for each of `robot.efforts.items()`. Unsupported parts raise an error instead of being ignored |
+
+### The task
+
+| | |
+|---|---|
+| Joint position and speed | `s.angle("tilt")`, `s.speed("tilt")`: shape (n,) |
+| Body position and velocity | `s.body("ball").position`, `.velocity`, `.angular_velocity`, `.quaternion`: rows of 3 or 4 |
+| Contact | `s.touching("ball", "hand")`: True or False; `s.contact("ball", "hand")`, `s.body("foot").contact_force`: mean force over the control step, shape (n, 3) |
+| Impact speed | `s.impact("ship", "pad")`: how fast they met, just before the contact slowed them (m/s) |
+| Throw or place a body | in `reset`: `s.place("ball", position, velocity=v, rotation=q)` |
+| Raw state | `s.q`, `s.v`: joints in the order added. A free body has 7 positions (x, y, z, quaternion w, x, y, z) and 6 speeds (linear, angular) |
+| Reach a goal | `succeeded(self, s)` ends the episode as a success and reports `success_rate`; `terminated(self, s)` ends it as a failure |
+| Report your own results | `metrics(self, s)` returns `{"hit": ...}`; shown while training and by `bb.evaluate`. True/False counts if it was ever True in the episode, a number counts as it is at the end |
+| Body frame | `s.body("car").up`, `.to_local(vectors)`, `.to_world(vectors)`, `.point(offset)` |
+| Remember something per episode | `memory = {"goal": 3}` gives `s.goal` with shape (n, 3) |
+| Buttons instead of motors | `choices = {"move": ["left", "stay", "right"]}` and `s.chose("move", "left")` |
+| Free-form control | `actions = 2`, then `control(self, s)` reads `s.action`, calls `s.push("ball", force, torque)` in world axes, or returns motor commands |
+| Players sharing one policy | `@bb.task(world, agents=2)`: `observe(self, s, me)`, `reward(self, s, me)` |
+| Roles with their own policies | `@bb.task(world, roles={"tagger": 1, "runner": 2})`: `observe(self, s, role, me)`, `reward(self, s, role, me)` |
+| Camera | `view = 8` (meters), `camera(self, s)` returns the point to look at, `goal(self, s)` a point to mark |
+
+### Save, continue, compare
+
+```python
+run = bb.train(Balance)                         # saved in runs/Balance
+more = bb.train(Balance, resume=run)            # or resume="runs/Balance"
+bb.evaluate(Balance, more, episodes=200, seed=5, threads=2)
+```
+
+`seed` drives `reset` and `"random"`. If `reset` uses no randomness, a trained policy plays the same
+episode every time. `threads` works in `train`, `evaluate`, `check`, `show`, and `record`; 0 means all cores.
+
+### When it does not learn
+
+- **It avoids the goal.** If every step earns reward and reaching the goal ends the episode, staying
+  alive pays more. Make the final reward larger than what the remaining steps could earn.
+- **`terminated` or time limit?** `terminated` means nothing more can be earned. When `seconds` runs
+  out, the learner estimates what would have followed, so do not report that as `terminated`.
+- **You cannot tell whether it is any good.** Add `metrics` and compare with `bb.evaluate(task, "random")`.
+
+### Examples
+
+| | | Trained result |
+|---|---|---|
+| [jump_2d.py](examples/jump_2d.py) | 2D platform game with buttons | 0 falls in 100 games |
+| [pong.py](examples/pong.py) | Pong with buttons, a policy for each side | each side wins 100 of 100 games against random play |
+| [throw.py](examples/throw.py) | a robot arm swats a ball thrown at it | hits 100 of 100 balls (random actions: 11) |
+| [lander.py](examples/lander.py) | land a craft on a pad with three on/off engines | 100 soft landings in 100 (random actions: 0) |
+| [crawler.py](examples/crawler.py) | a URDF robot crawls over bumps, then trains further from its saved run | 0.2 m, then 1.5 m in 10 s |
+| [ferry_2d.py](examples/ferry_2d.py) | 2D game: ride a ferry and a lift to the top | gets there in 95 of 100 games (random actions: 0) |
+| [sumo.py](examples/sumo.py) | two players push each other out of a ring | 944 wins, 0 losses against random play |
+| [tag.py](examples/tag.py) | one tagger and two runners, each role with its own policy | trained tagger catches 1.98 of 2 random runners |
+| [car.py](examples/car.py) | steer a car to a goal | arrives in 98% of 200 drives |
+| [hopper_2d.py](examples/hopper_2d.py) | one-legged 2D hopper | 0 falls in 100 episodes |
+
+Built-in tasks: `cartpole`, `arm`, `drone`, `quadruped`, `quadruped-rough`, `biped`, `biped-rough`.
+
+## Watch training on a server
+
+```sh
+bourbon train biped --live 8080             # on the server
+ssh -L 8080:localhost:8080 my-server      # on your machine, then open http://localhost:8080
+```
+
+The server sends only poses; your browser draws them. While nobody watches, no clips are made.
+The view is reachable from the same machine only. `--live 0.0.0.0:8080` opens it to the network:
+it has no login and no encryption, so use that only on networks you trust.
+
+Files are off by default. `--record replay` keeps small 3D pages (about 0.05 to 0.5 MB each),
+`--record video` keeps MP4 files, `--record-every N` sets how often, and `--keep N` keeps only the
+newest. Any saved policy can be recorded later: `bourbon record biped runs/biped --out walk.mp4`.
+
+## Other libraries and languages
+
+- **Gymnasium**: `bb.to_gym(Balance)` or, vectorized, `bb.to_gym(Balance, 64)`.
+- **Your own loop**: `bb.Learner(obs_dim, act_dim)` or `bb.Learner(obs_dim, choices=(3,))` is PPO alone.
+  `help(bb.Learner)` shows the loop and every array shape.
+- **C and C++**: [bourbon.h](crates/capi/include/bourbon.h) and [bourbon.hpp](crates/capi/include/bourbon.hpp).
+
+```sh
+cargo build --release
+clang++ -std=c++17 examples/train.cpp -Icrates/capi/include \
+    -Ltarget/release -lbourbon_core -Wl,-rpath,$PWD/target/release -o train
+```
+
+## Speed and size
+
+Physics steps per second on an Apple M1, 256 copies of each scene, 4 ms time step:
+
+| | bourbon, 1 thread | MuJoCo 4.2.0, 1 thread | bourbon, 8 threads | MuJoCo, 8 threads |
+|---|---|---|---|---|
+| Arm with 7 joints | **652,000** | 504,000 | **2,804,000** | 2,521,000 |
+| Four-legged robot on the ground | 142,000 | 139,000 | 627,000 | 651,000 |
+| Tower of five loose boxes | 116,000 | **147,000** | 552,000 | **709,000** |
+
+| | bourbon | MuJoCo |
+|---|---|---|
+| Installed size, without numpy | 1.7 MB | 43.5 MB |
+| Start of Python to first step, without Python and numpy | 0.02 s | 0.06 s |
+
+MuJoCo is still faster on piles of touching objects: about 1.3 times for the tower of five, and
+twice for a tower of ten. Measure it yourself: `PYTHONPATH=python python benchmarks/speed.py --mujoco`.
+
+### On the graphics chip
+
+```python
+bb.train(Walk, num_envs=8192, device="gpu")     # also in make, evaluate, to_gym, and bb.Sim
+```
+
+Physics and learning then run on the graphics chip. Install it with `BOURBON_GPU=1 pip install ./python`;
+it adds 5 MB. `bb.gpu_name()` tells which chip is used and how:
+
+| Chip | Runs through |
+|---|---|
+| Apple | Metal |
+| NVIDIA | CUDA, when `pip install "./python[cuda]"` or the CUDA toolkit is there; otherwise Vulkan or Direct3D 12 |
+| AMD, Intel | Vulkan or Direct3D 12 |
+
+Physics steps per second on the same M1, 16,384 copies:
+
+| | 8 CPU threads | M1 GPU | |
+|---|---|---|---|
+| Arm with 7 joints | 2,854,000 | **30,888,000** | 10.8x |
+| Four-legged robot on the ground | 638,000 | **1,437,000** | 2.3x |
+| Tower of five loose boxes | 588,000 | **928,000** | 1.6x |
+
+Seconds per training iteration of a four-legged robot (24 steps per environment, 128 x 128 network):
+
+| Environments | All on the CPU | Only learning on the GPU | All on the GPU |
+|---|---|---|---|
+| 1,024 | 0.69 | **0.60** | 1.09 |
+| 4,096 | 2.73 | 2.29 | **2.00** |
+| 8,192 | 6.16 | 4.99 | **2.67** |
+
+- With few environments, keep the physics on the CPU: `bb.train(bb.make(Walk, 1024), device="gpu")`.
+- Your task code (`observe`, `reward`, ...) stays on the CPU.
+- Numbers have single precision, and hard impacts are solved with fewer passes than on the CPU.
+  Learning gives the same policy as on the CPU, up to rounding.
+- It runs `@bourbon.task` classes with everything they can do, except `integrator="rk4"`. Built-in tasks
+  run on the CPU.
+- **Tested on an Apple M1 only.** The CUDA kernels pass the same tests when compiled for the CPU, but have
+  not run on an NVIDIA chip yet, and neither have Vulkan and Direct3D 12. There is no comparison with
+  other GPU simulators yet.
+
+## Accuracy
+
+Error against textbook answers with a 4 ms time step:
+
+| | bourbon | bourbon `rk4` | MuJoCo 4.2.0 defaults |
+|---|---|---|---|
+| Distance slid down a slope | 0.2% | 1e-11% | 0.2% |
+| Creep of a box resting on a slope, 10 s | 0 mm | 0 mm | 8.9 mm |
+| Ten-box tower, drift in 20 s | 0.003 mm | 0.0005 mm | 6.1 mm |
+| 100 kg box on a 1 kg box | 0.008 mm | 0.00001 mm | 9.9 mm |
+
+These answers assume perfectly rigid bodies, while MuJoCo softens contacts on purpose, so the
+comparison favors bourbon. Method, all results, and limits: [docs/accuracy.md](docs/accuracy.md) (Korean).
+
+## Limits
+
+- Tested on Apple M1 macOS. Linux compiles, and tests are set up in CI but have not run yet. Windows is untested.
+- No mesh collision, closed joint loops, soft bodies, or learning from camera images.
+- PPO is the only algorithm. One policy uses either continuous actions or choices, not both.
+- All players of a world finish an episode together, and always face the newest opponent.
+- MP4 files use H.264, which may need a patent license depending on country and use. 3D replays do not.
+
+## Tests
+
+```sh
+cargo test --release --workspace
+PYTHONPATH=python python -m pytest python/tests
+```
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), as you prefer.

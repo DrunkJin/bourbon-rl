@@ -1,0 +1,389 @@
+"""Describe a world and everything in it in a few lines, or load a robot from URDF."""
+import ctypes as C
+import math
+import warnings
+import xml.etree.ElementTree as ET
+
+import numpy as np
+
+from ._lib import Handle, array, lib, vec
+
+AXES = {"x": (1, 0, 0), "y": (0, 1, 0), "z": (0, 0, 1),
+        "-x": (-1, 0, 0), "-y": (0, -1, 0), "-z": (0, 0, -1)}
+COLORS = {"red": (.85, .25, .2), "green": (.25, .7, .35), "blue": (.2, .45, .85),
+          "yellow": (.92, .75, .2), "orange": (.93, .5, .15), "white": (.9, .9, .9),
+          "gray": (.5, .52, .55), "black": (.15, .16, .18)}
+FREE, HINGE, SLIDE = 0, 1, 2
+PLANE, SPHERE, CAPSULE, BOX = 0, 1, 2, 3
+
+
+def _axis(a):
+    if isinstance(a, str):
+        if a not in AXES:
+            raise ValueError(f"axis must be one of {', '.join(AXES)} or three numbers, not {a!r}")
+        return AXES[a]
+    return a
+
+
+def _color(c):
+    if isinstance(c, str):
+        if c not in COLORS:
+            raise ValueError(f"unknown color {c!r}; use {', '.join(COLORS)} or three numbers")
+        c = COLORS[c]
+    return None if c is None else (C.c_float * 3)(*c)
+
+
+def euler(roll, pitch, yaw):
+    """Quaternion (w, x, y, z) of fixed-axis roll, pitch, yaw in radians."""
+    (cr, sr), (cp, sp), (cy, sy) = ((math.cos(a / 2), math.sin(a / 2)) for a in (roll, pitch, yaw))
+    return (cr * cp * cy + sr * sp * sy, sr * cp * cy - cr * sp * sy,
+            cr * sp * cy + sr * cp * sy, cr * cp * sy - sr * sp * cy)
+
+
+def _matrix(q):
+    w, x, y, z = q
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+                     [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+                     [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
+
+
+def _between(a, b):
+    """Center, quaternion, and half length of the segment a-b along local z."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    d = b - a
+    n = np.linalg.norm(d)
+    if n < 1e-9:
+        raise ValueError("the two ends of a capsule must differ")
+    d /= n
+    q = np.array([1 + d[2], -d[1], d[0], 0.0])  # Shortest rotation from z to d.
+    q = np.array([0, 1.0, 0, 0]) if np.linalg.norm(q) < 1e-9 else q / np.linalg.norm(q)
+    return (a + b) / 2, q, n / 2
+
+
+class Body:
+    """A rigid part. Shapes and joints return the body, so calls can be chained."""
+
+    def __init__(self, world, index, name, parent, at, rotation):
+        self.world, self.index, self.name = world, index, name
+        self.parent, self.at, self.rotation = parent, at, rotation
+        self.shapes, self.joints, self.mass_properties = [], [], None
+
+    def body(self, name, at=(0, 0, 0), rotation=None):
+        """Attach a part at `at`, given in this body's frame."""
+        return self.world.body(name, at, rotation, parent=self)
+
+    # Joints -------------------------------------------------------------
+    def _joint(self, name, kind, axis=(0, 0, 1), limits=None, damping=0.0, stiffness=0.0,
+               armature=0.0, anchor=None):
+        if self.index == 0:
+            raise ValueError("world.fixed cannot move")
+        if name in self.world.joint_names():
+            raise ValueError(f"there already is a joint named {name!r}")
+        lo, hi = limits or (0, 0)
+        if limits and not lo < hi:
+            raise ValueError(f"joint {name!r}: limits must be (low, high), got {limits}")
+        self.joints.append(dict(name=name, kind=kind, axis=_axis(axis), lo=lo, hi=hi,
+                                damping=damping, stiffness=stiffness, armature=armature,
+                                anchor=anchor))
+        return self
+
+    def hinge(self, name, axis="y", limits=None, damping=0.0, stiffness=0.0, armature=0.0,
+              anchor=None):
+        """Rotate about `axis` (radians)."""
+        return self._joint(name, HINGE, axis, limits, damping, stiffness, armature, anchor)
+
+    def slide(self, name, axis="x", limits=None, damping=0.0, stiffness=0.0, armature=0.0):
+        """Move along `axis` (meters)."""
+        return self._joint(name, SLIDE, axis, limits, damping, stiffness, armature)
+
+    def free(self):
+        """Move and rotate without constraint."""
+        if self.parent.index != 0:
+            raise ValueError("only bodies attached to the world can be free")
+        return self._joint(self.name, FREE)
+
+    def planar(self):
+        """2D motion in the x-z plane: joints <name>_x, <name>_z, and <name>_angle."""
+        for suffix, kind, axis in (("x", SLIDE, "x"), ("z", SLIDE, "z"), ("angle", HINGE, "y")):
+            self._joint(f"{self.name}_{suffix}", kind, axis)
+        return self
+
+    # Shapes -------------------------------------------------------------
+    def _shape(self, shape, size, at, rotation, mass, friction, color, collide,
+               bounce=0.0):
+        self.shapes.append((shape, size, at, rotation, mass, friction, color, collide, bounce))
+        return self
+
+    def box(self, size, mass=0.0, at=(0, 0, 0), rotation=None, friction=0.8, color=None,
+            collide=True, bounce=0.0):
+        """Box with full edge lengths `size`."""
+        half = [s / 2 for s in size]
+        return self._shape(BOX, half, at, rotation, mass, friction, color, collide,
+                           bounce)
+
+    def sphere(self, radius, mass=0.0, at=(0, 0, 0), friction=0.8, color=None, collide=True,
+               bounce=0.0):
+        return self._shape(SPHERE, (radius, 0, 0), at, None, mass, friction, color, collide,
+                           bounce)
+
+    def capsule(self, start, end, radius, mass=0.0, friction=0.8, color=None, collide=True,
+                bounce=0.0):
+        """Rounded rod from `start` to `end` in this body's frame."""
+        center, q, half = _between(start, end)
+        return self._shape(CAPSULE, (radius, half, 0), center, q, mass, friction, color, collide,
+                           bounce)
+
+    def inertial(self, mass, com=(0, 0, 0), inertia=(1e-3, 1e-3, 1e-3, 0, 0, 0)):
+        """Set mass properties directly: inertia is (xx, yy, zz, xy, xz, yz) about `com`."""
+        self.mass_properties = (mass, com, inertia)
+        return self
+
+
+class World:
+    """A scene: bodies, joints, and motors. Lengths in meters, masses in kilograms, z up."""
+
+    def __init__(self, name="world", dt=0.005, gravity=(0, 0, -9.81), integrator="semi-implicit",
+                 solver_iterations=50, self_collision=False, ground=True, ground_friction=0.8):
+        if integrator not in ("semi-implicit", "rk4"):
+            raise ValueError("integrator must be 'semi-implicit' or 'rk4'")
+        # Shapes added to `fixed` never move. For still things at a new place in every episode,
+        # use a body without joints.
+        self.name, self.dt, self.gravity = name, dt, gravity
+        self.integrator, self.solver_iterations = integrator, solver_iterations
+        self.self_collision, self.ground, self.heights = self_collision, ground, None
+        self.ground_friction = ground_friction
+        self.bodies = [Body(self, 0, "world", None, (0, 0, 0), None)]
+        self.fixed = self.bodies[0]
+        self.motors = []
+
+    def body(self, name, at=(0, 0, 0), rotation=None, parent=None, free=False, planar=False):
+        """Add a part. `free=True` lets it move in 3D, `planar=True` in the 2D x-z plane.
+
+        Without those and without joints it stands still, and reset() can put it somewhere else
+        in every episode: s.place(name, position). control() can move it: s.move(name, ...).
+        """
+        if name in self.body_names():
+            raise ValueError(f"there already is a body named {name!r}")
+        b = Body(self, len(self.bodies), name, parent or self.fixed, at, rotation)
+        self.bodies.append(b)
+        if free:
+            b.free()
+        if planar:
+            b.planar()
+        return b
+
+    def terrain(self, heights, cell, origin=None):
+        """Replace the flat ground by a height map: heights[y, x] in meters, nodes `cell` apart.
+
+        The map is centered on (0, 0) unless `origin` gives the (x, y) of heights[0, 0]. Beyond
+        its edges the ground goes on at the height of the edge.
+        """
+        h = np.asarray(heights, np.float32)
+        if h.ndim != 2:
+            raise ValueError("heights must be a 2D array")
+        ny, nx = h.shape
+        self.heights = (h, cell, origin or (-cell * (nx - 1) / 2, -cell * (ny - 1) / 2))
+        return self
+
+    def motor(self, joint, force):
+        """Action in [-1, 1] becomes a force (N) or torque (N m) up to `force`."""
+        return self._motor(joint, dict(kind="force", gain=force, limit=force, home=0.0, span=1.0))
+
+    def servo(self, joint, stiffness, force, home=0.0, span=0.5):
+        """Action in [-1, 1] becomes a target position home +- span, held by a spring."""
+        return self._motor(
+            joint, dict(kind="position", gain=stiffness, limit=force, home=home, span=span))
+
+    def _motor(self, joint, m):
+        kinds = {j["name"]: j["kind"] for b in self.bodies for j in b.joints}
+        if joint not in kinds:
+            known = ", ".join(kinds) or "none"
+            raise ValueError(f"no joint named {joint!r}; joints: {known}")
+        if kinds[joint] == FREE:
+            raise ValueError(f"{joint!r} is a free body and cannot have a motor")
+        self.motors.append(dict(joint=joint, **m))
+        return self
+
+    def body_names(self):
+        return [b.name for b in self.bodies]
+
+    def joint_names(self):
+        """Joints in the order of `q` and `v`."""
+        return [j["name"] for b in self.bodies for j in b.joints]
+
+    def build(self):
+        """Create the native model."""
+        model, i = Handle("model", lib.rl_model_create), C.c_size_t()
+        lib.rl_model_options(model, self.dt, vec(self.gravity, 3, "gravity"),
+                             int(self.integrator == "rk4"), self.solver_iterations,
+                             self.self_collision)
+        if self.heights:
+            h, cell, (x, y) = self.heights
+            h = array(h, np.float32, h.shape, "heights")
+            lib.rl_model_terrain(model, h.shape[1], h.shape[0], cell, x, y, h.ctypes.data, h.size)
+        elif self.ground:
+            lib.rl_model_geom(model, 0, PLANE, None, None, None, 0,
+                              self.ground_friction, 0,
+                              (C.c_float * 3)(.32, .36, .42), 1, C.byref(i))
+        ids = {}
+        for b in self.bodies:
+            if b.index:
+                lib.rl_model_body(model, b.parent.index, vec(b.at, 3, "at"),
+                                  vec(b.rotation, 4, "rotation"), C.byref(i))
+            for j in b.joints:
+                lib.rl_model_joint(model, b.index, j["kind"], vec(j["axis"], 3, "axis"),
+                                   vec(j["anchor"], 3, "anchor"), j["lo"], j["hi"], j["damping"],
+                                   j["stiffness"], j["armature"], C.byref(i))
+                ids[j["name"]] = i.value
+            for shape, size, at, q, mass, friction, color, collide, bounce in b.shapes:
+                lib.rl_model_geom(model, b.index, shape, vec(size, 3, "size"), vec(at, 3, "at"),
+                                  vec(q, 4, "rotation"), mass, friction, bounce, _color(color),
+                                  collide, C.byref(i))
+            if b.mass_properties:
+                mass, com, inertia = b.mass_properties
+                lib.rl_model_mass(model, b.index, mass, vec(com, 3, "com"),
+                                  vec(inertia, 6, "inertia"))
+        for m in self.motors:
+            lib.rl_model_actuator(model, ids[m["joint"]], int(m["kind"] == "position"),
+                                  m["gain"], m["limit"], C.byref(i))
+        return model
+
+
+def quadruped():
+    """The 12-joint robot dog of the built-in task. Bodies: trunk, <leg>_hip/thigh/shin."""
+    r = World("quadruped", dt=0.004, solver_iterations=12)
+    trunk = r.body("trunk", at=(0, 0, 0.31), free=True)
+    trunk.box((.38, .14, .10), mass=6, color="yellow")
+    trunk.box((.10, .10, .08), mass=.4, at=(.23, 0, .03), color="black")
+    for leg, sx, sy in (("fl", 1, 1), ("fr", 1, -1), ("rl", -1, 1), ("rr", -1, -1)):
+        soft = dict(damping=1.0, armature=0.01)
+        hip = trunk.body(f"{leg}_hip", at=(.18 * sx, .06 * sy, 0))
+        hip.hinge(f"{leg}_abduction", "x", (-.7, .7), **soft)
+        hip.sphere(.04, mass=.5, at=(0, .03 * sy, 0), color="black", collide=False)
+        thigh = hip.body(f"{leg}_thigh", at=(0, .07 * sy, 0))
+        thigh.hinge(f"{leg}_hip", "y", (-.8, 2.4), **soft)
+        thigh.capsule((0, 0, 0), (0, 0, -.2), .024, mass=.8, color="yellow")
+        shin = thigh.body(f"{leg}_shin", at=(0, 0, -.2))
+        shin.hinge(f"{leg}_knee", "y", (-2.6, -.5), **soft)
+        shin.capsule((0, 0, 0), (0, 0, -.2), .014, mass=.15, color="black", collide=False)
+        shin.sphere(.022, mass=.05, at=(0, 0, -.2), friction=1.0, color="red")
+        for joint, home in (("abduction", 0), ("hip", .8), ("knee", -1.5)):
+            r.servo(f"{leg}_{joint}", stiffness=35, force=25, home=home, span=.35)
+    return r
+
+
+# URDF -------------------------------------------------------------------------
+
+def load_urdf(source, floating=True, at=(0, 0, 0), skip_meshes=False, cylinders="capsule", **options):
+    """Load links, joints, inertia, and box/sphere/cylinder/capsule collision shapes.
+
+    `source` is a file, or the XML text itself. URDF names no motors, so add them:
+
+        robot = bb.load_urdf("robot.urdf", at=(0, 0, .5))
+        for joint, effort in robot.efforts.items():
+            robot.motor(joint, force=effort)        # or servo(...)
+
+    Anything that would silently change the physics raises an error. Collision meshes are not
+    supported: `skip_meshes=True` leaves them out. Cylinders become capsules of equal length.
+    `robot.efforts` holds the effort limit of each joint that has one. A floating base is a free
+    body: s.q starts with its position (3) and quaternion (4), then one value per joint.
+    `options` go to World.
+    """
+    text = str(source).lstrip().startswith("<")
+    root = ET.fromstring(source) if text else ET.parse(source).getroot()
+    if root.tag != "robot":
+        raise ValueError(f"{'the text' if text else source} is not URDF")
+    if cylinders != "capsule":
+        raise ValueError("cylinders can only be approximated as 'capsule'")
+    numbers = lambda text: [float(x) for x in text.split()]
+
+    def origin(e):
+        o = e.find("origin") if e is not None else None
+        if o is None:
+            return (0, 0, 0), (1, 0, 0, 0)
+        return numbers(o.get("xyz", "0 0 0")), euler(*numbers(o.get("rpy", "0 0 0")))
+
+    links = {l.get("name"): l for l in root.findall("link")}
+    joints, children = {}, set()
+    for j in root.findall("joint"):
+        if j.find("mimic") is not None:
+            raise ValueError(f"joint {j.get('name')!r}: mimic joints are not supported")
+        parent, child = j.find("parent").get("link"), j.find("child").get("link")
+        for name in (parent, child):
+            if name not in links:
+                raise ValueError(f"joint {j.get('name')!r} uses unknown link {name!r}")
+        if child in children:
+            raise ValueError(f"link {child!r} has two parents")
+        children.add(child)
+        joints.setdefault(parent, []).append((j, child))
+    roots = [n for n in links if n not in children]
+    if len(roots) != 1:
+        raise ValueError(f"expected one root link, found {roots}")
+    r = World(root.get("name", "robot"), **options)
+    r.efforts = {}
+
+    def add_shapes(b, link):
+        for c in link.findall("collision"):
+            p, q = origin(c)
+            g = c.find("geometry")[0]
+            if g.tag == "box":
+                b.box(numbers(g.get("size")), at=p, rotation=q)
+            elif g.tag == "sphere":
+                b.sphere(float(g.get("radius")), at=p)
+            elif g.tag in ("cylinder", "capsule"):
+                radius, half = float(g.get("radius")), float(g.get("length")) / 2
+                if g.tag == "cylinder":
+                    half -= radius  # Keep the overall length.
+                    warnings.warn(f"link {b.name!r}: cylinder approximated by a capsule")
+                if half < 1e-3:
+                    raise ValueError(f"link {b.name!r}: cylinder is too short for a capsule")
+                b._shape(CAPSULE, (radius, half, 0), p, q, 0.0, 0.8, None, True)
+            elif g.tag == "mesh" and skip_meshes:
+                warnings.warn(f"link {b.name!r}: collision mesh skipped")
+            else:
+                raise ValueError(f"link {b.name!r}: collision <{g.tag}> is not supported"
+                                 + ("; pass skip_meshes=True to leave it out"
+                                    if g.tag == "mesh" else ""))
+        i = link.find("inertial")
+        if i is not None:
+            com, q = origin(i)
+            t = i.find("inertia")
+            xx, yy, zz, xy, xz, yz = (float(t.get(k, 0)) for k in
+                                      ("ixx", "iyy", "izz", "ixy", "ixz", "iyz"))
+            rot = _matrix(q)
+            m = rot @ np.array([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]) @ rot.T
+            b.inertial(float(i.find("mass").get("value")), com,
+                       (m[0, 0], m[1, 1], m[2, 2], m[0, 1], m[0, 2], m[1, 2]))
+
+    base = r.body(roots[0], at=at, free=floating)
+    add_shapes(base, links[roots[0]])
+    todo = [base]
+    while todo:
+        parent = todo.pop()
+        for j, child in joints.get(parent.name, []):
+            p, q = origin(j)
+            b = parent.body(child, at=p, rotation=q)
+            kind, name = j.get("type"), j.get("name")
+            limit, dynamics, axis = j.find("limit"), j.find("dynamics"), j.find("axis")
+            axis = numbers(axis.get("xyz")) if axis is not None else (1, 0, 0)
+            if dynamics is not None and float(dynamics.get("friction", 0)) != 0:
+                raise ValueError(f"joint {name!r}: dry friction is not supported")
+            damping = float(dynamics.get("damping", 0)) if dynamics is not None else 0.0
+            span = None
+            if kind in ("revolute", "prismatic"):
+                if limit is None:
+                    raise ValueError(f"joint {name!r} needs a <limit>")
+                span = (float(limit.get("lower", 0)), float(limit.get("upper", 0)))
+            if limit is not None and float(limit.get("effort", 0)) > 0:
+                r.efforts[name] = float(limit.get("effort"))
+            if kind in ("revolute", "continuous"):
+                b.hinge(name, axis, span, damping)
+            elif kind == "prismatic":
+                b.slide(name, axis, span, damping)
+            elif kind != "fixed":
+                raise ValueError(f"joint {name!r}: type {kind!r} is not supported")
+            add_shapes(b, links[child])
+            todo.append(b)
+    if len(r.bodies) - 1 != len(links):
+        raise ValueError("the joints form a loop, which URDF does not allow")
+    return r

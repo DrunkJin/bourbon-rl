@@ -1,0 +1,615 @@
+//! Writes the compute shader of one model. Kinematics, mass matrix, and factorization are written
+//! out joint by joint, so the graphics chip runs straight-line code without lookups.
+
+use physics::*;
+use std::fmt::Write;
+
+/// Shader source, its tables, and the layout of its buffers.
+pub struct Shader {
+    pub source: String,
+    pub ints: Vec<u32>,
+    pub floats: Vec<f32>,
+    /// Numbers per simulation in the state, and where the moving bases start in it.
+    pub state: usize,
+    pub outputs: usize,
+    pub inputs: usize,
+    pub contacts: usize,
+    /// More contacts than this can never happen.
+    pub possible: usize,
+    /// Pairs of bodies whose contact is reported.
+    pub touches: Vec<(usize, usize)>,
+    /// Bodies that can be placed and moved.
+    pub still: Vec<usize>,
+}
+
+/// Parts that cost time in every step, so they are written only once they are used.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Extras {
+    pub wrench: bool,
+    pub bases: bool,
+}
+
+fn f(x: f64) -> String {
+    let x = x as f32;
+    if x < 0.0 { format!("({x:?}f)") } else { format!("{x:?}f") }
+}
+fn v3s(v: V3) -> String {
+    format!("vec3f({}, {}, {})", f(v.x), f(v.y), f(v.z))
+}
+fn quat(q: Quat) -> String {
+    format!("vec4f({}, {}, {}, {})", f(q.v.x), f(q.v.y), f(q.v.z), f(q.w))
+}
+fn is_zero(v: V3) -> bool {
+    v.dot(v) == 0.0
+}
+
+/// Moving coordinates from the root to each body.
+fn chain(m: &Model, body: usize) -> Vec<usize> {
+    let mut out = vec![];
+    let mut d = m.body_last_dof[body];
+    while let Some(i) = d {
+        out.push(i);
+        d = m.dof_parent[i];
+    }
+    out.reverse();
+    out
+}
+
+fn kind(s: &Shape) -> u32 {
+    match s {
+        Shape::Plane => 0,
+        Shape::Terrain => 1,
+        Shape::Sphere { .. } => 2,
+        Shape::Capsule { .. } => 3,
+        Shape::Box { .. } => 4,
+    }
+}
+
+/// Most contacts one pair of shapes can have.
+fn most_contacts(a: &Shape, b: &Shape) -> usize {
+    match (kind(a).min(kind(b)), kind(a).max(kind(b))) {
+        (0, 4) => 8,
+        (0, 3) => 2,
+        (1, 2) => 2,
+        (1, 3) => 6,
+        (1, 4) => 12,
+        (3, 3) => 2,
+        (3, 4) => 3,
+        (4, 4) => 8,
+        _ => 1,
+    }
+}
+
+pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shader, String> {
+    if m.integrator == Integrator::Rk4 {
+        return Err("integrator \"rk4\" runs on the CPU only; use the default for the GPU".into());
+    }
+    if m.pairs.len() >= 4096 {
+        return Err(format!("the GPU handles up to 4095 pairs of shapes, this world has {}", m.pairs.len()));
+    }
+    let (nb, nv) = (m.bodies.len(), m.nv);
+    let still: Vec<usize> = (1..nb).filter(|&b| m.stands_still(b)).collect();
+    let chains: Vec<Vec<usize>> = (0..nb).map(|b| chain(m, b)).collect();
+
+    // Tables: chains of bodies, rows of the factor, pairs of shapes, joint limits.
+    let mut ints: Vec<u32> = vec![0; 2 * nb];
+    for (b, c) in chains.iter().enumerate() {
+        (ints[2 * b], ints[2 * b + 1]) = (ints.len() as u32, c.len() as u32);
+        ints.extend(c.iter().map(|d| *d as u32));
+    }
+    let depth = |d: usize| {
+        let (mut n, mut p) = (0, m.dof_parent[d]);
+        while let Some(i) = p {
+            n += 1;
+            p = m.dof_parent[i];
+        }
+        n
+    };
+    let lrow = ints.len();
+    let mut nonzero = 0;
+    let mut rows = vec![0; nv];
+    for (d, row) in rows.iter_mut().enumerate() {
+        *row = nonzero;
+        ints.push(nonzero as u32);
+        nonzero += depth(d);
+    }
+    let mut geoms: Vec<usize> = m.pairs.iter().flat_map(|p| [p.0, p.1]).collect();
+    geoms.sort_unstable();
+    geoms.dedup();
+    let local = |g: usize| geoms.binary_search(&g).unwrap() as u32;
+    let mut touches: Vec<(usize, usize)> = vec![];
+    let mut kinds: Vec<(u32, u32)> = vec![];
+    let pairs = ints.len();
+    let mut floats: Vec<f32> = vec![];
+    let (mut width, mut possible) = (1, 0);
+    for &(a, b) in &m.pairs {
+        let (ga, gb) = (&m.geoms[a], &m.geoms[b]);
+        let key = (kind(&ga.shape), kind(&gb.shape));
+        let case = kinds.iter().position(|k| *k == key).unwrap_or_else(|| {
+            kinds.push(key);
+            kinds.len() - 1
+        });
+        let bodies = (ga.body, gb.body);
+        let touch = touches.iter().position(|t| *t == bodies).unwrap_or_else(|| {
+            touches.push(bodies);
+            touches.len() - 1
+        });
+        let (ca, cb) = (&chains[ga.body], &chains[gb.body]);
+        let shared = ca.iter().zip(cb).take_while(|(a, b)| a == b).count();
+        width = width.max(ca.len() + cb.len());
+        possible += most_contacts(&ga.shape, &gb.shape);
+        ints.extend([
+            local(a), local(b), ga.body as u32, gb.body as u32, shared as u32, case as u32, touch as u32, 0,
+        ]);
+        floats.extend([(ga.friction * gb.friction).sqrt() as f32, ga.bounce.max(gb.bounce) as f32]);
+    }
+    // Not every shape touches every other one at once.
+    let shapes = geoms.iter().filter(|g| m.geoms[**g].body != WORLD).count();
+    let most = contacts.unwrap_or_else(|| possible.min(8 + 4 * shapes)).min(possible).max(1);
+    let geom_at = floats.len();
+    for g in &geoms {
+        let s = &m.geoms[*g].shape;
+        let size = match *s {
+            Shape::Plane | Shape::Terrain => [0.0; 3],
+            Shape::Sphere { r } => [r, 0.0, 0.0],
+            Shape::Capsule { r, half } => [r, half, 0.0],
+            Shape::Box { half } => [half.x, half.y, half.z],
+        };
+        floats.extend(size.map(|x| x as f32));
+        floats.push(s.bounding_radius().min(1e15) as f32);
+    }
+    let limited: Vec<&Joint> =
+        m.joints.iter().filter(|j| j.limit.is_some() && j.kind != JointKind::Free).collect();
+    let limit_at = ints.len();
+    let limit_f = floats.len();
+    let mut limit_width = 1;
+    for j in &limited {
+        let len = depth(j.vadr) + 1;
+        limit_width = limit_width.max(len);
+        ints.extend([ints[2 * j.body], len as u32, j.vadr as u32, j.qadr as u32]);
+        let (lo, hi) = j.limit.unwrap();
+        floats.extend([lo as f32, hi as f32]);
+    }
+    let (count_at, key_at) = (m.nq + nv, m.nq + nv + 1);
+    let bases_at = key_at + 4 * most;
+    let state = bases_at + 13 * still.len();
+    let nu = m.actuators.len();
+    let wrench_at = nu;
+    let move_at = nu + if extras.wrench { 6 * nb } else { 0 };
+    let inputs = move_at + if extras.bases { 6 * still.len() } else { 0 };
+    let outputs = 13 * nb + 4 * touches.len() + 2 + m.nq + nv;
+
+    let mut s = String::from("struct Par { n: u32, steps: u32, more: u32, unused: u32 }\n");
+    for (i, (space, name, of)) in [
+        ("uniform", "par", "Par"),
+        ("storage, read_write", "state", "array<f32>"),
+        ("storage, read", "inp", "array<f32>"),
+        ("storage, read_write", "outp", "array<f32>"),
+        ("storage, read", "ti", "array<u32>"),
+        ("storage, read", "tf", "array<f32>"),
+        ("storage, read", "ground", "array<f32>"),
+    ].into_iter().enumerate() {
+        writeln!(s, "@group(0) @binding({i}) var<{space}> {name}: {of};").unwrap();
+    }
+    let g = m.gravity.norm();
+    for (name, x) in [
+        ("DT", m.dt), ("ERP", 0.2), ("SLOP", 5e-4), ("MAX_PUSH", 1.0), ("BOUNCE_SPEED", 0.2), ("MARGIN", 0.01),
+        ("TOLERANCE", TOLERANCE * (g * m.dt).max(1e-3)),
+    ] {
+        writeln!(s, "const {name} = {};", f(x)).unwrap();
+    }
+    for (name, x) in [
+        ("NQ", m.nq), ("NV", nv), ("NW", nv.max(1)), ("NPAIRS", m.pairs.len()), ("MAXC", most), ("WIDTH", width),
+        ("YSIZE", most * width), ("NBASE", 13 * still.len()), ("NTOUCH", touches.len()), ("CHAIN", 0),
+        ("LROW", lrow), ("PAIRS", pairs), ("PAIRF", 0), ("GEOMS", geom_at), ("COUNT", count_at),
+        ("KEYS", key_at), ("BASES", bases_at), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb),
+        ("NLIMIT", limited.len()), ("LIMITS", limit_at), ("LIMITF", limit_f), ("LWIDTH", limit_width),
+    ] {
+        writeln!(s, "const {name} = {x}u;").unwrap();
+    }
+    write!(
+        s,
+        "var<private> env: u32;\nvar<private> iterations: u32;\nvar<private> q: array<f32, {}>;\n\
+         var<private> v: array<f32, NW>;\nvar<private> w: array<f32, NW>;\n\
+         var<private> sa: array<vec3f, NW>;\nvar<private> sl: array<vec3f, NW>;\n\
+         var<private> low: array<f32, {}>;\nvar<private> dinv: array<f32, NW>;\n\
+         var<private> org: array<vec3f, {nb}>;\n\
+         var<private> gp: array<vec3f, {}>;\nvar<private> gq: array<vec4f, {}>;\n\
+         var<private> touch: array<vec4f, {}>;\n\
+         var<private> base: array<f32, {}>;\n",
+        m.nq.max(1), nonzero.max(1), geoms.len().max(1), geoms.len().max(1), touches.len().max(1),
+        (13 * still.len()).max(1),
+    ).unwrap();
+    s.push_str(include_str!("step.wgsl"));
+    if m.terrain.is_some() {
+        let t = m.terrain.as_ref().unwrap();
+        writeln!(
+            s,
+            "const CELL = {};\nconst GX = {};\nconst GY = {};\nconst TX = {};\nconst TY = {};",
+            f(t.cell), f(t.origin.0), f(t.origin.1), t.nx, t.ny
+        ).unwrap();
+        s.push_str(include_str!("terrain.wgsl"));
+    }
+
+    let w = Writer { m, extras, still: &still, rows: &rows, chains: &chains };
+    // Load and store.
+    s.push_str(
+        "fn load() {\n    let n = par.n;\n    for (var k = 0u; k < NQ; k++) { q[k] = state[k * n + env]; }\n\
+         \x20   for (var k = 0u; k < NV; k++) { v[k] = state[(NQ + k) * n + env]; }\n\
+         \x20   nc = u32(state[COUNT * n + env]);\n\
+         \x20   for (var c = 0u; c < nc; c++) {\n\
+         \x20       let at = (KEYS + 4u * c) * n + env;\n\
+         \x20       ckey[c] = bitcast<u32>(state[at]);\n\
+         \x20       lam[c] = vec3f(state[at + n], state[at + 2u * n], state[at + 3u * n]);\n    }\n\
+         \x20   for (var k = 0u; k < NBASE; k++) { base[k] = state[(BASES + k) * n + env]; }\n}\n\
+         fn store() {\n    let n = par.n;\n    for (var k = 0u; k < NQ; k++) { state[k * n + env] = q[k]; }\n\
+         \x20   for (var k = 0u; k < NV; k++) { state[(NQ + k) * n + env] = v[k]; }\n\
+         \x20   state[COUNT * n + env] = f32(nc);\n\
+         \x20   for (var c = 0u; c < nc; c++) {\n\
+         \x20       let at = (KEYS + 4u * c) * n + env;\n\
+         \x20       state[at] = bitcast<f32>(ckey[c]);\n\
+         \x20       state[at + n] = lam[c].x; state[at + 2u * n] = lam[c].y; state[at + 3u * n] = lam[c].z;\n    }\n",
+    );
+    if extras.bases {
+        s.push_str("    for (var k = 0u; k < NBASE; k++) { state[(BASES + k) * n + env] = base[k]; }\n");
+    }
+    s.push_str("}\n");
+    w.dynamics(&mut s, &geoms, wrench_at, move_at);
+    w.finish(&mut s);
+    w.outputs(&mut s, touches.len());
+    w.drift(&mut s);
+    collisions(&mut s, &kinds);
+    s.push_str(if limited.is_empty() { NO_LIMITS } else { include_str!("limits.wgsl") });
+    // Buffers and the terrain table may not be empty.
+    ints.push(0);
+    floats.push(0.0);
+    Ok(Shader { source: s, ints, floats, state, outputs, inputs, contacts: most, possible: possible.max(1), touches, still })
+}
+
+/// All copies in a group wait for the slowest one, so each step does a fifth of the passes the CPU
+/// may do: 10 by default. The next steps continue where it stopped.
+const PASSES: usize = 5;
+/// Contacts are solved once a pass changes no contact speed by more than this part of what gravity
+/// adds in a step. Single precision allows no more.
+const TOLERANCE: f64 = 1e-3;
+
+const NO_LIMITS: &str = "fn find_limits() -> bool { return false; }
+fn sweep_limits() -> vec2f { return vec2f(); }
+fn jump_limits(beta: f32, keep: f32) {}
+";
+
+/// Pick the collision routine of a pair of shapes; the normal points from the first to the second.
+fn collisions(s: &mut String, kinds: &[(u32, u32)]) {
+    s.push_str("fn size(g: u32) -> vec3f { let i = GEOMS + 4u * g; return vec3f(tf[i], tf[i + 1u], tf[i + 2u]); }\n");
+    s.push_str("fn along(g: u32) -> vec3f { return rot(gq[g], vec3f(0.0, 0.0, tf[GEOMS + 4u * g + 1u])); }\n");
+    s.push_str("fn collide(kind: u32, first: u32, second: u32) {\n    switch kind {\n");
+    for (i, &(a, b)) in kinds.iter().enumerate() {
+        let flip = a > b;
+        let (x, y) = if flip { ("second", "first") } else { ("first", "second") };
+        let call = match (a.min(b), a.max(b)) {
+            (0, 2) => "plane_point(gp[a], gq[a], gp[b], size(b).x, 0u);",
+            (0, 3) => "let d = along(b); let r = size(b).x; plane_point(gp[a], gq[a], gp[b] - d, r, 0u); plane_point(gp[a], gq[a], gp[b] + d, r, 1u);",
+            (0, 4) => "let h = size(b); for (var i = 0u; i < 8u; i++) { let c = select(-h, h, (vec3u(i) & vec3u(1u, 2u, 4u)) != vec3u()); plane_point(gp[a], gq[a], gp[b] + rot(gq[b], c), 0.0, i); }",
+            (1, 2) => "ground_ball(gp[b], size(b).x, 0u);",
+            (1, 3) => "let d = along(b); let r = size(b).x; ground_ball(gp[b] - d, r, 0u); ground_ball(gp[b] + d, r, 2u); ground_ball(gp[b], r, 4u);",
+            (1, 4) => "ground_box(gp[b], gq[b], size(b));",
+            (2, 2) => "points(gp[a], size(a).x, gp[b], size(b).x, 0u);",
+            (2, 3) => "let d = along(b); points(gp[a], size(a).x, on_segment(gp[b] - d, gp[b] + d, gp[a]), size(b).x, 0u);",
+            (2, 4) => "point_box(gp[a], size(a).x, gp[b], gq[b], size(b), 0u);",
+            (3, 3) => "capsule_capsule(gp[a], along(a), size(a).x, gp[b], along(b), size(b).x);",
+            (3, 4) => "capsule_box(gp[a], along(a), size(a).x, gp[b], gq[b], size(b));",
+            (4, 4) => "box_box(gp[a], gq[a], size(a), gp[b], gq[b], size(b));",
+            _ => "",
+        };
+        let sign = if flip { "now_flip = -1.0; " } else { "" };
+        writeln!(s, "        case {i}u: {{ let a = {x}; let b = {y}; {sign}{call} }}").unwrap();
+    }
+    s.push_str("        default: {}\n    }\n}\n");
+}
+
+struct Writer<'a> {
+    m: &'a Model,
+    extras: Extras,
+    still: &'a [usize],
+    rows: &'a [usize],
+    chains: &'a [Vec<usize>],
+}
+
+impl Writer<'_> {
+    /// Poses and velocities of all bodies. Vectors are relative to where the root of each tree
+    /// is now, which keeps numbers small far away from the world's origin.
+    fn kinematics(&self, s: &mut String, accelerate: bool) {
+        let m = self.m;
+        for b in 1..m.bodies.len() {
+            let body = &m.bodies[b];
+            let up = body.parent;
+            let joints = &m.joints[m.body_joints[b].clone()];
+            let free = joints.first().is_some_and(|j| j.kind == JointKind::Free);
+            let moving = self.extras.bases && self.still.contains(&b);
+            if up == WORLD {
+                if free {
+                    let a = joints[0].qadr;
+                    writeln!(s, "    org[{b}] = vec3f(q[{a}], q[{}], q[{}]);", a + 1, a + 2).unwrap();
+                    writeln!(s, "    var q{b} = vec4f(q[{}], q[{}], q[{}], q[{}]);", a + 4, a + 5, a + 6, a + 3).unwrap();
+                } else if moving {
+                    let a = 13 * self.still.iter().position(|x| *x == b).unwrap();
+                    writeln!(s, "    org[{b}] = vec3f(base[{a}], base[{}], base[{}]);", a + 1, a + 2).unwrap();
+                    writeln!(s, "    var q{b} = vec4f(base[{}], base[{}], base[{}], base[{}]);", a + 4, a + 5, a + 6, a + 3).unwrap();
+                } else {
+                    writeln!(s, "    org[{b}] = {};", v3s(body.local.p)).unwrap();
+                    writeln!(s, "    var q{b} = {};", quat(body.local.q)).unwrap();
+                }
+                writeln!(s, "    var p{b} = vec3f();").unwrap();
+                if moving {
+                    let a = 13 * self.still.iter().position(|x| *x == b).unwrap() + 7;
+                    writeln!(s, "    var va{b} = vec3f(base[{}], base[{}], base[{}]);", a + 3, a + 4, a + 5).unwrap();
+                    writeln!(s, "    var vl{b} = vec3f(base[{a}], base[{}], base[{}]);", a + 1, a + 2).unwrap();
+                    if accelerate {
+                        writeln!(s, "    var aa{b} = surge_a{b};\n    var al{b} = surge_l{b} + cross(vl{b}, va{b});").unwrap();
+                    }
+                } else {
+                    writeln!(s, "    var va{b} = vec3f();\n    var vl{b} = vec3f();").unwrap();
+                    if accelerate {
+                        writeln!(s, "    var aa{b} = vec3f();\n    var al{b} = vec3f();").unwrap();
+                    }
+                }
+            } else {
+                writeln!(s, "    org[{b}] = org[{up}];").unwrap();
+                let l = &body.local;
+                let at = if is_zero(l.p) { format!("p{up}") } else { format!("p{up} + rot(q{up}, {})", v3s(l.p)) };
+                writeln!(s, "    var p{b} = {at};").unwrap();
+                let q = if is_zero(l.q.v) { format!("q{up}") } else { format!("qmul(q{up}, {})", quat(l.q)) };
+                writeln!(s, "    var q{b} = {q};").unwrap();
+                writeln!(s, "    var va{b} = va{up};\n    var vl{b} = vl{up};").unwrap();
+                if accelerate {
+                    writeln!(s, "    var aa{b} = aa{up};\n    var al{b} = al{up};").unwrap();
+                }
+            }
+            for j in joints {
+                let (qa, d) = (j.qadr, j.vadr);
+                match j.kind {
+                    JointKind::Free => {
+                        for (k, e) in [V3::X, V3::Y, V3::Z].into_iter().enumerate() {
+                            if accelerate {
+                                writeln!(s, "    sa[{}] = vec3f(); sl[{}] = {};", d + k, d + k, v3s(e)).unwrap();
+                                writeln!(s, "    sa[{}] = {}; sl[{}] = vec3f();", d + 3 + k, v3s(e), d + 3 + k).unwrap();
+                            }
+                        }
+                        writeln!(s, "    va{b} = vec3f(v[{}], v[{}], v[{}]);", d + 3, d + 4, d + 5).unwrap();
+                        writeln!(s, "    vl{b} = vec3f(v[{d}], v[{}], v[{}]);", d + 1, d + 2).unwrap();
+                        if accelerate {
+                            writeln!(s, "    al{b} += cross(vl{b}, va{b});").unwrap();
+                        }
+                    }
+                    JointKind::Hinge => {
+                        let off = !is_zero(j.anchor);
+                        let anchor = if off { format!("p{b} + rot(q{b}, {})", v3s(j.anchor)) } else { format!("p{b}") };
+                        writeln!(s, "    let c{d} = {anchor};").unwrap();
+                        writeln!(s, "    let a{d} = rot(q{b}, {});", v3s(j.axis)).unwrap();
+                        writeln!(s, "    q{b} = normalize(qmul(q{b}, turn({}, q[{qa}])));", v3s(j.axis)).unwrap();
+                        if off {
+                            writeln!(s, "    p{b} = c{d} - rot(q{b}, {});", v3s(j.anchor)).unwrap();
+                        }
+                        writeln!(s, "    let l{d} = cross(c{d}, a{d});").unwrap();
+                        self.moved(s, b, d, accelerate);
+                    }
+                    JointKind::Slide => {
+                        writeln!(s, "    let l{d} = rot(q{b}, {});\n    let a{d} = vec3f();", v3s(j.axis)).unwrap();
+                        writeln!(s, "    p{b} += l{d} * q[{qa}];").unwrap();
+                        self.moved(s, b, d, accelerate);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Add the motion of joint coordinate `d`, whose axis is (a, l), to body `b`.
+    fn moved(&self, s: &mut String, b: usize, d: usize, accelerate: bool) {
+        if accelerate {
+            writeln!(s, "    sa[{d}] = a{d}; sl[{d}] = l{d};").unwrap();
+            writeln!(s, "    aa{b} += cross(va{b}, a{d}) * v[{d}];").unwrap();
+            writeln!(s, "    al{b} += (cross(va{b}, l{d}) + cross(vl{b}, a{d})) * v[{d}];").unwrap();
+        }
+        writeln!(s, "    va{b} += a{d} * v[{d}];\n    vl{b} += l{d} * v[{d}];").unwrap();
+    }
+
+    /// Unconstrained new velocity as `w`, and what the contacts need: axes, factor, shape poses.
+    fn dynamics(&self, s: &mut String, geoms: &[usize], wrench_at: usize, move_at: usize) {
+        let m = self.m;
+        let (nb, dt) = (m.bodies.len(), m.dt);
+        s.push_str("fn dynamics() {\n");
+        if self.extras.bases {
+            for (i, b) in self.still.iter().enumerate() {
+                for (k, name) in ["surge_l", "surge_a"].into_iter().enumerate() {
+                    let at = |k2: usize| format!("inp[{}u * par.n + env]", move_at + 6 * i + 3 * k + k2);
+                    let now = |k2: usize| 13 * i + 7 + 3 * k + k2;
+                    writeln!(s, "    let {name}{b} = (vec3f({}, {}, {}) - vec3f(base[{}], base[{}], base[{}])) / DT;",
+                        at(0), at(1), at(2), now(0), now(1), now(2)).unwrap();
+                }
+            }
+        }
+        self.kinematics(s, true);
+        for (i, g) in geoms.iter().enumerate() {
+            let g = &m.geoms[*g];
+            if g.body == WORLD {
+                writeln!(s, "    gp[{i}] = {}; gq[{i}] = {};", v3s(g.local.p), quat(g.local.q)).unwrap();
+            } else {
+                let b = g.body;
+                writeln!(s, "    gp[{i}] = org[{b}] + p{b} + rot(q{b}, {}); gq[{i}] = qmul(q{b}, {});", v3s(g.local.p), quat(g.local.q)).unwrap();
+            }
+        }
+        // Inertia about the root, and the force each body needs for its motion.
+        for b in 1..nb {
+            if self.chains[b].is_empty() {
+                continue;
+            }
+            let body = &m.bodies[b];
+            let i = body.inertia.c;
+            writeln!(s, "    let com{b} = p{b} + rot(q{b}, {});", v3s(body.com)).unwrap();
+            writeln!(s, "    var h{b} = {} * com{b};\n    var m{b} = {};", f(body.mass), f(body.mass)).unwrap();
+            let round = i[0].x == i[1].y && i[1].y == i[2].z && i[0].y == 0.0 && i[0].z == 0.0 && i[1].z == 0.0;
+            if round {
+                let x = f(i[0].x);
+                writeln!(s, "    var i{b} = offset(m{b}, com{b}) + mat3x3f({x}, 0.0, 0.0, 0.0, {x}, 0.0, 0.0, 0.0, {x});").unwrap();
+            } else {
+                writeln!(s, "    let r{b} = matrix(q{b});").unwrap();
+                writeln!(s, "    var i{b} = offset(m{b}, com{b}) + r{b} * mat3x3f({}, {}, {}) * transpose(r{b});", v3s(i[0]), v3s(i[1]), v3s(i[2])).unwrap();
+            }
+            writeln!(s, "    let ga{b} = al{b} - {};", v3s(m.gravity)).unwrap();
+            writeln!(s, "    let na{b} = i{b} * va{b} + cross(h{b}, vl{b});").unwrap();
+            writeln!(s, "    let nl{b} = m{b} * vl{b} + cross(va{b}, h{b});").unwrap();
+            writeln!(s, "    var fa{b} = i{b} * aa{b} + cross(h{b}, ga{b}) + cross(va{b}, na{b}) + cross(vl{b}, nl{b});").unwrap();
+            writeln!(s, "    var fl{b} = m{b} * ga{b} + cross(aa{b}, h{b}) + cross(va{b}, nl{b});").unwrap();
+            if self.extras.wrench {
+                let at = |k: usize| format!("inp[{}u * par.n + env]", wrench_at + 6 * b + k);
+                writeln!(s, "    let xf{b} = vec3f({}, {}, {});", at(0), at(1), at(2)).unwrap();
+                writeln!(s, "    fa{b} -= vec3f({}, {}, {}) + cross(com{b}, xf{b});\n    fl{b} -= xf{b};", at(3), at(4), at(5)).unwrap();
+            }
+        }
+        // Children first: forces and inertias add up toward the root.
+        for b in (1..nb).rev() {
+            let up = m.bodies[b].parent;
+            if up != WORLD && !self.chains[up].is_empty() {
+                writeln!(s, "    fa{up} += fa{b}; fl{up} += fl{b}; h{up} += h{b}; m{up} += m{b}; i{up} += i{b};").unwrap();
+            }
+        }
+        for j in &m.joints {
+            for d in j.vadr..j.vadr + j.nv() {
+                let b = m.dof_body[d];
+                writeln!(s, "    let fn{d} = i{b} * sa[{d}] + cross(h{b}, sl[{d}]);\n    let ff{d} = m{b} * sl[{d}] + cross(sa[{d}], h{b});").unwrap();
+                let mut k = Some(d);
+                while let Some(i) = k {
+                    writeln!(s, "    var m{d}_{i} = dot(sa[{i}], fn{d}) + dot(sl[{i}], ff{d});").unwrap();
+                    k = m.dof_parent[i];
+                }
+                let damp = dt * (j.damping + dt * j.stiffness);
+                writeln!(s, "    m{d}_{d} += {};", f(j.armature + damp)).unwrap();
+                write!(s, "    var x{d} = -DT * (dot(sa[{d}], fa{b}) + dot(sl[{d}], fl{b}))").unwrap();
+                if damp != 0.0 {
+                    write!(s, " - {} * v[{d}]", f(damp)).unwrap();
+                }
+                if j.kind != JointKind::Free && j.stiffness != 0.0 {
+                    write!(s, " - {} * q[{}]", f(dt * j.stiffness), j.qadr).unwrap();
+                }
+                s.push_str(";\n");
+            }
+        }
+        for (i, a) in m.actuators.iter().enumerate() {
+            let j = &m.joints[a.joint];
+            let ctrl = format!("inp[{i}u * par.n + env]");
+            let force = match a.drive {
+                Drive::Force { gear } => format!("{} * {ctrl}", f(gear)),
+                Drive::Position { kp } => format!("{} * ({ctrl} - q[{}])", f(kp), j.qadr),
+            };
+            let most = f(a.max_force.min(1e30));
+            writeln!(s, "    x{} += DT * clamp({force}, -{most}, {most});", j.vadr).unwrap();
+        }
+        // M = L' D L, and x = L^-T tau on the way.
+        for k in (0..m.nv).rev() {
+            writeln!(s, "    let inv{k} = 1.0 / m{k}_{k};").unwrap();
+            let up: Vec<usize> = std::iter::successors(m.dof_parent[k], |i| m.dof_parent[*i]).collect();
+            for (n, i) in up.iter().enumerate() {
+                writeln!(s, "    let e{k}_{i} = m{k}_{i} * inv{k};").unwrap();
+                for j in &up[n..] {
+                    writeln!(s, "    m{i}_{j} -= e{k}_{i} * m{k}_{j};").unwrap();
+                }
+                writeln!(s, "    x{i} -= e{k}_{i} * x{k};").unwrap();
+                writeln!(s, "    low[{}] = e{k}_{i};", self.rows[k] + up.len() - 1 - n).unwrap();
+            }
+            writeln!(s, "    let di{k} = sqrt(inv{k});\n    dinv[{k}] = di{k};").unwrap();
+            write!(s, "    w[{k}] = x{k} * di{k} + (v[{k}]").unwrap();
+            for i in &up {
+                write!(s, " + e{k}_{i} * v[{i}]").unwrap();
+            }
+            writeln!(s, ") * m{k}_{k} * di{k};").unwrap();
+        }
+        if self.extras.bases {
+            for i in 0..self.still.len() {
+                for k in 0..6 {
+                    writeln!(s, "    base[{}] = inp[{}u * par.n + env];", 13 * i + 7 + k, move_at + 6 * i + k).unwrap();
+                }
+            }
+        }
+        s.push_str("}\n");
+    }
+
+    /// Velocities from `w`, then positions.
+    fn finish(&self, s: &mut String) {
+        let m = self.m;
+        s.push_str("fn velocities() {\n");
+        for k in 0..m.nv {
+            write!(s, "    let v{k} = w[{k}] * dinv[{k}]").unwrap();
+            let up: Vec<usize> = std::iter::successors(m.dof_parent[k], |i| m.dof_parent[*i]).collect();
+            for (n, i) in up.iter().enumerate() {
+                write!(s, " - low[{}] * v{i}", self.rows[k] + up.len() - 1 - n).unwrap();
+            }
+            writeln!(s, ";\n    v[{k}] = v{k};").unwrap();
+        }
+        s.push_str("}\nfn finish() {\n    velocities();\n");
+        for j in &m.joints {
+            let (a, d) = (j.qadr, j.vadr);
+            if j.kind == JointKind::Free {
+                for k in 0..3 {
+                    writeln!(s, "    q[{}] += DT * v[{}];", a + k, d + k).unwrap();
+                }
+                writeln!(s, "    let t{d} = normalize(qmul(rotvec(DT * vec3f(v[{}], v[{}], v[{}])), vec4f(q[{}], q[{}], q[{}], q[{}])));",
+                    d + 3, d + 4, d + 5, a + 4, a + 5, a + 6, a + 3).unwrap();
+                writeln!(s, "    q[{}] = t{d}.w; q[{}] = t{d}.x; q[{}] = t{d}.y; q[{}] = t{d}.z;", a + 3, a + 4, a + 5, a + 6).unwrap();
+            } else {
+                writeln!(s, "    q[{a}] += DT * v[{d}];").unwrap();
+            }
+        }
+        if self.extras.bases {
+            s.push_str(
+                "    for (var i = 0u; i < NBASE; i += 13u) {\n\
+                 \x20       for (var k = 0u; k < 3u; k++) { base[i + k] += DT * base[i + 7u + k]; }\n\
+                 \x20       let turned = normalize(qmul(rotvec(DT * vec3f(base[i + 10u], base[i + 11u], base[i + 12u])), vec4f(base[i + 4u], base[i + 5u], base[i + 6u], base[i + 3u])));\n\
+                 \x20       base[i + 3u] = turned.w; base[i + 4u] = turned.x; base[i + 5u] = turned.y; base[i + 6u] = turned.z;\n    }\n");
+        }
+        s.push_str("}\n");
+    }
+
+    fn outputs(&self, s: &mut String, touches: usize) {
+        let nb = self.m.bodies.len();
+        s.push_str("fn put(k: u32, x: f32) { outp[k * par.n + env] = x; }\n");
+        s.push_str("fn put3(k: u32, x: vec3f) { put(k, x.x); put(k + 1u, x.y); put(k + 2u, x.z); }\n");
+        s.push_str("fn outputs() {\n");
+        self.kinematics(s, false);
+        writeln!(s, "    put3(0u, vec3f()); put({}u, 1.0); put3({}u, vec3f());", 3 * nb, 3 * nb + 1).unwrap();
+        writeln!(s, "    put3({}u, vec3f()); put3({}u, vec3f());", 7 * nb, 10 * nb).unwrap();
+        for b in 1..nb {
+            writeln!(s, "    put3({}u, org[{b}] + p{b});", 3 * b).unwrap();
+            writeln!(s, "    put({}u, q{b}.w); put3({}u, q{b}.xyz);", 3 * nb + 4 * b, 3 * nb + 4 * b + 1).unwrap();
+            writeln!(s, "    put3({}u, vl{b} + cross(va{b}, p{b}));", 7 * nb + 3 * b).unwrap();
+            writeln!(s, "    put3({}u, va{b});", 10 * nb + 3 * b).unwrap();
+        }
+        let at = 13 * nb;
+        writeln!(s, "    for (var k = 0u; k < NTOUCH; k++) {{ put3({at}u + 4u * k, touch[k].xyz); put({}u + 4u * k, touch[k].w); }}", at + 3).unwrap();
+        let at = at + 4 * touches;
+        writeln!(s, "    put({at}u, f32(lost)); put({}u, f32(iterations));", at + 1).unwrap();
+        writeln!(s, "    for (var k = 0u; k < NQ; k++) {{ put({}u + k, q[k]); }}", at + 2).unwrap();
+        writeln!(s, "    for (var k = 0u; k < NV; k++) {{ put({}u + k, v[k]); }}\n}}", at + 2 + self.m.nq).unwrap();
+    }
+
+    /// Velocity of the second body's moving base against the first one's, at a point.
+    fn drift(&self, s: &mut String) {
+        if !self.extras.bases {
+            s.push_str("fn base_drift(a: u32, b: u32, p: vec3f) -> vec3f { return vec3f(); }\n");
+            return;
+        }
+        s.push_str("fn base_speed(body: u32, p: vec3f) -> vec3f {\n    var i = 0u;\n    switch body {\n");
+        for b in 1..self.m.bodies.len() {
+            if let Some(i) = self.still.iter().position(|x| *x == self.m.root_of(b)) {
+                writeln!(s, "        case {b}u: {{ i = {}u; }}", 13 * i).unwrap();
+            }
+        }
+        s.push_str(
+            "        default: { return vec3f(); }\n    }\n\
+             \x20   let lin = vec3f(base[i + 7u], base[i + 8u], base[i + 9u]);\n\
+             \x20   let ang = vec3f(base[i + 10u], base[i + 11u], base[i + 12u]);\n\
+             \x20   if all(ang == vec3f()) { return lin; }\n\
+             \x20   let r = p - org[body];\n\
+             \x20   return lin + (rot(rotvec(ang * DT), r) - r) / DT;\n}\n\
+             fn base_drift(a: u32, b: u32, p: vec3f) -> vec3f { return base_speed(b, p) - base_speed(a, p); }\n");
+    }
+}

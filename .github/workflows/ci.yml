@@ -1,0 +1,72 @@
+name: ci
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - run: cargo build --release --workspace
+      - run: cargo build --release -p bourbon-gpu
+      - run: cargo test --release --workspace
+      - run: pip install pytest ./python
+      - run: python -m pytest python/tests
+      - name: C and C++ examples
+        run: |
+          flags="-Icrates/capi/include -Ltarget/release -lbourbon_core -Wl,-rpath,$PWD/target/release -lm"
+          cc examples/pendulum.c $flags -o pendulum && ./pendulum
+          c++ -std=c++17 examples/train.cpp $flags -o train && ./train
+
+  wheels:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, image: quay.io/pypa/manylinux_2_28_x86_64 }
+          - { os: ubuntu-24.04-arm, image: quay.io/pypa/manylinux_2_28_aarch64 }
+          - { os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build in an old Linux image, so the wheel runs on most distributions
+        if: matrix.image
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src ${{ matrix.image }} bash -ec '
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            . "$HOME/.cargo/env"
+            /opt/python/cp312-cp312/bin/pip wheel --no-deps -w raw ./python
+            auditwheel repair raw/*.whl -w dist'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+      - if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          _PYTHON_HOST_PLATFORM: macosx-11.0-arm64
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          pip wheel --no-deps -w dist ./python
+      - run: pip install dist/*.whl && bourbon train cartpole --preset quick
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}
+          path: dist/*.whl

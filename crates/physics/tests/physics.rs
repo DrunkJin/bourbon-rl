@@ -1,0 +1,250 @@
+use physics::*;
+use std::sync::Arc;
+
+fn sim(m: Model) -> Sim {
+    Sim::new(Arc::new(m.finalize()))
+}
+
+fn run(s: &mut Sim, seconds: f64) {
+    for _ in 0..(seconds / s.model.dt).round() as usize {
+        s.step();
+    }
+    assert!(s.is_finite());
+}
+
+fn cube(m: &mut Model, p: V3, half: f64) -> usize {
+    let b = m.body(WORLD, p);
+    m.joint(b, Joint::free());
+    m.geom(b, Geom::new(Shape::Box { half: v3(half, half, half) }, 1.0));
+    b
+}
+
+#[test]
+fn free_fall_matches_closed_form() {
+    let mut m = Model::new();
+    m.dt = 1e-4;
+    let b = cube(&mut m, v3(0.0, 0.0, 10.0), 0.1);
+    let mut s = sim(m);
+    run(&mut s, 1.0);
+    assert!((s.pose[b].p.z - (10.0 - 0.5 * 9.81)).abs() < 1e-3);
+}
+
+#[test]
+fn pendulum_period_matches_theory() {
+    // Point-like bob on a 1 m arm, small angle.
+    let mut m = Model::new();
+    m.dt = 1e-4;
+    let b = m.body(WORLD, V3::ZERO);
+    let j = m.joint(b, Joint::hinge(V3::Y));
+    m.geom(b, Geom::new(Shape::Sphere { r: 0.001 }, 1.0).at(v3(0.0, 0.0, -1.0)));
+    let mut s = sim(m);
+    s.q[0] = 0.02;
+    let mut crossings = vec![];
+    let mut prev = s.joint_q(j);
+    while crossings.len() < 3 {
+        s.step();
+        let q = s.joint_q(j);
+        if prev.signum() != q.signum() {
+            crossings.push(s.time);
+        }
+        prev = q;
+        assert!(s.time < 10.0);
+    }
+    let period = crossings[2] - crossings[0];
+    let theory = 2.0 * std::f64::consts::PI / 9.81f64.sqrt();
+    assert!((period - theory).abs() < 1e-3, "{period} vs {theory}");
+}
+
+/// Chain with non-parallel axes, offset anchors and a slide joint.
+fn chain(root_free: bool) -> Model {
+    let mut m = Model::new();
+    m.dt = 1e-4;
+    let mut parent = WORLD;
+    if root_free {
+        parent = m.body(WORLD, v3(0.3, -0.2, 1.0));
+        m.joint(parent, Joint::free());
+        m.geom(parent, Geom::new(Shape::Box { half: v3(0.2, 0.1, 0.05) }, 2.0));
+    }
+    for (i, axis) in [V3::Y, V3::X, v3(1.0, 1.0, 0.3)].into_iter().enumerate() {
+        let b = m.body(parent, v3(0.05, 0.0, -0.3));
+        m.joint(b, Joint::hinge(axis).anchor(v3(0.01, 0.02, 0.03)));
+        if i == 1 {
+            m.joint(b, Joint::slide(v3(0.2, 0.0, 1.0)).stiffness(0.0));
+        }
+        let end = v3(0.02, 0.03, -0.3);
+        m.geom(b, Geom::capsule_between(V3::ZERO, end, 0.03, 0.7).visual_only());
+        parent = b;
+    }
+    m
+}
+
+#[test]
+fn articulated_chain_conserves_energy() {
+    let mut s = sim(chain(false));
+    for (i, v) in s.v.iter_mut().enumerate() {
+        *v = [1.0, -2.0, 0.1, 1.5][i];
+    }
+    s.forward();
+    let e0 = s.energy();
+    let mut worst: f64 = 0.0;
+    for _ in 0..5000 {
+        s.step();
+        worst = worst.max((s.energy() - e0).abs());
+    }
+    assert!(worst < 0.02, "energy drift {worst} J");
+}
+
+#[test]
+fn floating_chain_conserves_momentum() {
+    let mut m = chain(true);
+    m.gravity = V3::ZERO;
+    let mut s = sim(m);
+    for (i, v) in s.v.iter_mut().enumerate() {
+        *v = 0.4 * ((i as f64) * 1.7).sin() + 0.3;
+    }
+    s.forward();
+    let (p0, l0) = s.momentum();
+    run(&mut s, 0.5);
+    let (p1, l1) = s.momentum();
+    assert!((p1 - p0).norm() < 2e-3, "linear {:?}", p1 - p0);
+    assert!((l1 - l0).norm() < 2e-3, "angular {:?}", l1 - l0);
+}
+
+#[test]
+fn box_rests_and_contact_carries_weight() {
+    let mut m = Model::new();
+    m.ground();
+    let b = cube(&mut m, v3(0.0, 0.0, 0.3), 0.1);
+    let mut s = sim(m);
+    run(&mut s, 2.0);
+    assert!((s.pose[b].p.z - 0.1).abs() < 2e-3, "z {}", s.pose[b].p.z);
+    let force: f64 = s.contacts.iter().map(|c| c.impulse[0]).sum::<f64>() / s.model.dt;
+    assert!((force - 9.81).abs() < 0.05, "force {force}");
+    assert!(s.v.iter().all(|v| v.abs() < 1e-3));
+}
+
+#[test]
+fn friction_cone_on_slope() {
+    // tan(20 deg) = 0.364: mu 0.5 holds, mu 0.2 slides at g (sin - mu cos).
+    let angle = 20f64.to_radians();
+    for (mu, slides) in [(0.5, false), (0.2, true)] {
+        let mut m = Model::new();
+        m.gravity = v3(9.81 * angle.sin(), 0.0, -9.81 * angle.cos());
+        m.geom(WORLD, Geom::new(Shape::Plane, 0.0).friction(mu));
+        let b = m.body(WORLD, v3(0.0, 0.0, 0.05));
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Box { half: v3(0.2, 0.2, 0.05) }, 1.0).friction(mu));
+        let mut s = sim(m);
+        run(&mut s, 1.0);
+        let x = s.pose[b].p.x;
+        if slides {
+            let theory = 0.5 * 9.81 * (angle.sin() - mu * angle.cos());
+            assert!((x - theory).abs() < 0.02, "slide {x} vs {theory}");
+        } else {
+            assert!(x.abs() < 5e-3, "crept {x}");
+        }
+    }
+}
+
+#[test]
+fn box_stack_is_stable() {
+    let mut m = Model::new();
+    m.ground();
+    let ids: Vec<usize> =
+        (0..4).map(|i| cube(&mut m, v3(0.0, 0.0, 0.1 + 0.201 * i as f64), 0.1)).collect();
+    let mut s = sim(m);
+    run(&mut s, 3.0);
+    for (i, &b) in ids.iter().enumerate() {
+        let p = s.pose[b].p;
+        assert!((p.z - (0.1 + 0.2 * i as f64)).abs() < 0.01, "box {i} at {p:?}");
+        assert!(p.x.abs() < 0.01 && p.y.abs() < 0.01, "box {i} at {p:?}");
+    }
+}
+
+#[test]
+fn joint_limit_holds() {
+    let mut m = Model::new();
+    let b = m.body(WORLD, V3::ZERO);
+    let j = m.joint(b, Joint::hinge(V3::Y).limit(-0.5, 0.5));
+    m.geom(b, Geom::capsule_between(V3::ZERO, v3(1.0, 0.0, 0.0), 0.05, 1.0));
+    let mut s = sim(m);
+    run(&mut s, 2.0);
+    assert!((s.joint_q(j) - 0.5).abs() < 5e-3, "q {}", s.joint_q(j));
+}
+
+#[test]
+fn stiff_position_drive_tracks() {
+    let mut m = Model::new();
+    m.gravity = V3::ZERO;
+    let b = m.body(WORLD, V3::ZERO);
+    let j = m.joint(b, Joint::hinge(V3::Y).damping(5.0));
+    m.geom(b, Geom::capsule_between(V3::ZERO, v3(0.3, 0.0, 0.0), 0.03, 0.5));
+    m.actuator(j, Drive::Position { kp: 100.0 }, 50.0);
+    let mut s = sim(m);
+    s.ctrl[0] = 0.7;
+    run(&mut s, 1.0);
+    assert!((s.joint_q(j) - 0.7).abs() < 1e-3);
+}
+
+/// Every pair type: overlapping shapes must separate, with the normal from A to B.
+#[test]
+fn all_primitive_pairs_separate() {
+    let shapes = [
+        Shape::Sphere { r: 0.1 },
+        Shape::Capsule { r: 0.07, half: 0.1 },
+        Shape::Box { half: v3(0.1, 0.12, 0.08) },
+    ];
+    for a in shapes {
+        for b in shapes {
+            for k in 0..20 {
+                let t = k as f64;
+                let dir = v3(t.sin(), (1.3 * t).cos(), (0.7 * t).sin()).unit_or(V3::X);
+                let mut m = Model::new();
+                m.gravity = V3::ZERO;
+                for (i, shape) in [a, b].into_iter().enumerate() {
+                    let body = m.body(WORLD, dir * (0.1 * i as f64));
+                    m.joint(body, Joint::free());
+                    m.geom(body, Geom::new(shape, 1.0));
+                }
+                let mut s = sim(m);
+                let spin = Quat::from_rotvec(v3(t, 0.5 * t, -t));
+                s.set_free_pose(1, Pose { p: dir * 0.1, q: spin });
+                s.forward();
+                s.step();
+                assert!(!s.contacts.is_empty(), "{a:?} {b:?} no contact");
+                run(&mut s, 1.0);
+                let deepest = s.contacts.iter().map(|c| c.gap).fold(0.0, f64::min);
+                assert!(deepest > -2e-3, "{a:?} {b:?} case {k}: still {deepest}");
+                let speed = s.v.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                assert!(speed < 30.0, "{a:?} {b:?} case {k}: exploded {speed}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_ball_bounces_to_the_right_height() {
+    for (e, slack) in [(0.0, 0.005), (0.5, 0.03), (0.8, 0.03)] {
+        let mut m = Model::new();
+        m.dt = 0.001;
+        m.ground();
+        let b = m.body(WORLD, v3(0.0, 0.0, 1.1));
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Sphere { r: 0.1 }, 1.0).bounce(e));
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        while s.time < 0.46 {
+            s.step();
+        }
+        let mut top: f64 = 0.0;
+        while s.time < 1.2 {
+            s.step();
+            top = top.max(s.pose[b].p.z - 0.1);
+        }
+        // Drop height 1 m, so the rebound reaches e squared.
+        assert!((top - e * e).abs() < slack, "bounce {e}: height {top}");
+        for _ in 0..12000 {
+            s.step();
+        }
+        assert!(s.v.iter().all(|v| v.abs() < 1e-3), "bounce {e} never comes to rest");
+    }
+}

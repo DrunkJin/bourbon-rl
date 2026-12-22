@@ -1,0 +1,109 @@
+"""Find common mistakes in a task before spending time on training."""
+import numpy as np
+
+from ._lib import Error
+from .env import join, make, parts, split
+
+
+def check(task, seconds=4, num_envs=32, seed=1, verbose=True, threads=0):
+    """Try a task with still and random actions. Returns a list of (level, message)."""
+    found = []
+
+    def say(level, text):
+        if (level, text) not in found:
+            found.append((level, text))
+
+    try:
+        _run(task, seconds, num_envs, seed, threads, say)
+    except (Error, ValueError, TypeError, KeyError) as e:
+        say("error", f"{type(e).__name__}: {e}")
+    if verbose:
+        for level, text in found:
+            print(f"[{level}] {text}")
+        if not found:
+            print("no problems found")
+    return found
+
+
+def _run(task, seconds, n, seed, threads, say):
+    env = make(task, n, seed, threads)
+    teams = parts(env)
+    steps = max(20, round(seconds / env.control_dt))
+    first, again = split(env, env.reset(seed)), split(env, env.reset(seed))
+    if any(not np.array_equal(first[k], again[k]) for k in teams):
+        say("error", "reset(seed) gives different observations each time; "
+                     "use the `rng` argument for all randomness")
+    if n > 1 and all(np.ptp(first[k].reshape(n, -1), axis=0).max() == 0 for k in teams):
+        say("note", "every episode starts the same; use `rng` in reset() for variety, or "
+                    "evaluate() repeats one episode")
+    if hasattr(env, "sim"):
+        _start_pose(env, say)
+
+    rng = np.random.default_rng(seed)
+    runs = {}
+    for mode in ("still", "random"):
+        obs = split(env, env.reset(seed))
+        seen, rewards = {k: [obs[k]] for k in teams}, {k: [] for k in teams}
+        for step in range(steps):
+            act = {}
+            for k, t in teams.items():
+                shape = (t.num_envs, t.act_dim)
+                act[k] = np.zeros(shape) if mode == "still" else rng.integers(
+                    0, t.choices, shape) if t.choices else rng.uniform(-1, 1, shape)
+            _, reward, term, _, info = env.step(join(env, act))
+            reward, term = split(env, reward), split(env, term)
+            last = split(env, info["final_obs"])
+            for k in teams:
+                of = f" of {k!r}" if k else ""
+                for what, x in (("observe", last[k]), ("reward", reward[k])):
+                    if not np.isfinite(x).all():
+                        i = int(np.argwhere(~np.isfinite(x.reshape(len(x), -1)))[0][1])
+                        where = f" (observation column {i})" if what == "observe" else ""
+                        say("error", f"{what}{of} returned nan or inf at step {step + 1}{where}")
+                        return
+                seen[k].append(last[k])
+                rewards[k].append(reward[k])
+                if step == 0 and term[k].mean() > .5:
+                    say("error", "most episodes end on the first step; "
+                                 "check terminated() against the start pose")
+        runs[mode] = seen, rewards
+    for k, t in teams.items():
+        of = f" of {k!r}" if k else ""
+        (s_obs, s_rew), (r_obs, r_rew) = (
+            (np.array(o[k]), np.array(r[k])) for o, r in (runs["still"], runs["random"]))
+        if np.allclose(s_obs, r_obs, atol=1e-7):
+            say("error", f"actions do not change the observations{of}; "
+                         "check the motors or control(), or observe what they move")
+        both = np.concatenate([s_rew, r_rew])
+        if np.ptp(both) < 1e-7:
+            say("error", f"the reward{of} is constant, so there is nothing to learn")
+        everything = np.concatenate([s_obs, r_obs]).reshape(-1, t.obs_dim)
+        flat = np.flatnonzero(np.ptp(everything, axis=0) < 1e-9)
+        if len(flat):
+            say("note", f"observation columns {flat[:12].tolist()}{of} never change")
+        if (big := np.abs(both).max()) > 100:
+            say("warning", f"rewards{of} reach {big:.3g}; keep them around 1 per step")
+
+
+def _start_pose(env, say):
+    """Contacts and limits at the start: a body stuck in the ground jumps at step one."""
+    sim, world = env.sim, env.sim.world
+    q = sim.read("q")
+    for b in world.bodies:
+        for j in b.joints:
+            if j["lo"] < j["hi"]:
+                x = q[:, sim.q_of[j["name"]]]
+                if (x < j["lo"] - 0.02).any() or (x > j["hi"] + 0.02).any():
+                    say("error", f"joint {j['name']!r} starts outside its limits "
+                                 f"{(j['lo'], j['hi'])}")
+    weight = sum(s[4] for b in world.bodies for s in b.shapes) + sum(
+        b.mass_properties[0] for b in world.bodies if b.mass_properties)
+    sim.step(np.tile(env._home, (sim.count, 1)), 1)
+    force = np.linalg.norm(sim.read("contact"), axis=2).max()
+    # Pushing out a deep overlap at 1 m/s needs far more force than standing does.
+    if force > 20 * max(weight, 1e-3) * 9.81:
+        say("warning", "parts overlap at the start (large contact force); "
+                       "move the bodies apart")
+    fast = np.abs(sim.read("v")).max()
+    if fast > 50:
+        say("warning", f"speeds reach {fast:.3g} after one step; the start pose may be invalid")

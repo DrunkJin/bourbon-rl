@@ -1,0 +1,160 @@
+//! Accuracy of the integrators, against fine-step references and MuJoCo trajectories.
+
+use physics::*;
+use std::sync::Arc;
+
+/// Free-floating or fixed three-link chain with skew axes: strongly nonlinear.
+fn chain(free: bool, dt: f64, integrator: Integrator) -> Sim {
+    let mut m = Model::new();
+    m.dt = dt;
+    m.integrator = integrator;
+    let mut parent = WORLD;
+    if free {
+        parent = m.body(WORLD, v3(0.0, 0.0, 1.0));
+        m.joint(parent, Joint::free());
+        m.geom(parent, Geom::new(Shape::Box { half: v3(0.2, 0.1, 0.05) }, 2.0).visual_only());
+    }
+    for axis in [V3::Y, V3::X, V3::Y] {
+        let b = m.body(parent, if parent == WORLD { V3::ZERO } else { v3(0.0, 0.0, -0.3) });
+        m.joint(b, Joint::hinge(axis));
+        let end = v3(0.0, 0.0, -0.3);
+        m.geom(b, Geom::capsule_between(V3::ZERO, end, 0.04, 1.0).visual_only());
+        parent = b;
+    }
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    let n = s.q.len();
+    s.q[n - 3..].copy_from_slice(&[1.2, 0.6, -0.8]);
+    let n = s.v.len();
+    s.v[n - 3..].copy_from_slice(&[0.5, -1.0, 2.0]);
+    s.forward();
+    s
+}
+
+fn after(mut s: Sim, seconds: f64) -> Vec<f64> {
+    for _ in 0..(seconds / s.model.dt).round() as usize {
+        s.step();
+    }
+    s.q
+}
+
+fn worst(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max)
+}
+
+#[test]
+fn integrators_converge_at_their_order() {
+    for free in [false, true] {
+        let truth = after(chain(free, 1e-4, Integrator::Rk4), 1.0);
+        let error = |dt, i| worst(&after(chain(free, dt, i), 1.0), &truth);
+        let (e1, e2) = (error(4e-3, Integrator::SemiImplicit), error(2e-3, Integrator::SemiImplicit));
+        let (r1, r2) = (error(8e-3, Integrator::Rk4), error(4e-3, Integrator::Rk4));
+        println!("free {free}: semi-implicit {e1:.2e} {e2:.2e}, rk4 {r1:.2e} {r2:.2e}");
+        assert!((1.6..2.6).contains(&(e1 / e2)), "first order ratio {}", e1 / e2);
+        assert!(r1 / r2 > 7.0, "high order ratio {}", r1 / r2);
+        assert!(r2 < 1e-3 * e1, "rk4 {r2} vs semi-implicit {e1}");
+    }
+}
+
+#[test]
+fn rk4_keeps_energy_for_ten_seconds() {
+    let mut s = chain(false, 2e-3, Integrator::Rk4);
+    let e0 = s.energy();
+    for _ in 0..5000 {
+        s.step();
+    }
+    assert!((s.energy() - e0).abs() < 1e-4, "drift {}", s.energy() - e0);
+}
+
+/// Printed for comparison with other engines: `cargo test accuracy_dump -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn accuracy_dump() {
+    for t in [0.5, 1.0, 2.0] {
+        println!("REF {t} {:?}", after(chain(false, 1e-3, Integrator::Rk4), t));
+    }
+}
+
+/// Free bodies on a plane; gravity along x imitates a slope.
+fn on_plane(dt: f64, integrator: Integrator, mu: f64, tilt: f64, bodies: &[(Shape, f64, f64)]) -> Sim {
+    let mut m = Model::new();
+    (m.dt, m.integrator) = (dt, integrator);
+    m.gravity = v3(9.81 * tilt.sin(), 0.0, -9.81 * tilt.cos());
+    let ground = m.ground();
+    m.geoms[ground].friction = mu;
+    for &(shape, mass, z) in bodies {
+        let b = m.body(WORLD, v3(0.0, 0.0, z));
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(shape, mass).friction(mu));
+    }
+    Sim::new(Arc::new(m.finalize()))
+}
+
+#[test]
+fn rk4_slides_and_rolls_exactly_under_constant_force() {
+    let tilt = 20f64.to_radians();
+    let cube = Shape::Box { half: v3(0.1, 0.1, 0.1) };
+    let ball = Shape::Sphere { r: 0.1 };
+    let slide = 9.81 * (tilt.sin() - 0.2 * tilt.cos());
+    let roll = 5.0 / 7.0 * 9.81 * tilt.sin();
+    for (shape, mu, a) in [(cube, 0.2, slide), (ball, 0.8, roll)] {
+        let mut s = on_plane(0.004, Integrator::Rk4, mu, tilt, &[(shape, 1.0, 0.1)]);
+        for _ in 0..500 {
+            s.step();
+        }
+        let want = 0.5 * a * 4.0;
+        assert!((s.pose[1].p.x - want).abs() < 1e-8 * want, "{} vs {want}", s.pose[1].p.x);
+    }
+}
+
+#[test]
+fn stacks_and_heavy_loads_stand_at_large_steps() {
+    let cube = Shape::Box { half: v3(0.1, 0.1, 0.1) };
+    let tower: Vec<_> = (0..10).map(|i| (cube, 1.0, 0.1 + 0.2 * i as f64)).collect();
+    let heavy = vec![(cube, 1.0, 0.1), (cube, 100.0, 0.3)];
+    for bodies in [tower, heavy] {
+        for integrator in [Integrator::SemiImplicit, Integrator::Rk4] {
+            let mut s = on_plane(0.008, integrator, 0.8, 0.0, &bodies);
+            for _ in 0..1250 {
+                s.step();
+            }
+            for (pose, b) in s.pose[1..].iter().zip(&bodies) {
+                let off = (pose.p - v3(0.0, 0.0, b.2)).norm();
+                assert!(off < 1e-3, "{integrator:?}: a box moved {off} m");
+            }
+        }
+    }
+}
+
+#[test]
+fn separate_objects_do_not_depend_on_joint_order() {
+    // Two sliders whose coordinates interleave with each other through a shared parent order.
+    let build = |interleaved: bool| {
+        let mut m = Model::new();
+        m.ground();
+        let ball = Geom::new(Shape::Sphere { r: 0.1 }, 1.0);
+        let (a, b) = (m.body(WORLD, v3(0.0, 0.0, 0.5)), m.body(WORLD, v3(2.0, 0.0, 0.5)));
+        let (c, d) = if interleaved {
+            (m.body(a, v3(0.3, 0.0, 0.0)), m.body(b, v3(0.3, 0.0, 0.0)))
+        } else {
+            (m.body(b, v3(0.3, 0.0, 0.0)), m.body(a, v3(0.3, 0.0, 0.0)))
+        };
+        for body in [a, b] {
+            m.joint(body, Joint::free());
+            m.geom(body, ball);
+        }
+        for body in [a.max(b) + 1, a.max(b) + 2] {
+            m.joint(body, Joint::hinge(V3::Y).limit(-1.0, 1.0));
+            m.geom(body, ball);
+        }
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        s.v[3] = 1.0;
+        for _ in 0..400 {
+            s.step();
+        }
+        let (x, y) = if interleaved { (c, d) } else { (d, c) };
+        [s.pose[a].p, s.pose[b].p, s.pose[x].p, s.pose[y].p]
+    };
+    for (p, q) in build(true).into_iter().zip(build(false)) {
+        assert!((p - q).norm() < 1e-6, "{p:?} vs {q:?}");
+    }
+}

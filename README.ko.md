@@ -1,0 +1,236 @@
+# Bourbon
+
+[English](README.md)
+
+세계를 만들고, 그 안의 무엇이든 학습시키고, 그 과정을 브라우저로 보는 강화학습 시뮬레이터입니다.
+로봇, 자동차, 2D 게임, 여러 에이전트의 대결을 같은 방법으로 다룹니다.
+물리 엔진, 신경망, PPO, 렌더러, 동영상 인코더를 모두 Rust로 직접 작성했습니다. GPU 없이도 돌고, 있으면 씁니다.
+
+<p align="center">
+  <img src="docs/media/biped.gif" width="24%" alt="A two-legged character walking">
+  <img src="docs/media/jump.gif" width="24%" alt="A 2D platform game player jumping across gaps">
+  <img src="docs/media/tag.gif" width="24%" alt="A tagger hunting two runners among pillars">
+  <img src="docs/media/car.gif" width="24%" alt="A car steering to a goal">
+</p>
+
+```python
+import bourbon as bb
+
+run = bb.train("cartpole", preset="quick", live=True)   # 학습 과정이 브라우저에 열립니다
+run.show()                                              # 학습된 결과 보기
+```
+
+## 설치
+
+아직 PyPI에 올리지 않았습니다. [Rust](https://rustup.rs)와 Python 3.9 이상이 필요합니다.
+
+```sh
+pip install ./python
+bourbon new my_task.py && python my_task.py      # 작동하는 예제 파일로 시작
+bourbon new game.py --example pong               # 아래 예제 중 하나로 시작
+```
+
+## 내 과제 학습시키기
+
+세계와 과제를 한 파일에 적습니다. 모든 값은 환경 여러 개를 한꺼번에 담은 numpy 배열입니다.
+
+```python
+import numpy as np
+import bourbon as bb
+
+world = bb.World("cart", dt=0.01, ground=False)
+cart = world.body("cart").slide("x", axis="x", limits=(-2, 2)).box((.3, .2, .1), mass=1)
+cart.body("pole").hinge("tilt", axis="y").capsule((0, 0, 0), (0, 0, .8), radius=.03, mass=.1)
+world.motor("x", force=20)
+
+@bb.task(world, control_hz=50, seconds=10)
+class Balance:
+    def reset(self, s, rng):
+        s.set("tilt", rng.uniform(-.05, .05, s.n))
+    def observe(self, s):
+        return [s.q, s.v]
+    def reward(self, s):
+        return 1 - np.abs(s.angle("tilt"))
+    def terminated(self, s):
+        return np.abs(s.angle("tilt")) > .4
+
+bb.show(world)                  # 학습 전에 만든 세계를 눈으로 확인
+bb.check(Balance)               # 흔한 실수를 찾아 줍니다
+run = bb.train(Balance, live=True)
+```
+
+- **2D**: `world.body("body", planar=True)`로 x-z 평면에 묶습니다. 예제: [examples/hopper_2d.py](examples/hopper_2d.py)
+- **3D**: `world.body("body", free=True)`
+- **고정된 벽과 발판**: `world.fixed.box(...)`
+- **튕김**: 도형에 `bounce=0.8`
+- **선택하는 행동**: 과제에 `choices = {"move": ["left", "stay", "right"]}`를 적고 `s.chose("move", "left")`로 읽습니다.
+- **모터 없이 밀기**: `control`에서 `s.push("player", force)`
+- **여러 에이전트**: `@bb.task(world, agents=2)`. 신경망 하나가 모든 에이전트를 맡아 자기 자신과 겨룹니다.
+- **역할별 신경망**: `@bb.task(world, roles={"tagger": 1, "runner": 2})`. 역할마다 관측, 행동, 보상, 신경망이 따로입니다. 예제: [examples/tag.py](examples/tag.py)
+- **지형**: `world.terrain(heights, cell=0.1)`
+- **URDF**: `bb.load_urdf("robot.urdf")`. 지원하지 않는 요소를 만나면 무시하지 않고 오류를 냅니다.
+- **매번 다른 자리의 고정 발판**: 관절 없이 `world.body("pad").box((2, 1, .2))`로 만들고 `reset`에서 `s.place("pad", 위치)`를 부릅니다. 무엇이 부딪혀도 움직이지 않습니다.
+- **움직이는 발판**: 같은 물체를 `control`에서 `s.move("pad", position=path(s.time + s.dt))` 또는 `velocity=속도`로 움직입니다. 정해진 길을 정확히 따라가고 위에 있는 것을 실어 나릅니다.
+- **접촉과 던지기**: `s.touching("ball", "hand")`는 닿았는지, `s.contact("ball", "hand")`는 힘을 줍니다. `reset`에서 `s.place("ball", 위치, velocity=속도)`로 물체를 던집니다.
+- **성공률 보기**: `metrics(self, s)`가 `{"hit": ...}`를 돌려주면 학습 중과 `bb.evaluate`에 표시됩니다. `bb.evaluate(task, "random")`으로 무작위 동작과 비교하세요.
+- **성공과 실패 구분**: `succeeded(self, s)`는 성공으로, `terminated(self, s)`는 실패로 에피소드를 끝냅니다. 평가에 `success_rate`가 나옵니다.
+- **충돌 속도**: `s.impact("ship", "pad")`는 부딪히기 직전 속도(m/s)입니다.
+- **이어서 학습**: `bb.train(Balance, resume=run)` 또는 `resume="runs/Balance"`.
+- **URDF 로봇**: 모터는 직접 붙입니다. `robot.efforts.items()`마다 `robot.motor(joint, force=effort)`를 부르세요.
+- **목표를 피한다면**: 매 스텝 보상을 주면서 목표 도달 때 에피소드를 끝내면 버티는 쪽이 이득입니다. 마지막 보상을 남은 스텝의 보상보다 크게 하세요.
+- **다른 학습 라이브러리**: `bb.to_gym(Balance)`는 Gymnasium 환경, `bb.to_gym(Balance, 64)`는 벡터 환경입니다.
+- **물리가 필요 없는 환경**: `bb.Learner(obs_dim, choices=(3,))` 또는 `bb.Learner(obs_dim, act_dim)`로 PPO만 쓸 수 있습니다.
+
+| 예제 | 내용 | 학습 결과 |
+|---|---|---|
+| [jump_2d.py](examples/jump_2d.py) | 버튼으로 달리고 뛰는 2D 게임 | 평가 100회 중 추락 0회 |
+| [pong.py](examples/pong.py) | 버튼으로 하는 퐁, 양쪽이 서로 다른 정책 | 무작위 상대에게 양쪽 모두 100판 중 100승 |
+| [throw.py](examples/throw.py) | 날아오는 공을 치는 로봇 팔 | 공 100개 중 100개 (무작위 동작은 11개) |
+| [lander.py](examples/lander.py) | 엔진 세 개를 켜고 끄며 착륙하기 | 100번 중 100번 부드럽게 착륙 (무작위 동작은 0번) |
+| [crawler.py](examples/crawler.py) | URDF 로봇이 울퉁불퉁한 땅을 기어가기, 저장한 학습 이어 하기 | 10초에 0.2 m, 이어서 학습한 뒤 1.5 m |
+| [ferry_2d.py](examples/ferry_2d.py) | 움직이는 배와 승강기를 타고 꼭대기로 가는 2D 게임 | 100판 중 95판 도착 (무작위 동작은 0판) |
+| [sumo.py](examples/sumo.py) | 두 선수가 링 밖으로 밀어내기 | 무작위 상대에게 944승 0패 |
+| [tag.py](examples/tag.py) | 술래 1명과 도망자 2명, 역할별 신경망 | 아래 표 |
+| [car.py](examples/car.py) | 앞바퀴로 조향해 목표까지 운전 | 200회 중 98% 도착 |
+| [hopper_2d.py](examples/hopper_2d.py) | 한 발로 뛰는 2D 몸체 | 평가 100회 중 넘어짐 0회 |
+
+`tag.py`에서 한 판에 잡힌 도망자 수(2명 중 평균, 200판):
+
+| | 학습한 도망자 | 무작위 도망자 |
+|---|---|---|
+| **학습한 술래** | 0.61 | 1.98 |
+| **무작위 술래** | 0.00 | 0.29 |
+
+## 서버에서 학습하는 모습 보기
+
+```sh
+bourbon train biped --live 8080
+```
+
+서버는 자세 데이터만 보내고 3D 화면은 보는 사람의 브라우저가 그립니다. 아무도 보지 않으면 클립을 만들지 않습니다.
+기본값은 그 컴퓨터에서만 접속할 수 있습니다. 원격 서버라면 SSH 터널을 쓰세요.
+
+```sh
+ssh -L 8080:localhost:8080 내서버      # 그다음 http://localhost:8080
+```
+
+`--live 0.0.0.0:8080`은 네트워크에 공개합니다. 로그인 기능과 암호화가 없으니 믿을 수 있는 망에서만 쓰세요.
+
+파일로 남기는 녹화는 기본으로 꺼져 있습니다.
+
+| 옵션 | 뜻 |
+|---|---|
+| `--record replay` | 3D 리플레이 HTML. 8~10초에 약 0.05~0.5 MB |
+| `--record video` | MP4 (H.264). 10초에 약 0.2~0.7 MB. CPU로 그리므로 느립니다 |
+| `--record both` | 둘 다 |
+| `--record-every N` | N번 반복마다 하나 |
+| `--keep N` | 최근 N개만 보관 |
+
+녹화하지 않았어도 저장된 정책으로 나중에 만들 수 있습니다: `bourbon record biped runs/biped --out walk.mp4`
+
+## 기본 과제
+
+`cartpole`, `arm`, `drone`, `quadruped`, `quadruped-rough`, `biped`, `biped-rough`
+
+## C와 C++
+
+`cargo build --release` 후 [bourbon.h](crates/capi/include/bourbon.h)(C) 또는 [bourbon.hpp](crates/capi/include/bourbon.hpp)(C++17)를 포함하고 `libbourbon_core`를 링크합니다.
+
+```sh
+clang++ -std=c++17 examples/train.cpp -Icrates/capi/include \
+    -Ltarget/release -lbourbon_core -Wl,-rpath,$PWD/target/release -o train
+```
+
+C 함수를 부를 수 있는 언어라면 같은 라이브러리를 쓸 수 있습니다.
+
+## Rust 명령줄 도구
+
+`cargo run --release -- list | train | view | replay | video | eval | bench`. `view`는 GPU 창을 엽니다.
+
+## 속도와 크기
+
+Apple M1에서 장면마다 256개를 동시에 계산한 초당 물리 스텝입니다(시간 간격 4 ms).
+
+| | bourbon, 스레드 1개 | MuJoCo 4.2.0, 1개 | bourbon, 8개 | MuJoCo, 8개 |
+|---|---|---|---|---|
+| 관절 7개 로봇 팔 | **652,000** | 504,000 | **2,804,000** | 2,521,000 |
+| 땅 위의 네 발 로봇 | 142,000 | 139,000 | 627,000 | 651,000 |
+| 상자 5개 탑 | 116,000 | **147,000** | 552,000 | **709,000** |
+
+설치 크기는 numpy를 빼고 1.7 MB(MuJoCo 43.5 MB), 시작부터 첫 스텝까지는 0.02초(MuJoCo 0.06초)입니다.
+여러 물체가 서로 맞닿아 쌓인 장면은 아직 MuJoCo가 빠릅니다. 상자 5개 탑은 약 1.3배, 10개 탑은 약 2배입니다.
+직접 재려면 `PYTHONPATH=python python benchmarks/speed.py --mujoco`를 실행하세요.
+
+### GPU에서 돌리기
+
+```python
+bb.train(Walk, num_envs=8192, device="gpu")     # make, evaluate, to_gym, bb.Sim에서도 됩니다
+```
+
+물리 계산과 학습을 모두 GPU에서 합니다. `BOURBON_GPU=1 pip install ./python`으로 설치하며 5 MB가 늘어납니다.
+어떤 칩을 어떻게 쓰는지는 `bb.gpu_name()`이 알려줍니다.
+
+| 칩 | 실행 방식 |
+|---|---|
+| Apple | Metal |
+| NVIDIA | `pip install "./python[cuda]"`나 CUDA 툴킷이 있으면 CUDA, 없으면 Vulkan이나 Direct3D 12 |
+| AMD, Intel | Vulkan이나 Direct3D 12 |
+
+같은 M1에서 16,384개를 동시에 계산한 초당 물리 스텝입니다.
+
+| | CPU 스레드 8개 | M1 GPU | |
+|---|---|---|---|
+| 관절 7개 로봇 팔 | 2,854,000 | **30,888,000** | 10.8배 |
+| 땅 위의 네 발 로봇 | 638,000 | **1,437,000** | 2.3배 |
+| 상자 5개 탑 | 588,000 | **928,000** | 1.6배 |
+
+네 발 로봇의 학습 반복 한 번에 걸린 초입니다(환경마다 24스텝, 128 x 128 신경망).
+
+| 환경 수 | 전부 CPU | 학습만 GPU | 전부 GPU |
+|---|---|---|---|
+| 1,024 | 0.69 | **0.60** | 1.09 |
+| 4,096 | 2.73 | 2.29 | **2.00** |
+| 8,192 | 6.16 | 4.99 | **2.67** |
+
+- 환경이 적으면 물리는 CPU에 두는 편이 빠릅니다: `bb.train(bb.make(Walk, 1024), device="gpu")`.
+- 과제 코드(`observe`, `reward` 등)는 CPU에서 돕니다.
+- 단정밀도로 계산하고, 강한 충돌은 CPU보다 적은 반복으로 풉니다. 학습 결과는 반올림 오차 안에서 CPU와 같습니다.
+- `@bourbon.task`의 기능은 `integrator="rk4"`만 빼고 모두 됩니다. 내장 과제는 CPU에서만 돕니다.
+- **Apple M1에서만 시험했습니다.** CUDA 커널은 CPU용으로 컴파일해 같은 시험을 통과했지만, 실제 NVIDIA 칩에서는 아직 돌려보지 않았습니다. Vulkan과 Direct3D 12도 마찬가지입니다. 다른 GPU 시뮬레이터와도 아직 비교하지 않았습니다.
+
+## 물리
+
+- 일반화 좌표 관절체 동역학, 마찰 원뿔 접촉, 관절 한계, 높이맵 지형. 배정밀도로 계산합니다.
+- 적분기: `semi-implicit`(기본, 빠르고 강한 서보에 안정적), `rk4`(정확도 우선).
+- 접촉이 없는 3링크 진자를 RK4로 2초 계산한 결과는 MuJoCo 4.2.0과 최대 1.2e-14 rad 차이입니다.
+- 접촉은 이론값과 비교했습니다. 시간 간격 4 ms의 오차입니다.
+
+| 장면 | bourbon | bourbon rk4 | MuJoCo 기본 설정 |
+|---|---|---|---|
+| 비탈을 미끄러진 거리 | 0.2% | 1e-11% | 0.2% |
+| 비탈에 멈춘 상자가 10초간 밀린 거리 | 0 mm | 0 mm | 8.9 mm |
+| 상자 10개 탑이 20초간 어긋난 거리 | 0.003 mm | 0.0005 mm | 6.1 mm |
+| 100 kg을 얹은 1 kg 상자의 어긋남 | 0.008 mm | 0.00001 mm | 9.9 mm |
+
+MuJoCo는 접촉을 일부러 부드럽게 다루므로 단단한 물체를 정답으로 삼는 이 비교에서 불리합니다.
+조건, 전체 결과, 한계는 [docs/accuracy.md](docs/accuracy.md)에 있습니다.
+
+## 한계
+
+- 실제로 실행해 시험한 환경은 Apple M1 macOS입니다. Linux(x86_64, aarch64)는 컴파일만 확인했고 실행 시험은 CI에 준비되어 있습니다. Windows는 확인하지 않았습니다.
+- 같은 시드라도 CPU 종류가 다르면 학습 결과가 조금 달라집니다.
+- 메시 충돌, 닫힌 고리 관절, 유연체, 카메라 영상 관측은 지원하지 않습니다.
+- 학습 알고리즘은 PPO 하나입니다. 한 과제에서 연속값 행동과 선택 행동을 섞을 수 없습니다.
+- 여러 에이전트의 한 판은 모두 함께 끝납니다. 상대는 항상 최신 정책이며, 과거 정책과 섞어 겨루는 기능은 아직 없습니다.
+- MP4는 H.264 형식입니다. 나라와 용도에 따라 특허 사용 조건이 적용될 수 있습니다. HTML 리플레이에는 해당하지 않습니다.
+
+## 테스트
+
+```sh
+cargo test --release --workspace
+PYTHONPATH=python python -m pytest python/tests
+```
+
+## 라이선스
+
+[MIT](LICENSE-MIT)와 [Apache-2.0](LICENSE-APACHE) 중 원하는 쪽을 고르면 됩니다.

@@ -1,0 +1,272 @@
+"""The graphics chip must do what the processor does, within single precision."""
+import numpy as np
+import pytest
+
+import bourbon as bb
+
+try:
+    _w = bb.World(ground=False)
+    _w.body("a", free=True).sphere(.1, mass=1)
+    bb.Sim(_w, 1, device="gpu")
+except bb.Error as e:
+    pytest.skip(f"no usable GPU: {e}", allow_module_level=True)
+
+COPIES = 70  # More than one group of 64.
+
+
+def both(world, copies=COPIES):
+    return bb.Sim(world, copies), bb.Sim(world, copies, device="gpu")
+
+
+def compare(world, seconds=.5, near=1e-3, start=None, ctrl=None, prepare=None, fields=("q", "v")):
+    """Run a world on both, from slightly different starts, and compare every copy."""
+    sims = both(world)
+    rng = np.random.default_rng(0)
+    q = np.tile(sims[0].q0, (COPIES, 1))
+    v = rng.uniform(-.3, .3, (COPIES, sims[0].nv))
+    if start:
+        start(q, v, rng)
+    ctrl = rng.uniform(-1, 1, (COPIES, sims[0].nu)) if ctrl is None else ctrl
+    for s in sims:
+        s.write(np.ones(COPIES, bool), q, v)
+        if prepare:
+            prepare(s)
+    for _ in range(round(seconds / world.dt / 5)):
+        for s in sims:
+            s.step(ctrl, 5)
+    for f in fields:
+        a, b = (s.read(f) for s in sims)
+        # Contacts amplify rounding, so a few copies may take another turn.
+        error = np.abs(a - b).reshape(COPIES, -1).max(1)
+        assert np.isfinite(b).all()
+        assert np.median(error) < near and np.quantile(error, .8) < 10 * near, (f, np.sort(error)[::10])
+    return sims
+
+
+def arm():
+    w = bb.World(dt=.002, ground=False)
+    b = w.body("base", at=(3, 1, .5)).box((.1, .1, .1), mass=1)
+    for i, axis in enumerate("zyxy"):
+        b = b.body(f"l{i}", at=(0, 0, .2)).hinge(f"j{i}", axis, damping=.05).capsule((0, 0, 0), (0, .02, .2), .02, mass=.5)
+        if i % 2:
+            w.servo(f"j{i}", stiffness=20, force=10)
+        else:
+            w.motor(f"j{i}", 1)
+    b.body("rail", at=(0, 0, .2)).slide("s", "x", (-.1, .1)).sphere(.03, mass=.2)
+    return w
+
+
+def test_free_motion_agrees():
+    s = compare(arm(), near=2e-4, fields=("q", "v", "position", "quaternion", "linear", "angular"))
+    assert s[1].device == "gpu"
+
+
+def legged(**options):
+    w = bb.World(dt=.004, solver_iterations=2500, **options)  # Solve every impact fully.
+    base = w.body("base", at=(0, 0, .43), free=True).box((.4, .2, .1), mass=5)
+    for i, (x, y) in enumerate(((.2, .12), (.2, -.12), (-.2, .12), (-.2, -.12))):
+        t = base.body(f"t{i}", at=(x, y, 0)).hinge(f"h{i}", "y", (-.6, .6), damping=.2).capsule((0, 0, 0), (0, 0, -.2), .02, mass=.5)
+        t.body(f"s{i}", at=(0, 0, -.2)).hinge(f"k{i}", "y", (-1, .2), damping=.2).capsule((0, 0, 0), (0, 0, -.2), .02, mass=.2)
+        w.motor(f"h{i}", 8)
+        w.motor(f"k{i}", 8)
+    return w
+
+
+def test_legged_robot_with_limits_and_ground_agrees():
+    compare(legged(), seconds=.2, near=1e-3, fields=("q",))
+    compare(legged(self_collision=True), seconds=.2, near=1e-3, fields=("q",))
+
+
+SHAPES = {
+    "sphere": lambda b: b.sphere(.1, mass=1),
+    "capsule": lambda b: b.capsule((-.1, 0, 0), (.1, 0, 0), .08, mass=1),
+    "box": lambda b: b.box((.3, .2, .16), mass=1),
+}
+
+
+@pytest.mark.parametrize("low", SHAPES)
+@pytest.mark.parametrize("high", SHAPES)
+def test_every_pair_of_shapes_collides_the_same(low, high):
+    w = bb.World(dt=.002)
+    SHAPES[low](w.body("low", at=(0, 0, .11), free=True))
+    SHAPES[high](w.body("high", at=(.02, .01, .33), free=True))
+
+    def turned(q, v, rng):
+        q[:, 3:7] = [1, 0, 0, 0] + rng.uniform(-.1, .1, (COPIES, 4))
+        q[:, 10:14] = [1, 0, 0, 0] + rng.uniform(-.4, .4, (COPIES, 4))
+        q[:, 3:7] /= np.linalg.norm(q[:, 3:7], axis=1, keepdims=True)
+        q[:, 10:14] /= np.linalg.norm(q[:, 10:14], axis=1, keepdims=True)
+    compare(w, seconds=.2, near=2e-3, start=turned, fields=("q",))
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_terrain_agrees(shape):
+    x = np.linspace(-2, 2, 21)
+    w = bb.World(dt=.002, ground=False)
+    w.terrain(.15 * np.sin(3 * x)[:, None] * np.cos(2 * x), .2)
+    SHAPES[shape](w.body("b", at=(0, 0, .35), free=True))
+
+    def spread(q, v, rng):
+        q[:, :2] = rng.uniform(-1.5, 1.5, (COPIES, 2))
+    compare(w, seconds=.5, near=5e-3, start=spread, fields=("q",))
+
+
+def test_a_tower_stands_and_presses_with_its_weight():
+    w = bb.World(dt=.004)
+    for i in range(5):
+        w.body(f"b{i}", at=(0, 0, .1 + .2 * i), free=True).box((.2, .2, .2), mass=1)
+    s = bb.Sim(w, COPIES, device="gpu")
+    for _ in range(100):
+        s.step(substeps=5)
+    assert np.abs(s.read("position")[:, 1:, 2] - (.1 + .2 * np.arange(5))).max() < 2e-3
+    force = s.read("contact")
+    assert np.allclose(force[:, 0, 2], -5 * 9.81, rtol=.02)
+    assert np.allclose(force[:, 1:, 2], 9.81, atol=.5)
+
+
+def test_far_away_is_as_good_as_near():
+    w = bb.World(dt=.002)
+    w.body("b", at=(2000, -3000, .1), free=True).box((.2, .2, .2), mass=1)
+    s = bb.Sim(w, 2, device="gpu")
+    s.step(substeps=1000)
+    assert np.abs(s.read("q")[0] - s.q0).max() < 2e-3
+
+
+def test_pushes_agree():
+    push = np.zeros((COPIES, 3, 6))
+    w = bb.World(dt=.002)
+    w.body("a", at=(0, 0, .1), free=True).box((.2, .2, .2), mass=1)
+    w.body("b", at=(1, 0, .5), free=True).sphere(.1, mass=2)
+    push[:, 1, 0], push[:, 2, 2], push[:, 2, 3:] = 12, 25, (.02, .01, -.03)
+    compare(w, near=2e-3, prepare=lambda s: s.push(push))
+
+
+def test_moving_and_placed_platforms_agree():
+    w = bb.World(dt=.002)
+    w.body("lift", at=(0, 0, .2)).box((.6, .6, .1), mass=1)
+    w.body("load", at=(0, 0, .36), free=True).box((.2, .2, .2), mass=1)
+    pose = np.tile([.1, 0, .2, 1, 0, 0, 0], (COPIES, 1))
+    speed = np.zeros((COPIES, 3, 6))
+    speed[:, 1] = (.2, 0, .3, 0, 0, .5)
+
+    def prepare(s):
+        s.place(np.ones(COPIES, bool), "lift", pose)
+        s.move(speed)
+    cpu, gpu = compare(w, near=2e-3, prepare=prepare, fields=("q", "position", "quaternion", "linear"))
+    assert np.allclose(gpu.read("position")[:, 1], [.2, 0, .35], atol=1e-3)
+    assert np.allclose(gpu.read("position")[:, 2, 2], .5, atol=5e-3)  # Carried up.
+    gpu.write(np.arange(COPIES) == 0, np.tile(gpu.q0, (COPIES, 1)), np.zeros((COPIES, gpu.nv)))
+    at = gpu.read("position")[:, 1]
+    assert np.allclose(at[0], [0, 0, .2]) and np.allclose(at[1], [.2, 0, .35], atol=1e-3)
+
+
+def test_crowded_worlds_get_room_for_more_contacts():
+    w = bb.World(dt=.004)
+    w.body("table", at=(0, 0, .5), free=True).box((1, 1, .1), mass=5)
+    for i in range(4):  # A single body with many shapes: more contacts than first planned.
+        w.bodies[-1].box((.1, .1, .4), mass=1, at=(.4 * (-1) ** i, .4 * (-1) ** (i // 2), -.25))
+    s = bb.Sim(w, 3, device="gpu")
+    for _ in range(200):
+        s.step(substeps=5)
+        s.read("q")
+    assert abs(s.read("contact")[0, 1, 2] - 9 * 9.81) < 2
+
+
+def test_tasks_train_and_record_on_the_gpu(tmp_path):
+    w = bb.World(dt=.01)
+    w.body("floor", at=(0, 0, .5)).box((4, 1, .1), mass=1)
+    ball = w.body("ball", at=(0, 0, .7), free=True).sphere(.1, mass=1)
+    assert ball
+
+    @bb.task(w, seconds=1)
+    class Hold:
+        choices = {"push": ["left", "no", "right"]}
+
+        def reset(self, s, rng):
+            s.place("floor", position=[0, 0, .5])
+            s.place("ball", position=(0, 0, .7), velocity=rng.normal(size=(s.n, 3)) * [1, 0, 0])
+
+        def control(self, s):
+            s.push("ball", force=(s.action - 1) * [5, 0, 0])
+
+        def observe(self, s):
+            return [s.body("ball").position, s.body("ball").velocity]
+
+        def reward(self, s):
+            return 1 - np.abs(s.body("ball").position[:, 0])
+
+        def terminated(self, s):
+            return ~s.touching("ball", "floor") & (s.steps > 40) & (s.body("ball").position[:, 2] < .4)
+
+    run = bb.train(Hold, 3, 128, device="gpu", dir=tmp_path, verbose=False)
+    assert len(run.history) == 3
+    a = bb.evaluate(Hold, run, 64, device="gpu")
+    b = bb.evaluate(Hold, run, 64)
+    assert abs(a["return"] - b["return"]) < .05 * abs(b["return"]) + .5
+    env = bb.make(Hold, 5, device="gpu")
+    r = env.recorder()
+    for _ in range(5):
+        env.step(np.ones((5, 1)))
+        r.push()
+    r.save(tmp_path / "x.html")
+
+
+def test_what_the_gpu_cannot_do_is_said():
+    w = bb.World(integrator="rk4")
+    w.body("b", free=True).sphere(.1, mass=1)
+    with pytest.raises(bb.Error, match="rk4"):
+        bb.Sim(w, device="gpu")
+    with pytest.raises(ValueError, match="built-in"):
+        bb.make("cartpole", device="gpu")
+    with pytest.raises(ValueError, match="cpu"):
+        bb.Sim(w, device="cuda")
+
+
+@pytest.mark.parametrize("sizes", [
+    dict(act_dim=3, hidden=(30, 30)),               # not multiples of four
+    dict(act_dim=17, hidden=(64, 64, 64), entropy=.01),
+    dict(choices=(3, 2, 5), hidden=(64, 64)),
+])
+def test_learning_gives_the_same_policy(sizes, tmp_path):
+    def learn(device, resume=None):
+        rng = np.random.default_rng(0)
+        # Minibatches of 9100 steps: longer than one piece of the GPU's, and no multiple of it.
+        n, last = (2800, 13), None
+        l = bb.Learner(7, num_envs=n[0], horizon=n[1], device=device, **sizes)
+        if resume:
+            l.resume(resume)
+        for _ in range(2):
+            for _ in range(n[1]):
+                obs = rng.normal(size=(n[0], 7))
+                l.act(obs)
+                l.record(obs[:, 0] + rng.normal(size=n[0]), rng.random(n[0]) < .02, np.zeros(n[0]))
+            last = l.update(obs)
+        l.save(tmp_path / f"{device}.policy")
+        return last, l
+
+    (a, la), (b, lb) = learn("cpu"), learn("gpu")
+    assert abs(a["kl"] - b["kl"]) < .02 * a["kl"]
+    obs = np.random.default_rng(1).normal(size=(500, 7))
+    x, y = la.policy()(obs), lb.policy()(obs)
+    if "choices" in sizes:
+        assert (x != y).mean() < .01
+    else:
+        assert np.abs(x - y).max() < .02 * np.abs(x).max()
+    # A checkpoint moves between devices.
+    c, _ = learn("cpu", tmp_path / "gpu.policy")
+    assert c["iteration"] == 4 and np.isfinite(c["kl"])
+
+
+def test_only_the_learning_on_the_gpu(tmp_path):
+    w = bb.World(ground=False)
+    w.body("cart").slide("x", (1, 0, 0), damping=1).box((.1, .1, .1), mass=1)
+    w.motor("x", 5)
+
+    @bb.task(w, seconds=1)
+    class Stay:
+        def observe(self, s): return [s.q, s.v]
+        def reward(self, s): return -s.q[:, 0]**2
+
+    env = bb.make(Stay, 64)
+    assert len(bb.train(env, 2, device="gpu", dir=tmp_path, verbose=False).history) == 2
+    assert "(" in bb.gpu_name()

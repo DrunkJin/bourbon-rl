@@ -1,0 +1,10 @@
+target/
+runs/
+__pycache__/
+.pytest_cache/
+python/build/
+python/dist/
+*.egg-info/
+*.dylib
+*.so
+.DS_Store

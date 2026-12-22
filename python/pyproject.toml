@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bourbon-rl"
+version = "0.1.0"
+description = "Easy 3D and 2D reinforcement learning simulator: physics, training, and live viewing in one package"
+license = { text = "MIT OR Apache-2.0" }
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.22"]
+
+[project.optional-dependencies]
+# The run-time compiler that device="gpu" needs to use CUDA; everything else is in the driver.
+cuda = ["nvidia-cuda-nvrtc-cu12; sys_platform != 'darwin'"]
+
+[project.urls]
+Repository = "https://github.com/DrunkJin/bourbon-rl"
+
+[project.scripts]
+bourbon = "bourbon.__main__:main"
+
+[tool.setuptools]
+packages = ["bourbon"]
+
+[tool.setuptools.package-data]
+bourbon = ["*.dylib", "*.so", "*.dll"]

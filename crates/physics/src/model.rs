@@ -1,0 +1,484 @@
+//! Static description of a simulated world: a kinematic tree of bodies, joints, geoms, actuators.
+
+use crate::math::*;
+use crate::terrain::Terrain;
+use std::sync::Arc;
+
+pub const WORLD: usize = 0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum JointKind {
+    /// 6 dof. qpos = position + quaternion (wxyz), qvel = world linear + world angular.
+    Free,
+    Hinge,
+    Slide,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Joint {
+    pub kind: JointKind,
+    pub body: usize,
+    /// Unit axis in the body frame.
+    pub axis: V3,
+    /// Rotation center in the body frame (hinge only).
+    pub anchor: V3,
+    pub limit: Option<(f64, f64)>,
+    pub damping: f64,
+    pub stiffness: f64,
+    /// Reflected rotor inertia, added to the mass matrix diagonal.
+    pub armature: f64,
+    pub qadr: usize,
+    pub vadr: usize,
+}
+
+impl Joint {
+    fn base(kind: JointKind, axis: V3) -> Joint {
+        Joint {
+            kind,
+            body: 0,
+            axis: axis.unit_or(V3::Z),
+            anchor: V3::ZERO,
+            limit: None,
+            damping: 0.0,
+            stiffness: 0.0,
+            armature: 0.0,
+            qadr: 0,
+            vadr: 0,
+        }
+    }
+    pub fn free() -> Joint {
+        Joint::base(JointKind::Free, V3::Z)
+    }
+    pub fn hinge(axis: V3) -> Joint {
+        Joint::base(JointKind::Hinge, axis)
+    }
+    pub fn slide(axis: V3) -> Joint {
+        Joint::base(JointKind::Slide, axis)
+    }
+    pub fn anchor(mut self, p: V3) -> Joint {
+        self.anchor = p;
+        self
+    }
+    pub fn limit(mut self, lo: f64, hi: f64) -> Joint {
+        self.limit = Some((lo, hi));
+        self
+    }
+    pub fn damping(mut self, d: f64) -> Joint {
+        self.damping = d;
+        self
+    }
+    pub fn stiffness(mut self, k: f64) -> Joint {
+        self.stiffness = k;
+        self
+    }
+    pub fn armature(mut self, a: f64) -> Joint {
+        self.armature = a;
+        self
+    }
+    pub fn nq(&self) -> usize {
+        if self.kind == JointKind::Free { 7 } else { 1 }
+    }
+    pub fn nv(&self) -> usize {
+        if self.kind == JointKind::Free { 6 } else { 1 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shape {
+    /// Infinite plane, normal +Z in the geom frame. World body only.
+    Plane,
+    /// The model's height field, in world coordinates. World body only.
+    Terrain,
+    Sphere { r: f64 },
+    /// Segment along local Z from -half to +half, inflated by r.
+    Capsule { r: f64, half: f64 },
+    Box { half: V3 },
+}
+
+impl Shape {
+    /// (volume, principal inertia per unit mass)
+    fn mass_properties(&self) -> (f64, V3) {
+        use std::f64::consts::PI;
+        match *self {
+            Shape::Plane | Shape::Terrain => (0.0, V3::ZERO),
+            Shape::Sphere { r } => {
+                let i = 0.4 * r * r;
+                (4.0 / 3.0 * PI * r * r * r, v3(i, i, i))
+            }
+            Shape::Capsule { r, half } => {
+                let h = 2.0 * half;
+                let vc = PI * r * r * h;
+                let vs = 4.0 / 3.0 * PI * r * r * r;
+                let vol = vc + vs;
+                let (mc, ms) = (vc / vol, vs / vol);
+                let axial = mc * 0.5 * r * r + ms * 0.4 * r * r;
+                let side = mc * (r * r / 4.0 + h * h / 12.0)
+                    + ms * (0.4 * r * r + half * half + 0.75 * half * r);
+                (vol, v3(side, side, axial))
+            }
+            Shape::Box { half: h } => (
+                8.0 * h.x * h.y * h.z,
+                v3(h.y * h.y + h.z * h.z, h.x * h.x + h.z * h.z, h.x * h.x + h.y * h.y)
+                    * (1.0 / 3.0),
+            ),
+        }
+    }
+    pub fn bounding_radius(&self) -> f64 {
+        match *self {
+            Shape::Plane | Shape::Terrain => f64::INFINITY,
+            Shape::Sphere { r } => r,
+            Shape::Capsule { r, half } => r + half,
+            Shape::Box { half } => half.norm(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Geom {
+    pub body: usize,
+    pub shape: Shape,
+    pub local: Pose,
+    pub mass: f64,
+    pub friction: f64,
+    /// Share of the impact speed kept after a hit; the bouncier of two shapes decides.
+    pub bounce: f64,
+    pub collide: bool,
+    pub color: [f32; 3],
+}
+
+impl Geom {
+    pub fn new(shape: Shape, mass: f64) -> Geom {
+        Geom {
+            body: 0,
+            shape,
+            local: Pose::default(),
+            mass,
+            friction: 0.8,
+            bounce: 0.0,
+            collide: true,
+            color: [0.7, 0.7, 0.72],
+        }
+    }
+    /// Capsule between two points of the body frame.
+    pub fn capsule_between(a: V3, b: V3, r: f64, mass: f64) -> Geom {
+        let d = b - a;
+        let mut g = Geom::new(Shape::Capsule { r, half: 0.5 * d.norm() }, mass);
+        g.local = Pose { p: (a + b) * 0.5, q: Quat::z_to(d.unit_or(V3::Z)) };
+        g
+    }
+    pub fn at(mut self, p: V3) -> Geom {
+        self.local.p = p;
+        self
+    }
+    pub fn rotated(mut self, q: Quat) -> Geom {
+        self.local.q = q;
+        self
+    }
+    pub fn friction(mut self, mu: f64) -> Geom {
+        self.friction = mu;
+        self
+    }
+    pub fn bounce(mut self, e: f64) -> Geom {
+        self.bounce = e;
+        self
+    }
+    pub fn color(mut self, c: [f32; 3]) -> Geom {
+        self.color = c;
+        self
+    }
+    pub fn visual_only(mut self) -> Geom {
+        self.collide = false;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Body {
+    pub parent: usize,
+    /// Pose in the parent frame when all joints are zero.
+    pub local: Pose,
+    pub mass: f64,
+    pub com: V3,
+    /// Inertia about the center of mass, body axes.
+    pub inertia: M3,
+    /// Mass properties were given explicitly, so geoms do not define them.
+    pub explicit_mass: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Drive {
+    /// force = gear * ctrl
+    Force { gear: f64 },
+    /// force = kp * (ctrl - q). Pair with joint damping, which is integrated implicitly.
+    Position { kp: f64 },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Actuator {
+    pub joint: usize,
+    pub drive: Drive,
+    pub max_force: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Integrator {
+    /// First order, with implicit damping and springs. Fast and stable with stiff drives.
+    #[default]
+    SemiImplicit,
+    /// Fourth order while no contact or joint limit is active, semi-implicit otherwise.
+    /// Damping is explicit, so stiff drives need a small `dt`.
+    Rk4,
+}
+
+#[derive(Clone, Debug)]
+pub struct Model {
+    pub dt: f64,
+    pub gravity: V3,
+    pub integrator: Integrator,
+    pub solver_iterations: usize,
+    /// Allow contacts between bodies of the same kinematic tree.
+    pub self_collision: bool,
+    pub bodies: Vec<Body>,
+    pub joints: Vec<Joint>,
+    pub geoms: Vec<Geom>,
+    pub actuators: Vec<Actuator>,
+    pub terrain: Option<Arc<Terrain>>,
+    // Derived by `finalize`.
+    pub body_joints: Vec<std::ops::Range<usize>>,
+    pub body_last_dof: Vec<Option<usize>>,
+    pub dof_parent: Vec<Option<usize>>,
+    pub dof_body: Vec<usize>,
+    /// Range (start, length) of coordinates that can influence each coordinate.
+    pub(crate) dof_block: Vec<(usize, usize)>,
+    pub pairs: Vec<(usize, usize)>,
+    pub nq: usize,
+    pub nv: usize,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Model::new()
+    }
+}
+
+impl Model {
+    pub fn new() -> Model {
+        Model {
+            dt: 0.002,
+            gravity: v3(0.0, 0.0, -9.81),
+            integrator: Integrator::default(),
+            solver_iterations: 50,
+            self_collision: false,
+            bodies: vec![Body {
+                parent: 0,
+                local: Pose::default(),
+                mass: 0.0,
+                com: V3::ZERO,
+                inertia: M3::default(),
+                explicit_mass: false,
+            }],
+            joints: vec![],
+            geoms: vec![],
+            actuators: vec![],
+            terrain: None,
+            body_joints: vec![],
+            body_last_dof: vec![],
+            dof_parent: vec![],
+            dof_body: vec![],
+            dof_block: vec![],
+            pairs: vec![],
+            nq: 0,
+            nv: 0,
+        }
+    }
+
+    pub fn body(&mut self, parent: usize, p: V3) -> usize {
+        assert!(parent < self.bodies.len(), "parent body {parent} does not exist");
+        self.bodies.push(Body {
+            parent,
+            local: Pose { p, q: Quat::IDENTITY },
+            mass: 0.0,
+            com: V3::ZERO,
+            inertia: M3::default(),
+            explicit_mass: false,
+        });
+        self.bodies.len() - 1
+    }
+
+    /// Set mass, center of mass, and inertia about it (body axes) instead of using geoms.
+    pub fn set_mass(&mut self, body: usize, mass: f64, com: V3, inertia: M3) {
+        assert!(body != WORLD && body < self.bodies.len(), "body {body} does not exist");
+        assert!(mass >= 0.0 && mass.is_finite(), "mass must be zero or positive");
+        let b = &mut self.bodies[body];
+        (b.mass, b.com, b.inertia, b.explicit_mass) = (mass, com, inertia, true);
+    }
+
+    /// Joints on one body act in insertion order, outermost first.
+    pub fn joint(&mut self, body: usize, mut j: Joint) -> usize {
+        assert!(body != WORLD, "the world body cannot have joints");
+        assert!(body < self.bodies.len(), "body {body} does not exist");
+        assert!(
+            self.joints.last().is_none_or(|last| last.body <= body),
+            "joints must be added in body order"
+        );
+        j.body = body;
+        self.joints.push(j);
+        self.joints.len() - 1
+    }
+
+    pub fn geom(&mut self, body: usize, mut g: Geom) -> usize {
+        let fixed = matches!(g.shape, Shape::Plane | Shape::Terrain);
+        assert!(!fixed || body == WORLD, "planes and terrain must be static");
+        assert!(body < self.bodies.len(), "body {body} does not exist");
+        g.body = body;
+        self.geoms.push(g);
+        self.geoms.len() - 1
+    }
+
+    pub fn ground(&mut self) -> usize {
+        self.geom(WORLD, Geom::new(Shape::Plane, 0.0).color([0.32, 0.36, 0.42]))
+    }
+
+    /// Add a height field. It is shared, so many models can use one terrain.
+    pub fn add_terrain(&mut self, terrain: Arc<Terrain>) -> usize {
+        assert!(self.terrain.is_none(), "a model holds one terrain");
+        self.terrain = Some(terrain);
+        self.geom(WORLD, Geom::new(Shape::Terrain, 0.0).color([0.45, 0.42, 0.36]))
+    }
+
+    pub fn actuator(&mut self, joint: usize, drive: Drive, max_force: f64) -> usize {
+        assert!(joint < self.joints.len(), "joint {joint} does not exist");
+        assert!(self.joints[joint].kind != JointKind::Free, "free joints cannot be actuated");
+        self.actuators.push(Actuator { joint, drive, max_force });
+        self.actuators.len() - 1
+    }
+
+    pub fn root_of(&self, mut b: usize) -> usize {
+        while self.bodies[b].parent != WORLD {
+            b = self.bodies[b].parent;
+        }
+        b
+    }
+
+    /// Is this a body without joints, attached directly to the world?
+    pub fn stands_still(&self, body: usize) -> bool {
+        body != WORLD
+            && body < self.bodies.len()
+            && self.bodies[body].parent == WORLD
+            && self.body_joints[body].is_empty()
+    }
+
+    /// Compute masses, addresses, and collision pairs. Call once after building.
+    pub fn finalize(mut self) -> Model {
+        for b in 1..self.bodies.len() {
+            if self.bodies[b].explicit_mass {
+                continue;
+            }
+            let geoms: Vec<Geom> = self.geoms.iter().filter(|g| g.body == b).copied().collect();
+            let mass: f64 = geoms.iter().map(|g| g.mass).sum();
+            let mut com = V3::ZERO;
+            for g in &geoms {
+                com += g.local.p * g.mass;
+            }
+            if mass > 0.0 {
+                com = com * (1.0 / mass);
+            }
+            let mut inertia = M3::default();
+            for g in &geoms {
+                let (_, unit) = g.shape.mass_properties();
+                inertia = inertia
+                    + M3::diag(unit * g.mass).rotated(g.local.q.matrix())
+                    + M3::point_inertia(g.mass, g.local.p - com);
+            }
+            let body = &mut self.bodies[b];
+            body.mass = mass;
+            body.com = com;
+            body.inertia = inertia;
+        }
+
+        self.body_joints = vec![0..0; self.bodies.len()];
+        self.body_last_dof = vec![None; self.bodies.len()];
+        self.dof_parent.clear();
+        self.dof_body.clear();
+        self.nq = 0;
+        self.nv = 0;
+        let mut next = 0;
+        for b in 1..self.bodies.len() {
+            let start = next;
+            let mut last = self.body_last_dof[self.bodies[b].parent];
+            while next < self.joints.len() && self.joints[next].body == b {
+                let j = &mut self.joints[next];
+                if j.kind == JointKind::Free {
+                    assert!(
+                        self.bodies[b].parent == WORLD && next == start,
+                        "a free joint must be the first joint of a root body"
+                    );
+                }
+                j.qadr = self.nq;
+                j.vadr = self.nv;
+                self.nq += j.nq();
+                for _ in 0..j.nv() {
+                    self.dof_parent.push(last);
+                    self.dof_body.push(b);
+                    last = Some(self.nv);
+                    self.nv += 1;
+                }
+                next += 1;
+            }
+            self.body_joints[b] = start..next;
+            self.body_last_dof[b] = last;
+        }
+
+        // Trees whose coordinates interleave share one block: a block starts where no later
+        // coordinate belongs to an earlier tree.
+        let mut root: Vec<usize> = (0..self.nv).collect();
+        for d in 0..self.nv {
+            if let Some(p) = self.dof_parent[d] {
+                root[d] = root[p];
+            }
+        }
+        self.dof_block = vec![(0, 0); self.nv];
+        let (mut earliest, mut end) = (self.nv, self.nv);
+        for d in (0..self.nv).rev() {
+            earliest = earliest.min(root[d]);
+            if earliest == d {
+                self.dof_block[d..end].fill((d, end - d));
+                end = d;
+            }
+        }
+
+        // A moving subtree without mass has no defined acceleration.
+        let mut subtree: Vec<f64> = self.bodies.iter().map(|b| b.mass).collect();
+        for b in (1..self.bodies.len()).rev() {
+            let m = subtree[b];
+            subtree[self.bodies[b].parent] += m;
+        }
+        for j in &self.joints {
+            let ok = subtree[j.body] > 0.0 || (j.armature > 0.0 && j.kind != JointKind::Free);
+            assert!(ok, "body {} moves but has no mass; give a geom mass or call set_mass", j.body);
+        }
+        self.pairs.clear();
+        for a in 0..self.geoms.len() {
+            for b in a + 1..self.geoms.len() {
+                let (ga, gb) = (&self.geoms[a], &self.geoms[b]);
+                if !ga.collide || !gb.collide || ga.body == gb.body {
+                    continue;
+                }
+                let moving = |body: usize| self.body_last_dof[body].is_some();
+                if !moving(ga.body) && !moving(gb.body) {
+                    continue;
+                }
+                if ga.body != WORLD && gb.body != WORLD {
+                    let related = self.bodies[ga.body].parent == gb.body
+                        || self.bodies[gb.body].parent == ga.body;
+                    let same_tree = self.root_of(ga.body) == self.root_of(gb.body);
+                    if related || (same_tree && !self.self_collision) {
+                        continue;
+                    }
+                }
+                self.pairs.push((a, b));
+            }
+        }
+        self
+    }
+}
