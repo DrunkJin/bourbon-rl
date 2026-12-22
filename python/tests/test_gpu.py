@@ -81,10 +81,14 @@ def test_legged_robot_with_limits_and_ground_agrees():
     compare(legged(self_collision=True), seconds=.2, near=1e-3, fields=("q",))
 
 
+STONE = np.random.default_rng(1).normal(size=(40, 3))
+STONE *= .1 / np.linalg.norm(STONE, axis=1, keepdims=True)
 SHAPES = {
     "sphere": lambda b: b.sphere(.1, mass=1),
     "capsule": lambda b: b.capsule((-.1, 0, 0), (.1, 0, 0), .08, mass=1),
     "box": lambda b: b.box((.3, .2, .16), mass=1),
+    "stone": lambda b: b.mesh(STONE, mass=1),
+    "can": lambda b: b.cylinder((0, 0, -.1), (0, 0, .1), .09, mass=1),
 }
 
 
@@ -113,7 +117,9 @@ def test_loaded_contact_rules_agree():
 @pytest.mark.parametrize("low", SHAPES)
 @pytest.mark.parametrize("high", SHAPES)
 def test_every_pair_of_shapes_collides_the_same(low, high):
-    w = bb.World(dt=.002)
+    # Many corners share the load of a hull, and the GPU stops sooner. Let both finish, to see
+    # whether the contacts are the same.
+    w = bb.World(dt=.002, solver_iterations=500 if {low, high} & {"stone", "can"} else 50)
     SHAPES[low](w.body("low", at=(0, 0, .11), free=True))
     SHAPES[high](w.body("high", at=(.02, .01, .33), free=True))
 

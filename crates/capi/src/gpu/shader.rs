@@ -62,8 +62,12 @@ fn kind(s: &Shape) -> u32 {
         Shape::Sphere { .. } => 2,
         Shape::Capsule { .. } => 3,
         Shape::Box { .. } => 4,
+        Shape::Hull(_) => 5,
     }
 }
+
+/// Contacts of two flat sides that are kept, as on the CPU.
+const KEPT: usize = physics::KEPT;
 
 /// Most contacts one pair of shapes can have.
 fn most_contacts(a: &Shape, b: &Shape) -> usize {
@@ -76,6 +80,9 @@ fn most_contacts(a: &Shape, b: &Shape) -> usize {
         (3, 3) => 2,
         (3, 4) => 3,
         (4, 4) => 8,
+        (1, 5) => KEPT + 4,
+        (3, 5) => 3,
+        (0 | 4 | 5, 5) => KEPT,
         _ => 1,
     }
 }
@@ -154,9 +161,47 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
             Shape::Sphere { r } => [r, 0.0, 0.0],
             Shape::Capsule { r, half } => [r, half, 0.0],
             Shape::Box { half } => [half.x, half.y, half.z],
+            Shape::Hull(_) => [0.0; 3],
         };
         floats.extend(size.map(|x| x as f32));
         floats.push(s.bounding_radius().min(1e15) as f32);
+    }
+    // Hulls, and boxes that meet one: where the table of each shape starts.
+    let hulls = ints.len();
+    let is_hull = |g: usize| matches!(m.geoms[g].shape, Shape::Hull(_));
+    let (mut corners, mut edges, mut spots) = (0, 0, 0);
+    if geoms.iter().any(|g| is_hull(*g)) {
+        ints.extend(geoms.iter().map(|_| 0));
+        for (i, &g) in geoms.iter().enumerate() {
+            let boxed;
+            let h: &Hull = match &m.geoms[g].shape {
+                Shape::Hull(h) => h,
+                Shape::Box { half }
+                    if m.pairs.iter().any(|p| (p.0 == g && is_hull(p.1)) || (p.1 == g && is_hull(p.0))) =>
+                {
+                    boxed = Hull::cuboid(*half);
+                    &boxed
+                }
+                _ => continue,
+            };
+            let longest = (0..h.planes.len()).map(|f| h.face(f).len()).max().unwrap_or(0);
+            corners = corners.max(h.points.len());
+            edges = edges.max(h.edges.len());
+            spots = spots.max(2 * longest).max(h.points.len());
+            let head = ints.len();
+            ints[hulls + i] = head as u32;
+            let starts = head + 8;
+            let loops = starts + h.starts.len();
+            let sides = loops + h.corners.len();
+            let points = floats.len();
+            floats.extend(h.points.iter().flat_map(|p| p.array()).map(|x| x as f32));
+            floats.push(h.inner as f32);
+            let planes = floats.len();
+            floats.extend(h.planes.iter().flat_map(|(n, d)| [n.x, n.y, n.z, *d]).map(|x| x as f32));
+            ints.extend([h.points.len(), h.planes.len(), h.edges.len(), points, planes, starts, loops, sides].map(|x| x as u32));
+            ints.extend(h.starts.iter().chain(&h.corners).map(|x| *x as u32));
+            ints.extend(h.edges.iter().flat_map(|e| [e.a, e.b, e.left, e.right]).map(|x| x as u32));
+        }
     }
     let limited: Vec<&Joint> =
         m.joints.iter().filter(|j| j.limit.is_some() && j.kind != JointKind::Free).collect();
@@ -235,6 +280,16 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         ).unwrap();
         s.push_str(include_str!("terrain.wgsl"));
     }
+    if corners > 0 {
+        writeln!(
+            s,
+            "const HULLS = {hulls}u;\nconst CORNERS = {corners}u;\nconst EDGES = {edges}u;\nconst SPOTS = {spots}u;\nconst KEPT = {KEPT}u;"
+        ).unwrap();
+        s.push_str(include_str!("hull.wgsl"));
+        if m.terrain.is_some() {
+            s.push_str(include_str!("ground_hull.wgsl"));
+        }
+    }
 
     let w = Writer { m, extras, still: &still, rows: &rows, chains: &chains };
     // Load and store.
@@ -304,6 +359,11 @@ fn collisions(s: &mut String, kinds: &[(u32, u32)]) {
             (3, 3) => "capsule_capsule(gp[a], along(a), size(a).x, gp[b], along(b), size(b).x);",
             (3, 4) => "capsule_box(gp[a], along(a), size(a).x, gp[b], gq[b], size(b));",
             (4, 4) => "box_box(gp[a], gq[a], size(a), gp[b], gq[b], size(b));",
+            (0, 5) => "plane_hull(gp[a], gq[a], b);",
+            (1, 5) => "ground_hull(b);",
+            (2, 5) => "ball_hull(gp[a], size(a).x, b);",
+            (3, 5) => "capsule_hull(gp[a], along(a), size(a).x, b);",
+            (4 | 5, 5) => "hull_hull(a, b);",
             _ => "",
         };
         let sign = if flip { "now_flip = -1.0; " } else { "" };

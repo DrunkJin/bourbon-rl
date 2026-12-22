@@ -438,6 +438,47 @@ pub unsafe extern "C" fn rl_model_geom(
     })
 }
 
+/// Convex hull of `count` points (three values each): what a mesh collides as. It gets at most
+/// `corners` corners, from 4 to 64; 0 means 64. The pose is that of the frame of the points.
+#[no_mangle]
+pub unsafe extern "C" fn rl_model_hull(
+    model: *mut Model,
+    body: usize,
+    points: *const f64,
+    count: usize,
+    corners: usize,
+    position: *const f64,
+    quaternion: *const f64,
+    mass: f64,
+    friction: f64,
+    bounce: f64,
+    color: *const f32,
+    collide: c_int,
+    id: *mut usize,
+) -> c_int {
+    guard(|| {
+        let len = count.checked_mul(3).ok_or("too many points")?;
+        let points: Vec<V3> =
+            input(points, len, len, "points")?.chunks_exact(3).map(|p| v3(p[0], p[1], p[2])).collect();
+        if !(0.0..=1.0).contains(&bounce) {
+            return Err(format!("bounce must be between 0 and 1, got {bounce}"));
+        }
+        if !(mass >= 0.0 && friction >= 0.0) {
+            return Err("mass and friction must not be negative".into());
+        }
+        let mut g = Geom::hull(&points, if corners == 0 { hull::MAX_CORNERS } else { corners }, mass)?
+            .friction(friction)
+            .bounce(bounce);
+        g.local = Pose { p: vec3(position, V3::ZERO), q: quat(quaternion)? } * g.local;
+        if !color.is_null() {
+            g = g.color([*color, *color.add(1), *color.add(2)]);
+        }
+        g.collide = collide != 0;
+        *handle_mut(id)? = handle_mut(model)?.geom(body, g);
+        Ok(())
+    })
+}
+
 /// Height field: `heights` is ny rows of nx values, first node at (`x`, `y`).
 #[no_mangle]
 pub unsafe extern "C" fn rl_model_terrain(

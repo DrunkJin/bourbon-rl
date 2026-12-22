@@ -7,7 +7,9 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
-from .world import BOX, CAPSULE, COLORS, FREE, GROUND, HINGE, PLANE, SLIDE, SPHERE, World, _between, _matrix
+from .mesh import load_mesh, solid
+from .world import (BOX, CAPSULE, COLORS, FREE, GROUND, HINGE, HULL, PLANE, SLIDE, SPHERE, World,
+                    _between, _matrix, _prism)
 
 ACTUATORS = ("general", "motor", "position", "velocity", "intvelocity", "damper", "cylinder", "muscle",
              "adhesion", "dcmotor", "plugin")
@@ -32,6 +34,8 @@ KNOWN = {
     "motor": set(),
     "position": {"kp", "kv", "inheritrange", "dampratio", "timeconst"},
     "velocity": {"kv"},
+    "mesh": {"name", "class", "content_type", "file", "vertex", "normal", "texcoord", "face", "refpos",
+             "refquat", "scale", "smoothnormal", "maxhullvert", "inertia", "material", "octree_maxdepth"},
     "pair": {"name", "class", "geom1", "geom2", "condim", "friction", "solref", "solreffriction", "solimp",
              "margin", "gap"},
 }
@@ -59,10 +63,11 @@ def load_mjcf(source, keyframe=None, strict=True, self_collision=True, **options
     or the control of the keyframe. In control(), motors take a fraction of their largest force, and
     servos a joint position.
 
-    Anything that would change the physics and cannot be loaded, such as collision meshes, tendons,
-    and equality constraints, raises an error that lists all of it. `strict=False` leaves those
-    things out with a warning. Cylinders collide as capsules of equal length, but keep their mass
-    and inertia. Contacts are rigid: `solref`, `solimp`, and `margin` are not used, and neither is
+    Anything that would change the physics and cannot be loaded, such as ball joints, tendons, and
+    equality constraints, raises an error that lists all of it. `strict=False` leaves those
+    things out with a warning. Meshes collide as their convex hulls, as in MuJoCo, with at most 64
+    corners. Cylinders collide as capsules of equal length, or as prisms if they are wider than long,
+    but keep their mass and inertia. Contacts are rigid: `solref`, `solimp`, and `margin` are not used, and neither is
     torsional or rolling friction. `self_collision=False` turns off contacts between parts of one
     robot, which is faster. `options` go to World; `dt` and `gravity` come from the file otherwise.
     The file decides about the ground: `ground=True` adds one.
@@ -315,6 +320,10 @@ class _Loader:
         self.classes = self._defaults()
         self.materials = {m.get("name"): self.classes.get(m.get("class") or self.main, {}).get("material", {})
                           | m.attrib for m in self._section("asset") if m.tag == "material"}
+        self.meshes = {}
+        self.mesh_folder = compiler.get("meshdir", compiler.get("assetdir", ""))
+        if compiler.get("strippath", "false") == "true":
+            self.problem("compiler: strippath")
         for k in ("density", "viscosity"):
             if float(option.get(k, 0)):
                 self.problem(f"option: {k} of the air or water")
@@ -429,6 +438,38 @@ class _Loader:
         most = self._limited(a, "actuatorfrclimited", "actuatorfrcrange")
         self.joints[name] = body.joints[-1], ref, most
 
+    def _mesh(self, name, where):
+        """Points, triangles, and what counts as inside of a mesh; None if it cannot be loaded."""
+        if name in self.meshes:
+            return self.meshes[name]
+        self.meshes[name] = None
+        stem = lambda m: os.path.splitext(os.path.basename(m.get("file", "")))[0]
+        found = [m for m in self._section("asset") if m.tag == "mesh" and name == (m.get("name") or stem(m))]
+        if not found:
+            raise ValueError(f"{where} uses the unknown mesh {name!r}")
+        a = self._attributes(found[0])
+        try:
+            if "file" in a:
+                if self.folder is None and not os.path.isabs(os.path.join(self.mesh_folder, a["file"])):
+                    raise ValueError("text cannot use mesh files; pass the name of the MJCF file instead")
+                points, faces = load_mesh(os.path.join(self.folder or "", self.mesh_folder, a["file"]))
+            elif "vertex" in a:
+                points = np.array(_numbers(a["vertex"])).reshape(-1, 3)
+                faces = np.array(_numbers(a["face"]), int).reshape(-1, 3) if "face" in a else None
+            else:
+                raise ValueError("neither a file nor points")
+        except (OSError, ValueError) as e:
+            self.problem(f"mesh {name!r}: {e}")
+            return None
+        if "refpos" in a or "refquat" in a:
+            q = np.array(_numbers(a.get("refquat", "1 0 0 0")))
+            points = (points - _numbers(a.get("refpos", "0 0 0"))) @ _matrix(q / np.linalg.norm(q))
+        scale = np.array(_numbers(a.get("scale", "1 1 1")))
+        if faces is not None and scale.prod() < 0:
+            faces = faces[:, ::-1]
+        self.meshes[name] = points * scale, faces, a.get("inertia", "legacy")
+        return self.meshes[name]
+
     def _geom(self, e, a, body, at):
         kind, where = a.get("type", "sphere"), self._called(e)
         if where == "<geom>":
@@ -445,7 +486,11 @@ class _Loader:
         named = e.get("name") and any(e.get("name") in (x.get("geom1"), x.get("geom2"))
                                       for x in self._section("contact") if x.tag == "pair")
         collides = bool(contype or conaffinity or named) and not self.no_contacts
-        mesh = "mesh" in a or kind in ("mesh", "sdf")
+        mesh = None
+        if kind == "sdf" or "mesh" in a and kind != "mesh":
+            if collides:
+                self.problem(f"{where}: {'type ' + repr(kind) if kind == 'sdf' else 'a shape fitted to a mesh'}")
+            return
 
         # Mass.
         group = int(a.get("group", 0))
@@ -454,25 +499,33 @@ class _Loader:
             density = float(a.get("density", 1000))
             has_mass = density != 0 if weight is None else weight != 0
             given = self.from_geoms == "false" or (self.from_geoms == "auto" and body.index in self.weighed)
-            if has_mass and not given:
-                if mesh:
-                    self.problem(f"{where}: mass of a mesh (its body has no <inertial>)")
-                elif kind != "plane":
-                    if a.get("shellinertia", "false") == "true":
-                        self.problem(f"{where}: mass of a hollow shape")
-                    volume, inertia = _solid(kind, size)
-                    r = _matrix(q)
-                    self.masses.setdefault(body.index, {}).setdefault("geoms", []).append(
-                        (volume * density if weight is None else weight, p, r @ np.diag(inertia) @ r.T))
+            has_mass = has_mass and not given
+        else:
+            has_mass = False
+        if kind == "mesh" and (collides or has_mass):
+            mesh = self._mesh(a.get("mesh"), where)
+            if mesh is None:
+                return
+        if has_mass:
+            if mesh:
+                self._mesh_mass(where, body, mesh, weight, density, p, q)
+            elif kind != "plane":
+                if a.get("shellinertia", "false") == "true":
+                    self.problem(f"{where}: mass of a hollow shape")
+                volume, inertia = _solid(kind, size)
+                r = _matrix(q)
+                self.masses.setdefault(body.index, {}).setdefault("geoms", []).append(
+                    (volume * density if weight is None else weight, p, r @ np.diag(inertia) @ r.T))
 
         rgba = a.get("rgba") or self.materials.get(a.get("material"), {}).get("rgba")
         color = tuple(_numbers(rgba)[:3]) if rgba else None
         friction = _numbers(a.get("friction", "1"))[0]
         condim = int(a.get("condim", 3))
-        if mesh or kind in ("hfield", "ellipsoid"):
+        if kind == "mesh" and not collides:
+            return  # Only a look.
+        if kind == "hfield":
             if collides:
-                self.problem(f"{where}: collision with a{'n' if kind == 'ellipsoid' else ''} "
-                             f"{'mesh' if mesh else kind}")
+                self.problem(f"{where}: collision with a height field; use World.terrain")
             return
         if kind == "plane":
             shape = PLANE, (0, 0, 0)
@@ -487,13 +540,22 @@ class _Loader:
             shape = SPHERE, (size[0], 0, 0)
         elif kind == "box":
             shape = BOX, size[:3]
+        elif kind == "mesh":
+            shape = HULL, mesh[0]
+        elif kind == "ellipsoid":
+            # Points spread evenly over a ball.
+            z, turn = 1 - (2 * np.arange(64) + 1) / 64, np.arange(64) * math.pi * (3 - math.sqrt(5))
+            r = np.sqrt(1 - z * z)
+            shape = HULL, np.stack([r * np.cos(turn), r * np.sin(turn), z], 1) * size[:3]
+            if collides:
+                self.note(f"{where}: this ellipsoid collides as a hull with 64 corners")
+        elif kind == "cylinder" and size[1] - size[0] < 1e-3 * size[0]:
+            shape = HULL, _prism(*size[:2])
+            if collides:
+                self.note(f"{where}: this cylinder collides as a prism with 32 sides")
         elif kind in ("capsule", "cylinder"):
             r, half = size[:2]
             if kind == "cylinder":
-                if half - r < 1e-3 * r:
-                    if collides:
-                        self.problem(f"{where}: collision with a cylinder that is wider than long")
-                    return
                 half -= r
                 if collides:
                     self.note(f"{where}: this cylinder collides as a capsule")
@@ -508,6 +570,20 @@ class _Loader:
             self.note("torsional and rolling friction (condim 4 and 6) is not used")
         if e.get("name"):
             self.geoms[e.get("name")] = key
+
+    def _mesh_mass(self, where, body, mesh, weight, density, p, q):
+        points, faces, kind = mesh
+        if faces is None or kind not in ("legacy", "exact"):
+            self.problem(f"{where}: mass of a mesh " + ("without faces" if faces is None else f"with inertia={kind!r}"))
+            return
+        try:
+            volume, com, inertia = solid(points, faces, kind == "legacy")
+        except ValueError as e:
+            self.problem(f"{where}: {e}")
+            return
+        r = _matrix(q)
+        self.masses.setdefault(body.index, {}).setdefault("geoms", []).append(
+            (volume * density if weight is None else weight, p + r @ com, r @ (inertia / volume) @ r.T))
 
     def _mass(self, total):
         """Mass properties of each body, from <inertial> or added up over its shapes."""

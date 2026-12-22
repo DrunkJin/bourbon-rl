@@ -76,7 +76,8 @@ run.record("balance.html")              # a 3D replay in one file; .mp4 makes a 
 | Moves in 2D (x and z) | `world.body("hero", planar=True)`: joints `hero_x`, `hero_z`, `hero_angle` |
 | Moves along or around an axis | `.slide("x", axis="x")`, `.hinge("knee", axis="y", limits=(0, 2))` |
 | Attached to another body | `arm.body("hand", at=(0, 0, .5))` |
-| Shapes | `.box((x, y, z), mass=1)` with full side lengths, `.sphere(r, mass=1)`, `.capsule(start, end, radius=r, mass=1)` |
+| Shapes | `.box((x, y, z), mass=1)` with full side lengths, `.sphere(r, mass=1)`, `.capsule(start, end, radius=r, mass=1)`, `.cylinder(start, end, radius=r, mass=1)` |
+| Mesh | `.mesh("part.stl", mass=1, scale=.001)`: STL, OBJ, or MSH, or an array of points. It collides as its convex hull with up to 64 corners, so hollows are filled; give a hollow thing as several meshes |
 | Surface | `friction=0.8`, `bounce=0.8`, `color="red"`, `collide=False` |
 | Walls and platforms | `world.fixed.box(...)` |
 | Hills | `world.terrain(heights, cell=0.1)`: `heights[y, x]`, centered on (0, 0) |
@@ -85,7 +86,7 @@ run.record("balance.html")              # a 3D replay in one file; .mp4 makes a 
 | Motors | `world.motor("x", force=20)`, `world.servo("knee", stiffness=50, force=30)` |
 | Friction and springs in a joint | `.hinge("knee", friction=.1, damping=.5, stiffness=20, rest=.3)`: `friction` holds the joint against less than that torque |
 | MuJoCo file | `robot = bb.load_mjcf("robot.xml", keyframe="home")` brings its motors along, see [below](#mujoco-files) |
-| URDF file | `robot = bb.load_urdf("robot.urdf")`, then `robot.motor(joint, force=effort)` for each of `robot.efforts.items()`. Unsupported parts raise an error instead of being ignored |
+| URDF file | `robot = bb.load_urdf("robot.urdf")`, then `robot.motor(joint, force=effort)` for each of `robot.efforts.items()`. Meshes work, also with `package://`. Unsupported parts raise an error instead of being ignored |
 
 ### The task
 
@@ -114,10 +115,12 @@ keyframes. Masses, poses, joint accelerations, and the pairs of shapes that coll
 which include the Ant, Half Cheetah, Hopper, Walker, and Humanoid files of Gymnasium.
 
 - Actions from -1 to 1 cover the control range of each motor. 0 keeps servos at the start pose.
-- What bourbon does not have, such as collision meshes, tendons, ball joints, and equality constraints, raises one
-  error that lists all of it. `strict=False` leaves those things out. Meshes that are only looks are not drawn.
+- Meshes collide as their convex hulls, as in MuJoCo, with up to 64 corners. Those that are only looks are not drawn.
+- What bourbon does not have, such as tendons, ball joints, and equality constraints, raises one error that lists
+  all of it. `strict=False` leaves those things out.
 - Contacts are rigid here and soft in MuJoCo, so motion with contacts is similar, not equal. A policy trained there
-  is not certain to work here. Cylinders collide as capsules, and torsional friction is not used.
+  is not certain to work here. Cylinders collide as capsules, or as prisms if they
+  are wider than long, and torsional friction is not used.
 - A file without a floor gets one with `ground=True`.
 
 ### Save, continue, compare
@@ -277,7 +280,7 @@ comparison favors bourbon. Method, all results, and limits: [docs/accuracy.md](d
 
 - Tested on Apple M1 macOS. CI runs the tests on Windows (x86-64), Linux (x86-64 and ARM), and macOS, on
   machines without a GPU.
-- No mesh collision, closed joint loops, soft bodies, or learning from camera images.
+- Meshes collide as convex hulls. No closed joint loops, soft bodies, or learning from camera images.
 - PPO is the only algorithm. One policy uses either continuous actions or choices, not both.
 - All players of a world finish an episode together, and always face the newest opponent.
 - MP4 files use H.264, which may need a patent license depending on country and use. 3D replays do not.

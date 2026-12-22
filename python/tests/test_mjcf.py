@@ -93,10 +93,9 @@ def test_everything_is_the_same_in_mujoco():
         assert mass == pytest.approx(m.body_mass[b.index])
         assert com == pytest.approx(m.body_ipos[b.index], abs=1e-9)
         assert np.array([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]) == pytest.approx(inertia, abs=1e-9)
-    for b in w.bodies:  # Those of shapes that are not left out, in the order of the file.
+    for b in w.bodies:  # In the order of the file.
         ours = [s[2] for s in b.shapes]
-        theirs = [m.geom_pos[g] for g in range(m.ngeom) if m.geom_bodyid[g] == b.index
-                  and m.geom_type[g] != mujoco.mjtGeom.mjGEOM_ELLIPSOID]
+        theirs = [m.geom_pos[g] for g in range(m.ngeom) if m.geom_bodyid[g] == b.index]
         assert np.array(ours) == pytest.approx(np.array(theirs).reshape(-1, 3), abs=1e-9)
 
     # Which shapes may collide, and with how much friction.
@@ -231,7 +230,7 @@ def test_what_is_not_supported_is_listed_together(tmp_path):
       <actuator><motor joint="j"/><motor name="m" joint="k" gear="2" ctrlrange="-1 1"/><muscle joint="k"/></actuator></mujoco>"""
     with pytest.raises(ValueError) as e:
         bb.load_mjcf(text)
-    for part in ("viscosity", "'ball'", "'shell'", "mass of a mesh", "equality", "<muscle>", "strict=False"):
+    for part in ("viscosity", "'ball'", "mesh 'm'", "equality", "<muscle>", "strict=False"):
         assert part in str(e.value)
     assert "body 'b'" not in str(e.value)  # Meshes that are only looks do no harm.
     with pytest.warns(UserWarning, match="left out"):

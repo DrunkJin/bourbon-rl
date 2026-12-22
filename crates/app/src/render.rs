@@ -1,7 +1,7 @@
 //! Instanced renderer for simulator geoms: Metal through wgpu, on screen or off screen.
 
 use bytemuck::{Pod, Zeroable};
-use physics::{v3, Pose, Quat, Shape, Sim, Terrain, V3, WORLD};
+use physics::{v3, Hull, Pose, Quat, Shape, Sim, Terrain, V3, WORLD};
 use wgpu::util::DeviceExt;
 
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -150,6 +150,17 @@ const BOX: usize = 0;
 const SPHERE: usize = 1;
 const CYLINDER: usize = 2;
 
+fn hull_mesh(h: &Hull) -> (Vec<Vertex>, Vec<u32>) {
+    let (mut v, mut i) = (vec![], vec![]);
+    for f in 0..h.planes.len() {
+        let base = v.len() as u32;
+        let n = h.planes[f].0.array().map(|x| x as f32);
+        v.extend(h.face(f).iter().map(|&k| Vertex { p: h.points[k].array().map(|x| x as f32), n }));
+        i.extend((1..h.face(f).len() as u32 - 1).flat_map(|k| [base, base + k, base + k + 1]));
+    }
+    (v, i)
+}
+
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -162,7 +173,8 @@ pub struct Renderer {
     shadow_map: wgpu::TextureView,
     terrain_pipeline: wgpu::RenderPipeline,
     terrain: Option<Mesh>,
-    meshes: [Mesh; 3],
+    /// Box, sphere, cylinder, then the hulls of the model.
+    meshes: Vec<Mesh>,
     format: wgpu::TextureFormat,
     targets: Option<Targets>,
 }
@@ -322,19 +334,8 @@ impl Renderer {
             })
         };
         let terrain_buffers = [buffers[0].clone()];
-        let meshes = [box_mesh(), sphere_mesh(), cylinder_mesh()].map(|(v, i)| Mesh {
-            vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytemuck::cast_slice(&v),
-                usage: wgpu::BufferUsages::VERTEX,
-            }),
-            indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytemuck::cast_slice(&i),
-                usage: wgpu::BufferUsages::INDEX,
-            }),
-            count: i.len() as u32,
-        });
+        let meshes =
+            [box_mesh(), sphere_mesh(), cylinder_mesh()].iter().map(|(v, i)| upload(&device, v, i)).collect();
         Renderer {
             objects: pipeline("object_vs", Some("object_fs"), &buffers),
             shadows: pipeline("shadow_vs", None, &buffers),
@@ -399,7 +400,14 @@ impl Renderer {
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         let (lists, has_ground) = instances(sim, goal);
-        let buffers = lists.each_ref().map(|list| {
+        if self.meshes.len() < lists.len() {
+            let hulls = sim.model.geoms.iter().filter_map(|g| match &g.shape {
+                Shape::Hull(h) => Some(hull_mesh(h)),
+                _ => None,
+            });
+            self.meshes.extend(hulls.map(|(v, i)| upload(&self.device, &v, &i)));
+        }
+        let buffers: Vec<_> = lists.iter().map(|list| {
             (!list.is_empty()).then(|| {
                 self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: None,
@@ -407,7 +415,7 @@ impl Renderer {
                     usage: wgpu::BufferUsages::VERTEX,
                 })
             })
-        });
+        }).collect();
 
         if let (None, Some(t)) = (&self.terrain, &sim.model.terrain) {
             self.terrain = Some(self.terrain_mesh(t));
@@ -479,8 +487,8 @@ impl Renderer {
     fn draw_instances(
         &self,
         pass: &mut wgpu::RenderPass,
-        buffers: &[Option<wgpu::Buffer>; 3],
-        lists: &[Vec<Instance>; 3],
+        buffers: &[Option<wgpu::Buffer>],
+        lists: &[Vec<Instance>],
     ) {
         for ((mesh, buffer), list) in self.meshes.iter().zip(buffers).zip(lists) {
             let Some(buffer) = buffer else { continue };
@@ -513,24 +521,26 @@ impl Renderer {
                 indices.extend([a, a + 1, up + 1, a, up + 1, up]);
             }
         }
-        let buffer = |contents: &[u8], usage| {
-            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("terrain"),
-                contents,
-                usage,
-            })
-        };
-        Mesh {
-            vertices: buffer(bytemuck::cast_slice(&vertices), wgpu::BufferUsages::VERTEX),
-            indices: buffer(bytemuck::cast_slice(&indices), wgpu::BufferUsages::INDEX),
-            count: indices.len() as u32,
-        }
+        upload(&self.device, &vertices, &indices)
+    }
+}
+
+fn upload(device: &wgpu::Device, vertices: &[Vertex], indices: &[u32]) -> Mesh {
+    let buffer = |contents: &[u8], usage| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents, usage })
+    };
+    Mesh {
+        vertices: buffer(bytemuck::cast_slice(vertices), wgpu::BufferUsages::VERTEX),
+        indices: buffer(bytemuck::cast_slice(indices), wgpu::BufferUsages::INDEX),
+        count: indices.len() as u32,
     }
 }
 
 /// Instance lists per mesh, and whether the scene has a ground plane.
-fn instances(sim: &Sim, goal: Option<V3>) -> ([Vec<Instance>; 3], bool) {
-    let mut lists: [Vec<Instance>; 3] = Default::default();
+fn instances(sim: &Sim, goal: Option<V3>) -> (Vec<Vec<Instance>>, bool) {
+    let hulls = sim.model.geoms.iter().filter(|g| matches!(g.shape, Shape::Hull(_))).count();
+    let mut lists: Vec<Vec<Instance>> = (0..3 + hulls).map(|_| vec![]).collect();
+    let mut hull = 3;
     let mut has_ground = false;
     let mut add = |mesh: usize, pose: Pose, scale: V3, color: [f32; 3]| {
         let col = |axis: V3, s: f64| (pose.q.rotate(axis) * s).array().map(|x| x as f32);
@@ -548,6 +558,10 @@ fn instances(sim: &Sim, goal: Option<V3>) -> ([Vec<Instance>; 3], bool) {
         match g.shape {
             Shape::Plane => has_ground |= g.body == WORLD,
             Shape::Terrain => {}
+            Shape::Hull(_) => {
+                add(hull, pose, v3(1.0, 1.0, 1.0), g.color);
+                hull += 1;
+            }
             Shape::Sphere { r } => add(SPHERE, pose, v3(r, r, r), g.color),
             Shape::Box { half } => add(BOX, pose, half, g.color),
             Shape::Capsule { r, half } => {

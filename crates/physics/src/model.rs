@@ -1,5 +1,6 @@
 //! Static description of a simulated world: a kinematic tree of bodies, joints, geoms, actuators.
 
+use crate::hull::Hull;
 use crate::math::*;
 use crate::terrain::Terrain;
 use std::sync::Arc;
@@ -97,7 +98,7 @@ impl Joint {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
     /// Infinite plane, normal +Z in the geom frame. World body only.
     Plane,
@@ -107,6 +108,8 @@ pub enum Shape {
     /// Segment along local Z from -half to +half, inflated by r.
     Capsule { r: f64, half: f64 },
     Box { half: V3 },
+    /// Convex solid around the points of a mesh; see `Geom::hull`.
+    Hull(Arc<Hull>),
 }
 
 impl Shape {
@@ -135,6 +138,7 @@ impl Shape {
                 v3(h.y * h.y + h.z * h.z, h.x * h.x + h.z * h.z, h.x * h.x + h.y * h.y)
                     * (1.0 / 3.0),
             ),
+            Shape::Hull(ref h) => (h.volume, h.inertia),
         }
     }
     pub fn bounding_radius(&self) -> f64 {
@@ -143,11 +147,12 @@ impl Shape {
             Shape::Sphere { r } => r,
             Shape::Capsule { r, half } => r + half,
             Shape::Box { half } => half.norm(),
+            Shape::Hull(ref h) => h.radius,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Geom {
     pub body: usize,
     pub shape: Shape,
@@ -179,6 +184,13 @@ impl Geom {
         let mut g = Geom::new(Shape::Capsule { r, half: 0.5 * d.norm() }, mass);
         g.local = Pose { p: (a + b) * 0.5, q: Quat::z_to(d.unit_or(V3::Z)) };
         g
+    }
+    /// Convex hull of points in the body frame, with at most `most` corners.
+    pub fn hull(points: &[V3], most: usize, mass: f64) -> Result<Geom, String> {
+        let (hull, local) = Hull::new(points, most)?;
+        let mut g = Geom::new(Shape::Hull(Arc::new(hull)), mass);
+        g.local = local;
+        Ok(g)
     }
     pub fn at(mut self, p: V3) -> Geom {
         self.local.p = p;
@@ -403,7 +415,7 @@ impl Model {
             if self.bodies[b].explicit_mass {
                 continue;
             }
-            let geoms: Vec<Geom> = self.geoms.iter().filter(|g| g.body == b).copied().collect();
+            let geoms: Vec<&Geom> = self.geoms.iter().filter(|g| g.body == b).collect();
             let mass: f64 = geoms.iter().map(|g| g.mass).sum();
             let mut com = V3::ZERO;
             for g in &geoms {

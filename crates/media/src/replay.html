@@ -63,8 +63,12 @@ for(let r=0;r<R;r++)for(let s=0;s<S;s++){const a=r*(S+1)+s,b=a+S+1;i.push(a,a+1,
 const ball=rings(16,(t,a)=>{const l=(t-.5)*Math.PI,x=Math.cos(l)*Math.cos(a),y=Math.cos(l)*Math.sin(a),z=Math.sin(l);return[x,y,z,x,y,z];});
 const tube=rings(1,(t,a)=>[Math.cos(a),Math.sin(a),2*t-1,Math.cos(a),Math.sin(a),0]);
 const cube=(()=>{const v=[],i=[];for(let k=0;k<3;k++)for(const s of[1,-1]){const b=v.length/6;for(const[x,y]of[[-1,-1],[1,-1],[1,1],[-1,1]]){const p=[0,0,0],n=[0,0,0];p[k]=s;p[(k+1)%3]=x;p[(k+2)%3]=y;n[k]=s;v.push(...p,...n);}i.push(b,b+1,b+2,b,b+2,b+3);}return mesh(v,i);})();
+const solid=(p,f)=>{const v=[],i=[];for(const l of f){const q=l.map(k=>p.slice(3*k,3*k+3)),d=(a,b)=>a.map((x,k)=>x-b[k]),n=[0,0,0];
+for(let k=1;k<q.length-1;k++)cross(d(q[k],q[0]),d(q[k+1],q[0])).forEach((x,j)=>n[j]+=x);const u=unit(n),b=v.length/6;q.forEach(x=>v.push(...x,...u));for(let k=1;k<q.length-1;k++)i.push(b,b+k,b+k+1);}return mesh(v,i);};
 const quad=mesh([-1,-1,0,0,0,1,1,-1,0,0,0,1,1,1,0,0,0,1,-1,1,0,0,0,1],[0,1,2,0,2,3]);
-function load(d){if(!D||!poses)cam.dist=d.dist;D=d;poses=floats(D.poses);stride=6+7*D.bodies;$('title').textContent=D.title;$('seek').max=D.frames-1;frame=0;
+let hulls=[];
+function load(d){if(!D||!poses)cam.dist=d.dist;hulls.forEach(m=>{gl.deleteVertexArray(m.a);m.b.forEach(b=>gl.deleteBuffer(b));});
+hulls=d.geoms.filter(g=>g.k=='hull').map(g=>g.m=solid(g.v,g.f));D=d;poses=floats(D.poses);stride=6+7*D.bodies;$('title').textContent=D.title;$('seek').max=D.frames-1;frame=0;
 if(land){gl.deleteVertexArray(land.a);land.b.forEach(b=>gl.deleteBuffer(b));land=null;}
 if(D.terrain){const T=D.terrain,h=floats(T.h),v=new Float32Array(6*T.nx*T.ny),ix=[];const H=(i,j)=>h[Math.min(Math.max(j,0),T.ny-1)*T.nx+Math.min(Math.max(i,0),T.nx-1)];
 for(let j=0;j<T.ny;j++)for(let i=0;i<T.nx;i++){const a=H(i-1,j)-H(i+1,j),b=H(i,j-1)-H(i,j+1),l=Math.hypot(a,b,2*T.c);v.set([T.x+i*T.c,T.y+j*T.c,H(i,j),a/l,b/l,2*T.c/l],6*(j*T.nx+i));
@@ -95,7 +99,7 @@ if(!D.terrain)eye[2]=Math.max(eye[2],.05);
 const V=view(eye,t,w/h),S=sun(t,Math.min(Math.max(1.6*cam.dist,2),10)),list=[];
 for(const g of D.geoms){const o=at+6+7*g.b,P=[...poses.subarray(o,o+3)],Q=[...poses.subarray(o+3,o+7)],p=rot(Q,g.p).map((x,i)=>x+P[i]),q=mul(Q,g.q);
 if(g.k=='capsule'){list.push([tube,p,q,g.s,g.c]);for(const s of[-1,1])list.push([ball,rot(q,[0,0,s*g.s[2]]).map((x,i)=>x+p[i]),q,[g.s[0],g.s[0],g.s[0]],g.c]);}
-else list.push([g.k=='box'?cube:ball,p,q,g.s,g.c]);}
+else list.push([g.m||(g.k=='box'?cube:ball),p,q,g.s,g.c]);}
 if(goal[2]>-100)list.push([ball,goal,I,[.03,.03,.03],[.2,.9,.35]]);
 const put=(P,m,p,q,z)=>{gl.uniformMatrix4fv(P.u.M,false,model(p,q));gl.uniform3fv(P.u.z,z);gl.bindVertexArray(m.a);gl.drawElements(gl.TRIANGLES,m.n,gl.UNSIGNED_INT,0);};
 gl.enable(gl.DEPTH_TEST);gl.bindTexture(gl.TEXTURE_2D,null);gl.bindFramebuffer(gl.FRAMEBUFFER,fb);gl.viewport(0,0,2048,2048);gl.clear(gl.DEPTH_BUFFER_BIT);

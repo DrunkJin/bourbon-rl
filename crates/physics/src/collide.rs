@@ -1,6 +1,7 @@
 //! Narrow-phase collision between primitives.
 //! Every contact normal points from geom A to geom B; `gap` < 0 means penetration.
 
+use crate::convex::{self, Solid};
 use crate::math::*;
 use crate::model::Shape;
 
@@ -17,29 +18,39 @@ pub struct Hit {
 pub fn collide(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, margin: f64, out: &mut Vec<Hit>) {
     use Shape::*;
     let start = out.len();
-    match (*sa, *sb) {
-        (Plane, Sphere { r }) => plane_point(a, b.p, r, 0, out),
+    match (sa, sb) {
+        (Plane, Sphere { r }) => plane_point(a, b.p, *r, 0, out),
         (Plane, Capsule { r, half }) => {
-            let (p, q) = segment(b, half);
-            plane_point(a, p, r, 0, out);
-            plane_point(a, q, r, 1, out);
+            let (p, q) = segment(b, *half);
+            plane_point(a, p, *r, 0, out);
+            plane_point(a, q, *r, 1, out);
         }
         (Plane, Box { half }) => {
             for i in 0..8 {
-                plane_point(a, b.apply(corner(half, i)), 0.0, i, out);
+                plane_point(a, b.apply(corner(*half, i)), 0.0, i, out);
             }
         }
-        (Sphere { r: ra }, Sphere { r: rb }) => points(a.p, ra, b.p, rb, 0, out),
+        (Sphere { r: ra }, Sphere { r: rb }) => points(a.p, *ra, b.p, *rb, 0, out),
         (Sphere { r: ra }, Capsule { r: rb, half }) => {
-            let (p, q) = segment(b, half);
-            points(a.p, ra, closest_on_segment(p, q, a.p), rb, 0, out);
+            let (p, q) = segment(b, *half);
+            points(a.p, *ra, closest_on_segment(p, q, a.p), *rb, 0, out);
         }
         (Capsule { r: ra, half: ha }, Capsule { r: rb, half: hb }) => {
-            capsule_capsule(a, ra, ha, b, rb, hb, out)
+            capsule_capsule(a, *ra, *ha, b, *rb, *hb, out)
         }
-        (Sphere { r }, Box { half }) => point_box(a.p, r, b, half, 0, out),
-        (Capsule { r, half: h }, Box { half }) => capsule_box(a, r, h, b, half, out),
-        (Box { half: ha }, Box { half: hb }) => box_box(a, ha, b, hb, out),
+        (Sphere { r }, Box { half }) => point_box(a.p, *r, b, *half, 0, out),
+        (Capsule { r, half: h }, Box { half }) => capsule_box(a, *r, *h, b, *half, out),
+        (Box { half: ha }, Box { half: hb }) => box_box(a, *ha, b, *hb, out),
+        (Plane, Hull(h)) => convex::plane_hull(a, h, b, margin, out),
+        (Sphere { r }, Hull(h)) => convex::ball_hull(a.p, *r, h, b, 0, out),
+        (Capsule { r, half }, Hull(h)) => {
+            let (p, q) = segment(a, *half);
+            convex::capsule_hull(p, q, *r, h, b, margin, out);
+        }
+        (Box { half }, Hull(h)) => {
+            convex::hull_hull(&Solid::cuboid(*half), a, &Solid::hull(h), b, margin, out)
+        }
+        (Hull(x), Hull(y)) => convex::hull_hull(&Solid::hull(x), a, &Solid::hull(y), b, margin, out),
         // Terrain is handled by `Terrain::collide`.
         (Plane | Terrain, Plane | Terrain) | (Terrain, _) | (_, Terrain) => {}
         // Remaining cases are the mirrored pairs.

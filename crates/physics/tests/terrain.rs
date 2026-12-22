@@ -42,7 +42,7 @@ fn sampling_is_exact_on_a_plane() {
 #[test]
 fn flat_terrain_matches_the_plane() {
     for (shape, rest) in SHAPES {
-        let s = drop_on(field(41, 0.05, |_, _| 0.0), shape, v3(0.013, 0.02, rest + 0.1), 0.8, 1.5);
+        let s = drop_on(field(41, 0.05, |_, _| 0.0), shape.clone(), v3(0.013, 0.02, rest + 0.1), 0.8, 1.5);
         assert!((s.pose[1].p.z - rest).abs() < 2e-3, "{shape:?} rests at {}", s.pose[1].p.z);
         let f: f64 = s.contacts.iter().map(|c| c.impulse[0]).sum::<f64>() / s.model.dt;
         assert!((f - 9.81).abs() < 0.1, "{shape:?} force {f}");
@@ -82,7 +82,7 @@ fn nothing_tunnels_through_rough_ground() {
         for k in 0..10 {
             let p = v3(0.13 * k as f64 - 0.6, 0.4 - 0.07 * k as f64, 0.6);
             let t = field(121, 0.05, rough);
-            let s = drop_on(t.clone(), shape, p, 0.8, 1.5);
+            let s = drop_on(t.clone(), shape.clone(), p, 0.8, 1.5);
             let c = s.pose[1].p;
             assert!(c.z > t.height(c.x, c.y), "{shape:?} case {k} sank to {c:?}");
             let deepest = s.contacts.iter().map(|c| c.gap).fold(0.0, f64::min);
