@@ -115,23 +115,57 @@ def test_urdf_meshes_and_packages(tmp_path):
         assert len(bb.load_urdf(f, skip_meshes=True).bodies[1].shapes) == 1
 
 
-def lump(rng, n=14):
-    """A closed mesh around random points, with its triangles."""
+def lump(rng, rings=3, sides=5):
+    """A closed mesh with dents: points on rings between two poles."""
+    up, turn = np.pi * np.arange(1, rings + 1) / (rings + 1), 2 * np.pi * np.arange(sides) / sides
+    p = [(np.sin(u) * np.cos(t), np.sin(u) * np.sin(t), np.cos(u)) for u in up for t in turn]
+    p = np.array([*p, (0, 0, 1), (0, 0, -1)]) * (.12, .1, .07)
+    p *= rng.uniform(.75, 1.2, (len(p), 1))
+    f = []
+    for k in range(sides):
+        n = (k + 1) % sides
+        f += [(len(p) - 2, k, n), (len(p) - 1, (rings - 1) * sides + n, (rings - 1) * sides + k)]
+        for r in range(rings - 1):
+            a, b, c, d = r * sides + k, r * sides + n, (r + 1) * sides + k, (r + 1) * sides + n
+            f += [(a, c, d), (a, d, b)]
+    return p, np.array(f)
+
+
+@pytest.mark.parametrize("kind", ["legacy", "exact"])
+def test_mass_of_dented_and_open_meshes(kind, tmp_path):
     mujoco = pytest.importorskip("mujoco")
-    p = rng.normal(size=(n, 3))
-    p = p / np.linalg.norm(p, axis=1, keepdims=True) * (.12, .1, .07) * rng.uniform(.8, 1.2, (n, 1))
-    v = " ".join("%.9g" % x for x in p.ravel())
-    # MuJoCo makes the triangles, so this does not test our hull with itself.
-    m = mujoco.MjModel.from_xml_string(f'<mujoco><asset><mesh name="m" vertex="{v}"/></asset><worldbody>'
-                                       '<geom type="mesh" mesh="m"/></worldbody></mujoco>')
-    r = np.zeros(9)
-    mujoco.mju_quat2Mat(r, m.mesh_quat[0])
-    return m.mesh_vert.astype(float) @ r.reshape(3, 3).T + m.mesh_pos[0], m.mesh_face.astype(int)
+    rng = np.random.default_rng(1)
+    for cut in (0, 0, 4):
+        p, f = lump(rng)
+        assert solid(p, f)[0] > 0
+        write(tmp_path / "m.stl", p + (.1, 0, .3), f[cut:])
+        x = tmp_path / "m.xml"
+        x.write_text(f'''<mujoco><asset><mesh file="m.stl" inertia="{kind}"/></asset><worldbody><body><freejoint/>
+          <geom type="mesh" mesh="m"/></body></worldbody></mujoco>''')
+        check_mass(bb.load_mjcf(x), mujoco.MjModel.from_xml_path(str(x)), mujoco)
+    p, f = lump(rng)
+    f[:3] = f[:3, ::-1]
+    assert solid(p, f, absolute=True)[0] > 0
+    with pytest.raises(ValueError, match="counterclockwise"):
+        solid(p, f)
+
+
+def check_mass(w, m, mujoco):
+    for b in w.bodies[1:]:
+        mass, com, inertia = b.mass_properties
+        r = np.zeros(9)
+        mujoco.mju_quat2Mat(r, m.body_iquat[b.index])
+        r = r.reshape(3, 3)
+        want = r @ np.diag(m.body_inertia[b.index]) @ r.T
+        assert mass == pytest.approx(m.body_mass[b.index], rel=1e-5)
+        assert com == pytest.approx(m.body_ipos[b.index], abs=1e-6)
+        assert inertia == pytest.approx([want[0, 0], want[1, 1], want[2, 2], want[0, 1], want[0, 2], want[1, 2]],
+                                        abs=1e-6 * mass)
 
 
 def scene(tmp_path, rng, second='type="mesh" mesh="b"'):
     write(tmp_path / "a.stl", *lump(rng))
-    write(tmp_path / "b.obj", *lump(rng, 20))
+    write(tmp_path / "b.obj", *lump(rng, 4, 6))
     f = tmp_path / "scene.xml"
     f.write_text(f"""<mujoco><compiler meshdir="."/><option gravity="0 0 0"/>
       <default><mesh scale="1.1 .9 -1"/></default>
@@ -157,18 +191,9 @@ def test_contacts_are_where_mujoco_has_them(second, tmp_path):
             w = bb.load_mjcf(f)
         m = mujoco.MjModel.from_xml_path(str(f))
         d = mujoco.MjData(m)
-        for b in w.bodies[1:]:
-            mass, com, inertia = b.mass_properties
-            r = np.zeros(9)
-            mujoco.mju_quat2Mat(r, m.body_iquat[b.index])
-            r = r.reshape(3, 3)
-            want = r @ np.diag(m.body_inertia[b.index]) @ r.T
-            assert mass == pytest.approx(m.body_mass[b.index], rel=1e-5)
-            assert com == pytest.approx(m.body_ipos[b.index], abs=1e-6)
-            assert inertia == pytest.approx([want[0, 0], want[1, 1], want[2, 2], want[0, 1], want[0, 2], want[1, 2]],
-                                            abs=1e-6 * mass)
-        # Push the two together in many ways, and compare whether and how deep they overlap: the gap
-        # at which a contact begins to act is seen in how fast they separate.
+        check_mass(w, m, mujoco)
+        # Push the two together in many ways. Where they overlap in MuJoCo they must separate here,
+        # and where they do not touch, nothing may move.
         s = bb.Sim(w, 64)
         q = np.tile(s.q0, (64, 1))
         for b in (0, 7):

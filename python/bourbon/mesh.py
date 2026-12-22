@@ -64,19 +64,32 @@ def _msh(data):
 def solid(points, faces, absolute=False):
     """Volume, center of mass, and inertia about it at a density of one, of what the triangles enclose.
 
-    `absolute` counts what lies behind several triangles several times, as MuJoCo does by default.
+    It adds up the pyramids between each triangle and a point in the middle. `absolute` counts all
+    of them as positive, as MuJoCo does by default. Then the middle matters for dented meshes, and
+    is chosen as there: first the center of the surface, then the center of mass.
     """
+    if not absolute:
+        _, number = np.unique(points, axis=0, return_inverse=True)
+        f = number.reshape(-1)[faces]
+        f = f[(f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 2] != f[:, 0])]
+        sides = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+        if len(np.unique(sides, axis=0)) < len(sides):
+            raise ValueError("the faces of a mesh must all be counterclockwise from outside")
+
+    def pyramids(middle):
+        t = points[faces] - middle
+        volume = np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])) / 6
+        volume = np.abs(volume) if absolute else volume
+        if not volume.sum() > 1e-12 * np.ptp(points, axis=0).max() ** 3:
+            raise ValueError("a mesh that encloses nothing has no mass")
+        return t, volume
+
     t = points[faces]
     area = np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1)
-    middle = area @ t.mean(1) / area.sum()
-    t = t - middle
-    volume = np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])) / 6
-    if absolute:
-        volume = np.abs(volume)
-    total, s = volume.sum(), t.sum(1)
-    if not total > 1e-12 * np.ptp(points, axis=0).max() ** 3:
-        raise ValueError("a mesh that encloses nothing has no mass")
-    com = volume @ s / (4 * total)
+    middle = area @ t.mean(1) / max(area.sum(), 1e-300)
+    t, volume = pyramids(middle)
+    com = middle + volume @ t.sum(1) / (4 * volume.sum())
+    t, volume = pyramids(com)
+    s = t.sum(1)
     second = (np.einsum("i,ikj,ikl->jl", volume, t, t) + np.einsum("i,ij,il->jl", volume, s, s)) / 20
-    second -= total * np.outer(com, com)
-    return total, com + middle, np.trace(second) * np.eye(3) - second
+    return volume.sum(), com, np.trace(second) * np.eye(3) - second
