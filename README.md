@@ -175,6 +175,13 @@ clang++ -std=c++17 examples/train.cpp -Icrates/capi/include \
     -Ltarget/release -lbourbon_core -Wl,-rpath,$PWD/target/release -o train
 ```
 
+With Visual C++ on Windows, in a developer command prompt:
+
+```bat
+copy target\release\bourbon_core.dll .
+cl /EHsc /std:c++17 examples\train.cpp /Icrates\capi\include target\release\bourbon_core.dll.lib
+```
+
 ## Speed and size
 
 Physics steps per second on an Apple M1, 256 copies of each scene, 4 ms time step:

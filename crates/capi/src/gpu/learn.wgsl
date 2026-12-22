@@ -28,6 +28,19 @@ fn squash(x: vec4f) -> vec4f { // As in crates/learn/src/nn.rs.
     return t * (135135.0 + q * (17325.0 + q * (378.0 + q))) / (135135.0 + q * (62370.0 + q * (3150.0 + q * 28.0)));
 }
 
+/// Drivers may round exp and log generously, and learning amplifies such errors: with an error of
+/// one in 100000 the policies differ by several percent. These two are right to the last digits.
+fn exact_exp(x: f32) -> f32 {
+    let k = floor(clamp(x, -87.0, 88.0) * 1.442695 + 0.5);
+    let r = (clamp(x, -87.0, 88.0) - k * 0.693359375) + k * 2.1219444e-4;
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.16666667 + r * (0.041666667 + r * (0.008333333 + r * 0.0013888889)))));
+    return p * bitcast<f32>(u32(i32(k) + 127) << 23u);
+}
+fn exact_log(x: f32) -> f32 {
+    let y = log(x);
+    return y + (x * exact_exp(-y) - 1.0);
+}
+
 @compute @workgroup_size(8, 8)
 fn main_gather(@builtin(global_invocation_id) id: vec3u) {
     if id.y >= OBS || id.x >= 4u * ((s.count + 3u) / 4u) { return; }
@@ -131,7 +144,7 @@ fn main_loss(@builtin(global_invocation_id) id: vec3u) {
             }
             let rest = data[row + OBS + ACTS]; // log-probability, advantage, return
             let log_ratio = log_prob() - rest.x;
-            let ratio = exp(log_ratio);
+            let ratio = exact_exp(log_ratio);
             kl += (ratio - 1.0 - log_ratio) * scale;
             let clipped = (ratio > 1.0 + CLIP && rest.y > 0.0) || (ratio < 1.0 - CLIP && rest.y < 0.0);
             slope(select(-rest.y * ratio * scale, 0.0, clipped), bonus);

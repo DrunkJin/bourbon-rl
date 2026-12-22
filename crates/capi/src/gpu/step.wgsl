@@ -57,17 +57,22 @@ var<private> lost: u32;
 fn hit(p: vec3f, n: vec3f, gap: f32, feature: u32) {
     if !(gap < MARGIN) { return; }
     if nc >= MAXC { lost += 1u; return; }
-    let key = (now_pair << 20u) | (feature & 0xfffffu);
     cpair[nc] = now_pair;
-    ckey[nc] = key;
+    ckey[nc] = (now_pair << 20u) | (feature & 0xfffffu);
     cp[nc] = p;
     cn[nc] = n * now_flip;
     cgap[nc] = gap;
     lam[nc] = vec3f();
-    for (var i = old_at; i < old_n && (old_key[i] >> 20u) == now_pair; i++) {
-        if old_key[i] == key { lam[nc] = old_lam[i]; break; }
-    }
     nc += 1u;
+}
+/// Start the contacts from `head` on with the impulses they had in the last step. Not a part of
+/// hit(), which is copied into every collision routine: the compiler of DirectX fails on that.
+fn recall(head: u32) {
+    for (var c = head; c < nc; c++) {
+        for (var i = old_at; i < old_n && (old_key[i] >> 20u) == now_pair; i++) {
+            if old_key[i] == ckey[c] { lam[c] = old_lam[i]; break; }
+        }
+    }
 }
 
 fn plane_point(pp: vec3f, pq: vec4f, c: vec3f, r: f32, feature: u32) {
@@ -420,7 +425,9 @@ fn advance() {
         while old_at < old_n && (old_key[old_at] >> 20u) < i { old_at += 1u; }
         now_pair = i;
         now_flip = 1.0;
+        let head = nc;
         collide(ti[PAIRS + 8u * i + 5u], a, b);
+        recall(head);
     }
     build_rows();
     solve_contacts();

@@ -125,14 +125,14 @@ fn log_prob() -> f32 {
     var t = 0.0;
     for (var k = 0u; k < NA; k++) {
         let ls = log_std(k);
-        let z = (done[k] - out[k]) * exp(-ls);
+        let z = (done[k] - out[k]) * exact_exp(-ls);
         t += -0.5 * z * z - ls - 0.9189385;
     }
     return t;
 }
 fn slope(g: f32, bonus: f32) {
     for (var k = 0u; k < NA; k++) {
-        let inv = exp(-log_std(k));
+        let inv = exact_exp(-log_std(k));
         let z = (done[k] - out[k]) * inv;
         d_out[k] = g * z * inv;
         d_std[k] += g * (z * z - 1.0) - bonus;
@@ -145,8 +145,8 @@ fn log_sum(at: u32, n: u32) -> f32 {
     var top = out[at];
     for (var k = 1u; k < n; k++) { top = max(top, out[at + k]); }
     var t = 0.0;
-    for (var k = 0u; k < n; k++) { t += exp(out[at + k] - top); }
-    return top + log(t);
+    for (var k = 0u; k < n; k++) { t += exact_exp(out[at + k] - top); }
+    return top + exact_log(t);
 }
 fn log_prob() -> f32 {
     var t = 0.0; var at = 0u;
@@ -161,10 +161,10 @@ fn slope(g: f32, bonus: f32) {
     for (var h = 0u; h < HEADS; h++) {
         let total = log_sum(at, options[h]);
         var entropy = 0.0;
-        for (var k = 0u; k < options[h]; k++) { entropy += (total - out[at + k]) * exp(out[at + k] - total); }
+        for (var k = 0u; k < options[h]; k++) { entropy += (total - out[at + k]) * exact_exp(out[at + k] - total); }
         for (var k = 0u; k < options[h]; k++) {
             let x = out[at + k] - total;
-            d_out[at + k] = g * (f32(k == u32(done[h])) - exp(x)) + bonus * exp(x) * (x + entropy);
+            d_out[at + k] = g * (f32(k == u32(done[h])) - exact_exp(x)) + bonus * exact_exp(x) * (x + entropy);
         }
         at += options[h];
     }
