@@ -71,6 +71,12 @@ run = bb.train(Balance, live=True)
 - **역할별 신경망**: `@bb.task(world, roles={"tagger": 1, "runner": 2})`. 역할마다 관측, 행동, 보상, 신경망이 따로입니다. 예제: [examples/tag.py](examples/tag.py)
 - **지형**: `world.terrain(heights, cell=0.1)`
 - **URDF**: `bb.load_urdf("robot.urdf")`. 지원하지 않는 요소를 만나면 무시하지 않고 오류를 냅니다.
+- **MuJoCo 파일**: `bb.load_mjcf("robot.xml", keyframe="home")`. 모터와 접촉 규칙, 키프레임까지 가져옵니다. 행동 -1~1은 모터의 조종 범위
+  전체이고, 0이면 서보가 시작 자세를 지킵니다. Gymnasium의 Ant, Half Cheetah, Hopper, Walker, Humanoid 파일로 질량, 자세, 관절 가속도,
+  부딪히는 도형 쌍이 MuJoCo와 같은지 시험했습니다. 충돌 메시, 텐던, 볼 관절, equality처럼 지원하지 않는 요소는 한 번에 모아 오류로
+  알려 주고, `strict=False`면 빼고 불러옵니다. 접촉은 여기서는 단단하고 MuJoCo에서는 무르므로, 접촉이 있는 움직임은 비슷하지만 같지는
+  않습니다. 바닥이 없는 파일에는 `ground=True`로 바닥을 깝니다. 예제: [examples/hound.py](examples/hound.py)
+- **관절의 마찰과 스프링**: `.hinge("knee", friction=.1, stiffness=20, rest=.3)`. `friction`보다 작은 토크로는 관절이 움직이지 않습니다.
 - **매번 다른 자리의 고정 발판**: 관절 없이 `world.body("pad").box((2, 1, .2))`로 만들고 `reset`에서 `s.place("pad", 위치)`를 부릅니다. 무엇이 부딪혀도 움직이지 않습니다.
 - **움직이는 발판**: 같은 물체를 `control`에서 `s.move("pad", position=path(s.time + s.dt))` 또는 `velocity=속도`로 움직입니다. 정해진 길을 정확히 따라가고 위에 있는 것을 실어 나릅니다.
 - **접촉과 던지기**: `s.touching("ball", "hand")`는 닿았는지, `s.contact("ball", "hand")`는 힘을 줍니다. `reset`에서 `s.place("ball", 위치, velocity=속도)`로 물체를 던집니다.
@@ -94,6 +100,7 @@ run = bb.train(Balance, live=True)
 | [throw.py](examples/throw.py) | 날아오는 공을 치는 로봇 팔 | 공 100개 중 100개 (무작위 동작은 11개) |
 | [lander.py](examples/lander.py) | 엔진 세 개를 켜고 끄며 착륙하기 | 100번 중 100번 부드럽게 착륙 (무작위 동작은 0번) |
 | [crawler.py](examples/crawler.py) | URDF 로봇이 울퉁불퉁한 땅을 기어가기, 저장한 학습 이어 하기 | 10초에 0.2 m, 이어서 학습한 뒤 1.5 m |
+| [hound.py](examples/hound.py) | MJCF 파일로 불러온 네발 로봇이 달리기 | 100번 중 0번 넘어짐, 10초에 31 m (무작위 동작은 99번 넘어짐) |
 | [ferry_2d.py](examples/ferry_2d.py) | 움직이는 배와 승강기를 타고 꼭대기로 가는 2D 게임 | 100판 중 95판 도착 (무작위 동작은 0판) |
 | [sumo.py](examples/sumo.py) | 두 선수가 링 밖으로 밀어내기 | 무작위 상대에게 944승 0패 |
 | [tag.py](examples/tag.py) | 술래 1명과 도망자 2명, 역할별 신경망 | 아래 표 |

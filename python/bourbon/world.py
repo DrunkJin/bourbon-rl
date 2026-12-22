@@ -1,4 +1,7 @@
-"""Describe a world and everything in it in a few lines, or load a robot from URDF."""
+"""Describe a world and everything in it in a few lines, or load a robot from URDF.
+
+MJCF files are read in mjcf.py.
+"""
 import ctypes as C
 import math
 import warnings
@@ -15,6 +18,7 @@ COLORS = {"red": (.85, .25, .2), "green": (.25, .7, .35), "blue": (.2, .45, .85)
           "gray": (.5, .52, .55), "black": (.15, .16, .18)}
 FREE, HINGE, SLIDE = 0, 1, 2
 PLANE, SPHERE, CAPSULE, BOX = 0, 1, 2, 3
+GROUND = (0, -1)  # Stands for the ground or terrain among (body, shape) numbers.
 
 
 def _axis(a):
@@ -74,7 +78,7 @@ class Body:
 
     # Joints -------------------------------------------------------------
     def _joint(self, name, kind, axis=(0, 0, 1), limits=None, damping=0.0, stiffness=0.0,
-               armature=0.0, anchor=None):
+               armature=0.0, anchor=None, friction=0.0, rest=0.0):
         if self.index == 0:
             raise ValueError("world.fixed cannot move")
         if name in self.world.joint_names():
@@ -84,17 +88,24 @@ class Body:
             raise ValueError(f"joint {name!r}: limits must be (low, high), got {limits}")
         self.joints.append(dict(name=name, kind=kind, axis=_axis(axis), lo=lo, hi=hi,
                                 damping=damping, stiffness=stiffness, armature=armature,
-                                anchor=anchor))
+                                anchor=anchor, friction=friction, rest=rest))
         return self
 
     def hinge(self, name, axis="y", limits=None, damping=0.0, stiffness=0.0, armature=0.0,
-              anchor=None):
-        """Rotate about `axis` (radians)."""
-        return self._joint(name, HINGE, axis, limits, damping, stiffness, armature, anchor)
+              anchor=None, friction=0.0, rest=0.0):
+        """Rotate about `axis` (radians).
 
-    def slide(self, name, axis="x", limits=None, damping=0.0, stiffness=0.0, armature=0.0):
-        """Move along `axis` (meters)."""
-        return self._joint(name, SLIDE, axis, limits, damping, stiffness, armature)
+        `damping` slows it in proportion to its speed, `friction` (N m) by the same torque at any
+        speed, and holds it still against less. `stiffness` is a spring that pulls toward `rest`.
+        """
+        return self._joint(name, HINGE, axis, limits, damping, stiffness, armature, anchor,
+                           friction, rest)
+
+    def slide(self, name, axis="x", limits=None, damping=0.0, stiffness=0.0, armature=0.0,
+              friction=0.0, rest=0.0):
+        """Move along `axis` (meters). The other arguments are those of hinge()."""
+        return self._joint(name, SLIDE, axis, limits, damping, stiffness, armature, None,
+                           friction, rest)
 
     def free(self):
         """Move and rotate without constraint."""
@@ -155,6 +166,8 @@ class World:
         self.bodies = [Body(self, 0, "world", None, (0, 0, 0), None)]
         self.fixed = self.bodies[0]
         self.motors = []
+        self.start = {}  # Joint name: where it starts, if not at 0 or the home of its servo.
+        self._contacts = None  # Rules for which shapes collide, from an MJCF file.
 
     def body(self, name, at=(0, 0, 0), rotation=None, parent=None, free=False, planar=False):
         """Add a part. `free=True` lets it move in 3D, `planar=True` in the 2D x-z plane.
@@ -225,7 +238,9 @@ class World:
             lib.rl_model_geom(model, 0, PLANE, None, None, None, 0,
                               self.ground_friction, 0,
                               (C.c_float * 3)(.32, .36, .42), 1, C.byref(i))
-        ids = {}
+        pairs = self._contacts.pairs(self) if self._contacts else []
+        used = {k for a, b, _ in pairs for k in (a, b)}
+        ids, geoms = {}, {GROUND: 0}
         for b in self.bodies:
             if b.index:
                 lib.rl_model_body(model, b.parent.index, vec(b.at, 3, "at"),
@@ -235,14 +250,22 @@ class World:
                                    vec(j["anchor"], 3, "anchor"), j["lo"], j["hi"], j["damping"],
                                    j["stiffness"], j["armature"], C.byref(i))
                 ids[j["name"]] = i.value
-            for shape, size, at, q, mass, friction, color, collide, bounce in b.shapes:
+                if j["friction"] or j["rest"]:
+                    lib.rl_model_joint_passive(model, i.value, j["rest"], j["friction"])
+            for k, s in enumerate(b.shapes):
+                shape, size, at, q, mass, friction, color, collide, bounce = s
+                if self._contacts:
+                    collide = (b.index, k) in used
                 lib.rl_model_geom(model, b.index, shape, vec(size, 3, "size"), vec(at, 3, "at"),
                                   vec(q, 4, "rotation"), mass, friction, bounce, _color(color),
                                   collide, C.byref(i))
+                geoms[b.index, k] = i.value
             if b.mass_properties:
                 mass, com, inertia = b.mass_properties
                 lib.rl_model_mass(model, b.index, mass, vec(com, 3, "com"),
                                   vec(inertia, 6, "inertia"))
+        for a, b, friction in pairs:
+            lib.rl_model_pair(model, geoms[a], geoms[b], friction)
         for m in self.motors:
             lib.rl_model_actuator(model, ids[m["joint"]], int(m["kind"] == "position"),
                                   m["gain"], m["limit"], C.byref(i))
@@ -366,9 +389,8 @@ def load_urdf(source, floating=True, at=(0, 0, 0), skip_meshes=False, cylinders=
             kind, name = j.get("type"), j.get("name")
             limit, dynamics, axis = j.find("limit"), j.find("dynamics"), j.find("axis")
             axis = numbers(axis.get("xyz")) if axis is not None else (1, 0, 0)
-            if dynamics is not None and float(dynamics.get("friction", 0)) != 0:
-                raise ValueError(f"joint {name!r}: dry friction is not supported")
-            damping = float(dynamics.get("damping", 0)) if dynamics is not None else 0.0
+            damping, friction = (float(dynamics.get(k, 0)) if dynamics is not None else 0.0
+                                 for k in ("damping", "friction"))
             span = None
             if kind in ("revolute", "prismatic"):
                 if limit is None:
@@ -377,9 +399,9 @@ def load_urdf(source, floating=True, at=(0, 0, 0), skip_meshes=False, cylinders=
             if limit is not None and float(limit.get("effort", 0)) > 0:
                 r.efforts[name] = float(limit.get("effort"))
             if kind in ("revolute", "continuous"):
-                b.hinge(name, axis, span, damping)
+                b.hinge(name, axis, span, damping, friction=friction)
             elif kind == "prismatic":
-                b.slide(name, axis, span, damping)
+                b.slide(name, axis, span, damping, friction=friction)
             elif kind != "fixed":
                 raise ValueError(f"joint {name!r}: type {kind!r} is not supported")
             add_shapes(b, links[child])

@@ -11,11 +11,12 @@ from .check import check
 from .env import Env, Recorder, Role, Sim, make, task, tasks
 from .world import Body, World, euler, load_urdf, quadruped
 from .gym import to_gym
+from .mjcf import load_mjcf
 from .show import show
 from .train import Learner, Live, Policies, Policy, Run, evaluate, record, train
 
 __version__ = "0.1.2"
 __all__ = ["Body", "Env", "Error", "Learner", "Live", "Policies", "Policy", "Recorder", "Role", "Run", "Sim",
-           "check", "euler", "evaluate", "gpu_name", "load_urdf", "make", "quadruped", "record", "show",
+           "check", "euler", "evaluate", "gpu_name", "load_mjcf", "load_urdf", "make", "quadruped", "record", "show",
            "task",
            "tasks", "to_gym", "train", "World"]

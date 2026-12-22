@@ -88,6 +88,28 @@ SHAPES = {
 }
 
 
+def test_dry_friction_and_springs_agree():
+    w = bb.World(dt=.002, gravity=(0, 0, -9.81))
+    b = w.body("base", at=(0, 0, .6), free=True).box((.3, .2, .1), mass=3)
+    for i, axis in enumerate("xyzy"):
+        b = b.body(f"l{i}", at=(0, 0, .12)).hinge(f"j{i}", axis, friction=.02 * i, stiffness=2, rest=.3, damping=.01,
+                                                  limits=(-.5, .5) if i == 2 else None)
+        b.capsule((0, 0, 0), (0, .01, .1), .02, mass=.3)
+    compare(w, near=2e-3)
+
+
+def test_loaded_contact_rules_agree():
+    text = """<mujoco><option timestep=".002"/><default><geom friction=".5"/></default><worldbody>
+      <geom type="plane" size="1 1 1" friction="0.1"/>
+      <body pos="0 0 .3"><freejoint/><geom type="box" size=".1 .1 .1"/>
+        <body pos="0 0 .25"><joint axis="0 1 0" frictionloss=".1"/><geom type="capsule" size=".04 .1"/>
+          <body pos="0 0 .2"><joint axis="1 0 0"/><geom size=".05" friction="2"/></body></body></body>
+      <body pos="0 .5 .3"><freejoint/><geom size=".1" conaffinity="0" contype="2"/></body>
+    </worldbody></mujoco>"""
+    sims = compare(bb.load_mjcf(text), seconds=.6, near=5e-3, fields=("position",))
+    assert (sims[1].read("position")[:, -1, 2] < 0).all()  # Its mask lets it fall through the floor.
+
+
 @pytest.mark.parametrize("low", SHAPES)
 @pytest.mark.parametrize("high", SHAPES)
 def test_every_pair_of_shapes_collides_the_same(low, high):

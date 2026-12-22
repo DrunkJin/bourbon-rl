@@ -30,7 +30,7 @@ jobs:
       - run: cargo build --release --workspace
       - run: cargo build --release -p bourbon-gpu
       - run: cargo test --release --workspace
-      - run: pip install pytest gymnasium onnx onnxruntime ./python
+      - run: pip install pytest gymnasium mujoco onnx onnxruntime ./python
       - run: python -m pytest python/tests
       - name: GPU programs on drivers that imitate a chip (Vulkan on Linux, DirectX 12 on Windows)
         if: runner.os != 'macOS'

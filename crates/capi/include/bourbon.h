@@ -64,11 +64,15 @@ int rl_model_mass(rl_model *, size_t body, double mass, const double com[3] /* o
 int rl_model_joint(rl_model *, size_t body, int kind, const double axis[3] /* or NULL: z */,
                    const double anchor[3] /* or NULL */, double lower, double upper,
                    double damping, double stiffness, double armature, size_t *id);
+/* rest: where the spring is relaxed. friction: dry friction (N or N m). Not for free joints. */
+int rl_model_joint_passive(rl_model *, size_t joint, double rest, double friction);
 /* size: sphere {r}, capsule {r, half length along z}, box {half x, half y, half z}. */
 int rl_model_geom(rl_model *, size_t body, int shape, const double size[3],
                   const double position[3] /* or NULL */, const double quaternion[4] /* or NULL */,
                   double mass, double friction, double bounce /* 0..1 */, const float color[3] /* or NULL */, int collide,
                   size_t *id);
+/* Let two geoms collide. After the first call, only pairs given this way do. */
+int rl_model_pair(rl_model *, size_t geom_a, size_t geom_b, double friction);
 int rl_model_terrain(rl_model *, size_t nx, size_t ny, double cell, double x, double y,
                      const float *heights, size_t heights_len);
 int rl_model_actuator(rl_model *, size_t joint, int drive, double gain, double max_force,

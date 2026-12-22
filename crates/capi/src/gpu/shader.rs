@@ -122,7 +122,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     let pairs = ints.len();
     let mut floats: Vec<f32> = vec![];
     let (mut width, mut possible) = (1, 0);
-    for &(a, b) in &m.pairs {
+    for (&(a, b), friction) in m.pairs.iter().zip(&m.pair_friction) {
         let (ga, gb) = (&m.geoms[a], &m.geoms[b]);
         let key = (kind(&ga.shape), kind(&gb.shape));
         let case = kinds.iter().position(|k| *k == key).unwrap_or_else(|| {
@@ -141,7 +141,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         ints.extend([
             local(a), local(b), ga.body as u32, gb.body as u32, shared as u32, case as u32, touch as u32, 0,
         ]);
-        floats.extend([(ga.friction * gb.friction).sqrt() as f32, ga.bounce.max(gb.bounce) as f32]);
+        floats.extend([*friction as f32, ga.bounce.max(gb.bounce) as f32]);
     }
     // Not every shape touches every other one at once.
     let shapes = geoms.iter().filter(|g| m.geoms[**g].body != WORLD).count();
@@ -160,16 +160,21 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     }
     let limited: Vec<&Joint> =
         m.joints.iter().filter(|j| j.limit.is_some() && j.kind != JointKind::Free).collect();
+    // Behind them the joints with dry friction, which share the table.
+    let dry: Vec<&Joint> =
+        m.joints.iter().filter(|j| j.friction > 0.0 && j.kind != JointKind::Free).collect();
     let limit_at = ints.len();
     let limit_f = floats.len();
     let mut limit_width = 1;
-    for j in &limited {
+    for j in limited.iter().chain(&dry) {
         let len = depth(j.vadr) + 1;
         limit_width = limit_width.max(len);
         ints.extend([ints[2 * j.body], len as u32, j.vadr as u32, j.qadr as u32]);
-        let (lo, hi) = j.limit.unwrap();
+    }
+    for (lo, hi) in limited.iter().filter_map(|j| j.limit) {
         floats.extend([lo as f32, hi as f32]);
     }
+    floats.extend(dry.iter().map(|j| (j.friction * m.dt) as f32));
     let (count_at, key_at) = (m.nq + nv, m.nq + nv + 1);
     let bases_at = key_at + 4 * most;
     let state = bases_at + 13 * still.len();
@@ -203,7 +208,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         ("YSIZE", most * width), ("NBASE", 13 * still.len()), ("NTOUCH", touches.len()), ("CHAIN", 0),
         ("LROW", lrow), ("PAIRS", pairs), ("PAIRF", 0), ("GEOMS", geom_at), ("COUNT", count_at),
         ("KEYS", key_at), ("BASES", bases_at), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb),
-        ("NLIMIT", limited.len()), ("LIMITS", limit_at), ("LIMITF", limit_f), ("LWIDTH", limit_width),
+        ("NLIMIT", limited.len()), ("NDRY", dry.len()), ("LIMITS", limit_at), ("LIMITF", limit_f), ("LWIDTH", limit_width),
     ] {
         writeln!(s, "const {name} = {x}u;").unwrap();
     }
@@ -259,7 +264,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     w.outputs(&mut s, touches.len());
     w.drift(&mut s);
     collisions(&mut s, &kinds);
-    s.push_str(if limited.is_empty() { NO_LIMITS } else { include_str!("limits.wgsl") });
+    s.push_str(if limited.is_empty() && dry.is_empty() { NO_LIMITS } else { include_str!("limits.wgsl") });
     // Buffers and the terrain table may not be empty.
     ints.push(0);
     floats.push(0.0);
@@ -489,7 +494,7 @@ impl Writer<'_> {
                     write!(s, " - {} * v[{d}]", f(damp)).unwrap();
                 }
                 if j.kind != JointKind::Free && j.stiffness != 0.0 {
-                    write!(s, " - {} * q[{}]", f(dt * j.stiffness), j.qadr).unwrap();
+                    write!(s, " - {} * (q[{}] - {})", f(dt * j.stiffness), j.qadr, f(j.rest)).unwrap();
                 }
                 s.push_str(";\n");
             }

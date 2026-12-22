@@ -145,6 +145,11 @@ class Sim:
         for m in world.motors:  # Servos start at their home position.
             if m["kind"] == "position":
                 self.q0[self.q_of[m["joint"]]] = m["home"]
+        for joint, x in world.start.items():
+            self.q0[_index(self.q_of, joint, "joint")] = x
+        # Commands beyond the range of a motor, if it has one, count as the end of the range.
+        self._ranges = np.array([m.get("range") or (-np.inf, np.inf) for m in world.motors]).T
+        self._ranges = self._ranges if np.isfinite(self._ranges).any() else None
         # Motor commands at rest: no force, or the home position of servos.
         self.home = np.tile([m["home"] for m in world.motors], (count, 1))
         self.write(np.ones(count, bool), np.tile(self.q0, (count, 1)), np.zeros((count, self.nv)))
@@ -206,6 +211,8 @@ class Sim:
         """ctrl per motor: a fraction of the maximum force, or a servo target position."""
         ctrl = np.zeros((self.count, self.nu)) if ctrl is None else ctrl
         c = array(ctrl, float, (self.count, self.nu), "ctrl")
+        if self._ranges is not None:
+            c = np.ascontiguousarray(np.clip(c, *self._ranges))
         lib.rl_sim_step(self._h, c.ctypes.data, c.size, substeps)
 
     def push(self, wrench):

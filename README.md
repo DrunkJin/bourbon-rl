@@ -83,7 +83,9 @@ run.record("balance.html")              # a 3D replay in one file; .mp4 makes a 
 | Still, but somewhere new in every episode | `world.body("pad").box((2, 1, .2))` without joints, then `s.place("pad", position)` in `reset` |
 | Lifts, ferries, turntables | the same body, moved in `control`: `s.move("pad", position=path(s.time + s.dt))` or `velocity=v`. It keeps to its path and carries what lies on it |
 | Motors | `world.motor("x", force=20)`, `world.servo("knee", stiffness=50, force=30)` |
-| From a file | `robot = bb.load_urdf("robot.urdf")`, then `robot.motor(joint, force=effort)` for each of `robot.efforts.items()`. Unsupported parts raise an error instead of being ignored |
+| Friction and springs in a joint | `.hinge("knee", friction=.1, damping=.5, stiffness=20, rest=.3)`: `friction` holds the joint against less than that torque |
+| MuJoCo file | `robot = bb.load_mjcf("robot.xml", keyframe="home")` brings its motors along, see [below](#mujoco-files) |
+| URDF file | `robot = bb.load_urdf("robot.urdf")`, then `robot.motor(joint, force=effort)` for each of `robot.efforts.items()`. Unsupported parts raise an error instead of being ignored |
 
 ### The task
 
@@ -104,6 +106,19 @@ run.record("balance.html")              # a 3D replay in one file; .mp4 makes a 
 | Players sharing one policy | `@bb.task(world, agents=2)`: `observe(self, s, me)`, `reward(self, s, me)` |
 | Roles with their own policies | `@bb.task(world, roles={"tagger": 1, "runner": 2})`: `observe(self, s, role, me)`, `reward(self, s, role, me)` |
 | Camera | `view = 8` (meters), `camera(self, s)` returns the point to look at, `goal(self, s)` a point to mark |
+
+### MuJoCo files
+
+`bb.load_mjcf("robot.xml")` reads MJCF, with default classes, included files, contact masks, motors, and
+keyframes. Masses, poses, joint accelerations, and the pairs of shapes that collide match MuJoCo in our tests,
+which include the Ant, Half Cheetah, Hopper, Walker, and Humanoid files of Gymnasium.
+
+- Actions from -1 to 1 cover the control range of each motor. 0 keeps servos at the start pose.
+- What bourbon does not have, such as collision meshes, tendons, ball joints, and equality constraints, raises one
+  error that lists all of it. `strict=False` leaves those things out. Meshes that are only looks are not drawn.
+- Contacts are rigid here and soft in MuJoCo, so motion with contacts is similar, not equal. A policy trained there
+  is not certain to work here. Cylinders collide as capsules, and torsional friction is not used.
+- A file without a floor gets one with `ground=True`.
 
 ### Save, continue, compare
 
@@ -133,6 +148,7 @@ episode every time. `threads` works in `train`, `evaluate`, `check`, `show`, and
 | [throw.py](examples/throw.py) | a robot arm swats a ball thrown at it | hits 100 of 100 balls (random actions: 11) |
 | [lander.py](examples/lander.py) | land a craft on a pad with three on/off engines | 100 soft landings in 100 (random actions: 0) |
 | [crawler.py](examples/crawler.py) | a URDF robot crawls over bumps, then trains further from its saved run | 0.2 m, then 1.5 m in 10 s |
+| [hound.py](examples/hound.py) | a four-legged robot from an MJCF file learns to run | 0 falls in 100 runs, 31 m in 10 s (random actions: falls 99 times) |
 | [ferry_2d.py](examples/ferry_2d.py) | 2D game: ride a ferry and a lift to the top | gets there in 95 of 100 games (random actions: 0) |
 | [sumo.py](examples/sumo.py) | two players push each other out of a ring | 944 wins, 0 losses against random play |
 | [tag.py](examples/tag.py) | one tagger and two runners, each role with its own policy | trained tagger catches 1.98 of 2 random runners |

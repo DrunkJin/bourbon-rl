@@ -25,6 +25,10 @@ pub struct Joint {
     pub limit: Option<(f64, f64)>,
     pub damping: f64,
     pub stiffness: f64,
+    /// Position at which the spring is relaxed.
+    pub rest: f64,
+    /// Dry friction: the force or torque that holds the joint, and slows it down once it moves.
+    pub friction: f64,
     /// Reflected rotor inertia, added to the mass matrix diagonal.
     pub armature: f64,
     pub qadr: usize,
@@ -41,6 +45,8 @@ impl Joint {
             limit: None,
             damping: 0.0,
             stiffness: 0.0,
+            rest: 0.0,
+            friction: 0.0,
             armature: 0.0,
             qadr: 0,
             vadr: 0,
@@ -69,6 +75,14 @@ impl Joint {
     }
     pub fn stiffness(mut self, k: f64) -> Joint {
         self.stiffness = k;
+        self
+    }
+    pub fn rest(mut self, q: f64) -> Joint {
+        self.rest = q;
+        self
+    }
+    pub fn friction(mut self, f: f64) -> Joint {
+        self.friction = f;
         self
     }
     pub fn armature(mut self, a: f64) -> Joint {
@@ -243,6 +257,8 @@ pub struct Model {
     pub geoms: Vec<Geom>,
     pub actuators: Vec<Actuator>,
     pub terrain: Option<Arc<Terrain>>,
+    /// The only pairs of geoms that collide, with their friction, instead of all that could.
+    pub own_pairs: Option<Vec<(usize, usize, f64)>>,
     // Derived by `finalize`.
     pub body_joints: Vec<std::ops::Range<usize>>,
     pub body_last_dof: Vec<Option<usize>>,
@@ -251,6 +267,8 @@ pub struct Model {
     /// Range (start, length) of coordinates that can influence each coordinate.
     pub(crate) dof_block: Vec<(usize, usize)>,
     pub pairs: Vec<(usize, usize)>,
+    /// Friction of each entry of `pairs`.
+    pub pair_friction: Vec<f64>,
     pub nq: usize,
     pub nv: usize,
 }
@@ -281,12 +299,14 @@ impl Model {
             geoms: vec![],
             actuators: vec![],
             terrain: None,
+            own_pairs: None,
             body_joints: vec![],
             body_last_dof: vec![],
             dof_parent: vec![],
             dof_body: vec![],
             dof_block: vec![],
             pairs: vec![],
+            pair_friction: vec![],
             nq: 0,
             nv: 0,
         }
@@ -351,6 +371,15 @@ impl Model {
         assert!(self.joints[joint].kind != JointKind::Free, "free joints cannot be actuated");
         self.actuators.push(Actuator { joint, drive, max_force });
         self.actuators.len() - 1
+    }
+
+    /// Let these two geoms collide. After the first call, only pairs given this way do.
+    pub fn pair(&mut self, a: usize, b: usize, friction: f64) {
+        assert!(a < self.geoms.len() && b < self.geoms.len(), "geom {} does not exist", a.max(b));
+        assert!(self.geoms[a].body != self.geoms[b].body, "both geoms belong to one body");
+        let flat = |g: usize| matches!(self.geoms[g].shape, Shape::Plane | Shape::Terrain);
+        assert!(!(flat(a) && flat(b)), "planes and terrain do not collide with each other");
+        self.own_pairs.get_or_insert_default().push((a.min(b), a.max(b), friction));
     }
 
     pub fn root_of(&self, mut b: usize) -> usize {
@@ -458,6 +487,14 @@ impl Model {
             assert!(ok, "body {} moves but has no mass; give a geom mass or call set_mass", j.body);
         }
         self.pairs.clear();
+        self.pair_friction.clear();
+        if let Some(own) = &mut self.own_pairs {
+            own.sort_by_key(|p| (p.0, p.1));
+            own.dedup_by_key(|p| (p.0, p.1));
+            self.pairs.extend(own.iter().map(|p| (p.0, p.1)));
+            self.pair_friction.extend(own.iter().map(|p| p.2));
+            return self;
+        }
         for a in 0..self.geoms.len() {
             for b in a + 1..self.geoms.len() {
                 let (ga, gb) = (&self.geoms[a], &self.geoms[b]);
@@ -477,6 +514,7 @@ impl Model {
                     }
                 }
                 self.pairs.push((a, b));
+                self.pair_friction.push((ga.friction * gb.friction).sqrt());
             }
         }
         self

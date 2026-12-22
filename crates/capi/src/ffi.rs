@@ -349,6 +349,46 @@ pub unsafe extern "C" fn rl_model_joint(
     })
 }
 
+/// Passive forces of a hinge or slide: `rest` is where its spring is relaxed, `friction` the dry
+/// friction in N or N m.
+#[no_mangle]
+pub unsafe extern "C" fn rl_model_joint_passive(
+    model: *mut Model,
+    joint: usize,
+    rest: f64,
+    friction: f64,
+) -> c_int {
+    guard(|| {
+        let joints = &mut handle_mut(model)?.joints;
+        let j = joints.get_mut(joint).ok_or_else(|| format!("joint {joint} does not exist"))?;
+        if !(friction >= 0.0 && friction.is_finite() && rest.is_finite()) {
+            return Err("rest must be finite, and friction must not be negative".into());
+        }
+        if j.kind == JointKind::Free {
+            return Err("free joints have no springs or dry friction".into());
+        }
+        (j.rest, j.friction) = (rest, friction);
+        Ok(())
+    })
+}
+
+/// Let two geoms collide. After the first call, only pairs given this way do.
+#[no_mangle]
+pub unsafe extern "C" fn rl_model_pair(
+    model: *mut Model,
+    geom_a: usize,
+    geom_b: usize,
+    friction: f64,
+) -> c_int {
+    guard(|| {
+        if !(friction >= 0.0 && friction.is_finite()) {
+            return Err("friction must not be negative".into());
+        }
+        handle_mut(model)?.pair(geom_a, geom_b, friction);
+        Ok(())
+    })
+}
+
 /// `shape`: 0 plane, 1 sphere (radius), 2 capsule (radius, half length along z),
 /// 3 box (half sizes). `size` has three values; unused ones are ignored.
 #[no_mangle]

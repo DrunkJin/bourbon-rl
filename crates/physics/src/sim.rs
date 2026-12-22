@@ -177,6 +177,8 @@ struct Row {
     /// Desired constraint-space velocity.
     target: f64,
     lambda: f64,
+    /// Dry friction pushes either way, up to this impulse. 0 for all other rows: those only push.
+    bound: f64,
 }
 
 impl Sim {
@@ -560,7 +562,7 @@ impl Sim {
                 dv[d] -= dt * (j.damping + dt * j.stiffness) * self.v[d];
             }
             if j.kind != JointKind::Free {
-                dv[j.vadr] -= dt * j.stiffness * self.q[j.qadr];
+                dv[j.vadr] -= dt * j.stiffness * (self.q[j.qadr] - j.rest);
             }
         }
         self.add_drives(&mut dv, dt);
@@ -640,7 +642,7 @@ impl Sim {
                 f[d] -= j.damping * self.v[d];
             }
             if j.kind != JointKind::Free {
-                f[j.vadr] -= j.stiffness * self.q[j.qadr];
+                f[j.vadr] -= j.stiffness * (self.q[j.qadr] - j.rest);
             }
         }
         self.add_drives(&mut f, 1.0);
@@ -649,14 +651,15 @@ impl Sim {
         f
     }
 
-    /// Could any joint limit act within this step?
+    /// Could any joint limit act within this step, or does any joint have dry friction?
     fn near_limit(&self) -> bool {
         self.model.joints.iter().any(|j| {
             j.kind != JointKind::Free
-                && j.limit.is_some_and(|(lo, hi)| {
-                    let (q, reach) = (self.q[j.qadr], 2.0 * self.model.dt * self.v[j.vadr].abs());
-                    q - lo < 1e-3 + reach || hi - q < 1e-3 + reach
-                })
+                && (j.friction > 0.0
+                    || j.limit.is_some_and(|(lo, hi)| {
+                        let (q, reach) = (self.q[j.qadr], 2.0 * self.model.dt * self.v[j.vadr].abs());
+                        q - lo < 1e-3 + reach || hi - q < 1e-3 + reach
+                    }))
         })
     }
 
@@ -712,7 +715,7 @@ impl Sim {
         std::mem::swap(&mut self.contacts, &mut self.old_contacts);
         self.contacts.clear();
         let mut old = 0; // Both lists follow the order of `pairs`.
-        for &(a, b) in &model.pairs {
+        for (&(a, b), &friction) in model.pairs.iter().zip(&model.pair_friction) {
             let (ga, gb) = (&model.geoms[a], &model.geoms[b]);
             let (pa, pb) = (self.geom_pose[a], self.geom_pose[b]);
             if ga.shape.bounding_radius() + gb.shape.bounding_radius() < f64::INFINITY {
@@ -749,7 +752,7 @@ impl Sim {
                     p: h.p,
                     n: h.n,
                     gap: h.gap,
-                    friction: (ga.friction * gb.friction).sqrt(),
+                    friction,
                     bounce: ga.bounce.max(gb.bounce),
                     impulse,
                     approach: 0.0,
@@ -802,12 +805,17 @@ impl Sim {
         }
         for k in 0..3 {
             let inv_diag = if diag[k] > 1e-12 { 1.0 / diag[k] } else { 0.0 };
-            self.rows.push(Row { at: 0, spans, inv_diag, target: -drift[k], lambda: lambda[k] });
+            self.rows.push(Row { at: 0, spans, inv_diag, target: -drift[k], lambda: lambda[k], bound: 0.0 });
         }
         drift
     }
 
-    fn finish_row(&mut self, at: usize, spans: [(usize, usize); 2], target: f64, lambda: f64) {
+    /// Append a row that acts on coordinate `d` alone, in the direction of `sign`.
+    fn joint_row(&mut self, d: usize, sign: f64, target: f64, bound: f64) {
+        let (at, block) = (self.jac.len(), self.model.dof_block[d]);
+        self.jac.resize(at + block.1, 0.0);
+        self.jac[at + d - block.0] = sign;
+        let spans = [block, (0, 0)];
         self.mij.extend_from_slice(&self.jac[at..]);
         let (a, b) = self.mij[at..].split_at_mut(spans[0].1);
         for (x, (first, _)) in [(a, spans[0]), (b, spans[1])] {
@@ -815,7 +823,7 @@ impl Sim {
         }
         let diag = dot(&self.jac[at..], &self.mij[at..]);
         let inv_diag = if diag > 1e-12 { 1.0 / diag } else { 0.0 };
-        self.rows.push(Row { at, spans, inv_diag, target, lambda });
+        self.rows.push(Row { at, spans, inv_diag, target, lambda: 0.0, bound });
     }
 
     fn solve_constraints(&mut self) {
@@ -851,18 +859,18 @@ impl Sim {
         }
         let first_limit = self.rows.len();
         for j in &model.joints {
-            let Some((lo, hi)) = j.limit else { continue };
             if j.kind == JointKind::Free {
                 continue;
             }
+            if j.friction > 0.0 {
+                self.joint_row(j.vadr, 1.0, 0.0, j.friction * dt);
+            }
+            let Some((lo, hi)) = j.limit else { continue };
             let q = self.q[j.qadr];
             for (gap, sign) in [(q - lo, 1.0), (hi - q, -1.0)] {
                 // Only rows that could activate this step.
                 if gap + sign * self.v[j.vadr] * dt < 0.05 {
-                    let (at, block) = (self.jac.len(), model.dof_block[j.vadr]);
-                    self.jac.resize(at + block.1, 0.0);
-                    self.jac[at + j.vadr - block.0] = sign;
-                    self.finish_row(at, [block, (0, 0)], target(gap), 0.0);
+                    self.joint_row(j.vadr, sign, target(gap), 0.0);
                 }
             }
         }
@@ -1020,7 +1028,7 @@ impl Sim {
             }
         }
         for r in &self.rows[first_limit..] {
-            if r.lambda <= 0.0 {
+            if !r.holds() {
                 continue;
             }
             let k = stiff * r.inv_diag;
@@ -1072,8 +1080,8 @@ impl Sim {
                 t.push(d, &self.packed, &mut self.v);
             }
         }
-        for r in self.rows[first_limit..].iter_mut().filter(|r| r.lambda > 0.0) {
-            let new = (r.lambda - stiff * r.inv_diag * (r.dot(&self.jac, &w.x) - r.target)).max(0.0);
+        for r in self.rows[first_limit..].iter_mut().filter(|r| r.holds()) {
+            let new = r.clip(r.lambda - stiff * r.inv_diag * (r.dot(&self.jac, &w.x) - r.target));
             r.set(new, &self.mij, &mut self.v);
         }
 
@@ -1109,12 +1117,12 @@ impl Sim {
         part
     }
 
-    /// One Gauss-Seidel pass: joint limits, then each contact with its friction cone.
+    /// One Gauss-Seidel pass: joint limits and dry friction, then each contact with its friction cone.
     fn sweep(&mut self, first_limit: usize) {
         let (jac, mij, v) = (&self.jac, &self.mij, &mut self.v);
         let (contacts, limits) = self.rows.split_at_mut(first_limit);
         for row in limits {
-            let new = row.wanted(jac, v).max(0.0);
+            let new = row.clip(row.wanted(jac, v));
             row.set(new, mij, v);
         }
         let contacts = self.contacts.iter().zip(contacts.chunks_exact_mut(3)).zip(&self.triples);
@@ -1251,6 +1259,15 @@ impl Row {
         let m = &mij[self.at..self.at + na + nb];
         axpy(d, &m[..na], &mut v[a..a + na]);
         axpy(d, &m[na..], &mut v[b..b + nb]);
+    }
+    #[inline]
+    fn clip(&self, lambda: f64) -> f64 {
+        if self.bound > 0.0 { lambda.clamp(-self.bound, self.bound) } else { lambda.max(0.0) }
+    }
+    /// Does it keep the target velocity, instead of being open or sliding?
+    #[inline]
+    fn holds(&self) -> bool {
+        if self.bound > 0.0 { self.lambda.abs() < self.bound } else { self.lambda > 0.0 }
     }
     /// The impulse that meets the target velocity, ignoring bounds.
     #[inline]
