@@ -451,7 +451,7 @@ def test_show_makes_a_page(tmp_path):
     w.body("ball", at=(0, 0, 2), free=True).sphere(.2, mass=1)
     for what in (w, balance(), "cartpole"):
         path = Path(bb.show(what, seconds=.5, open=False))
-        assert "<canvas" in path.read_text()
+        assert "<canvas" in path.read_text(encoding="utf-8")
         path.unlink()
 
 

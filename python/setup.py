@@ -34,7 +34,7 @@ def readme():
 def licenses():
     """License texts of everything compiled into the libraries, each text once."""
     host = re.search(r"host: (\S+)", subprocess.check_output(["rustc", "-vV"], text=True))[1]
-    data = json.loads(subprocess.check_output(
+    data = json.loads(subprocess.check_output(  # Bytes: always UTF-8.
         ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", host], cwd=ROOT))
     packages = {p["id"]: p for p in data["packages"]}
     needs = {n["id"]: [d["pkg"] for d in n["deps"] if any(k["kind"] is None for k in d["dep_kinds"])]

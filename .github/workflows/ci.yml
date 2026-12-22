@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -25,16 +25,30 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - if: runner.os == 'macOS'
         run: brew install ffmpeg
+      - if: runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
       - run: cargo build --release --workspace
       - run: cargo build --release -p bourbon-gpu
       - run: cargo test --release --workspace
       - run: pip install pytest gymnasium onnx onnxruntime ./python
       - run: python -m pytest python/tests
       - name: C and C++ examples
+        if: runner.os != 'Windows'
         run: |
           flags="-Icrates/capi/include -Ltarget/release -lbourbon_core -Wl,-rpath,$PWD/target/release -lm"
           cc examples/pendulum.c $flags -o pendulum && ./pendulum
           c++ -std=c++17 examples/train.cpp $flags -o train && ./train
+
+      - name: C and C++ examples with Visual C++
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          copy target\release\bourbon_core.dll . || exit /b 1
+          cl /nologo /O2 /Icrates\capi\include examples\pendulum.c target\release\bourbon_core.dll.lib || exit /b 1
+          pendulum.exe || exit /b 1
+          cl /nologo /O2 /EHsc /std:c++17 /Icrates\capi\include examples\train.cpp target\release\bourbon_core.dll.lib || exit /b 1
+          train.exe || exit /b 1
 
   wheels:
     needs: test
@@ -46,7 +60,11 @@ jobs:
           - { os: ubuntu-24.04, image: quay.io/pypa/manylinux_2_28_x86_64 }
           - { os: ubuntu-24.04-arm, image: quay.io/pypa/manylinux_2_28_aarch64 }
           - { os: macos-latest }
+          - { os: windows-latest }
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v5
       - name: Build in an old Linux image, so the wheel runs on most distributions
@@ -64,6 +82,10 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
           _PYTHON_HOST_PLATFORM: macosx-11.0-arm64
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          pip wheel --no-deps -w dist ./python
+      - if: runner.os == 'Windows'
         run: |
           rustup toolchain install stable --profile minimal && rustup default stable
           pip wheel --no-deps -w dist ./python
@@ -89,5 +111,5 @@ jobs:
           path: dist
           merge-multiple: true
       - name: The tag must name the version of the package
-        run: ls dist && test "$(ls dist/bourbon_rl-"${GITHUB_REF_NAME#v}"-*.whl | wc -l)" -eq 3
+        run: ls dist && test "$(ls dist/bourbon_rl-"${GITHUB_REF_NAME#v}"-*.whl | wc -l)" -eq 4
       - uses: pypa/gh-action-pypi-publish@release/v1

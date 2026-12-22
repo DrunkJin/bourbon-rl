@@ -361,7 +361,7 @@ def _train_env(task, iterations, num_envs, dir, resume, live, record, record_eve
                 target=_save_clip, args=(r, path / "clips", iteration, record, keep))
             saving.start()
 
-    log = open(path / "log.csv", "w", newline="")
+    log = open(path / "log.csv", "w", newline="", encoding="utf-8")
     try:
         obs, writer, saved = env.reset(), None, time.monotonic()
         for k in range(iterations):
