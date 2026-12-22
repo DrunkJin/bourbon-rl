@@ -11,6 +11,7 @@ import numpy as np
 from . import _lib
 from ._lib import Handle, array, encode, lib
 from .env import Env, join, make, parts, split
+from .gym import is_gym
 
 RECORD = ("off", "replay", "video", "both")
 PRESETS = {"quick": 0.5, "normal": 1.0, "long": 3.0}
@@ -227,7 +228,11 @@ def _line(s, roles=()):
 def train(task, iterations=None, num_envs=None, preset="normal", dir=None, resume=None, live=None,
           record="off", record_every=0, clip_seconds=8.0, keep=0, seed=1, threads=0, device="cpu",
           verbose=True, callback=None, **settings):
-    """Train a built-in task (by name), a @task class, or any Env. Ctrl-C stops and saves.
+    """Train a built-in task (by name), a @task class, a Gymnasium environment, or any Env.
+    Ctrl-C stops and saves.
+
+    A Gymnasium environment is copied num_envs times (64 unless given). A function that makes one
+    works too, and so does a VectorEnv. Such environments run in Python, one after the other.
 
     preset      "quick", "normal", or "long": how many iterations, unless given
     live        True: watch in a browser while training. Or a port, or "address:port"
@@ -266,7 +271,7 @@ def train(task, iterations=None, num_envs=None, preset="normal", dir=None, resum
         return _train_builtin(task, iterations, num_envs, dir, resume, live, record, record_every,
                               clip_seconds, keep, seed, threads, verbose, callback, settings, page)
     iterations = iterations or round(200 * PRESETS[preset])
-    return _train_env(task, iterations, num_envs or 256, dir, resume, live, record,
+    return _train_env(task, iterations, num_envs or (64 if is_gym(task) else 256), dir, resume, live, record,
                       record_every or -(-iterations // 10), clip_seconds, keep, seed, threads,
                       device, verbose, callback, settings, page)
 
@@ -312,6 +317,10 @@ def _train_builtin(task, iterations, num_envs, dir, resume, live, record, record
 
 def _train_env(task, iterations, num_envs, dir, resume, live, record, record_every, clip_seconds,
                keep, seed, threads, device, verbose, callback, settings, page):
+    unseen = isinstance(task, Env) or is_gym(task)
+    if unseen and (record != "off" or live is not None):
+        raise ValueError("live and record need a task class or name, not an Env object or a "
+                         "Gymnasium environment")
     env = task if isinstance(task, Env) else make(task, num_envs, seed, threads, device)
     teams, learners = parts(env), {}
     for i, (role, t) in enumerate(teams.items()):
@@ -331,9 +340,7 @@ def _train_env(task, iterations, num_envs, dir, resume, live, record, record_eve
         print(f"live view: {view.url}")
     if page:
         _open(page)
-    show = None if isinstance(task, Env) else make(task, 1, seed + 1, 1)
-    if show is None and (record != "off" or view):
-        raise ValueError("live and record need a task class or name, not an Env object")
+    show = None if unseen else make(task, 1, seed + 1, 1)
     saving = None  # Video encoding runs beside training; at most one at a time.
     history, stopped = [], False
 
@@ -520,10 +527,14 @@ def evaluate(task, policy, episodes=100, seed=1, threads=0, device="cpu"):
     through terminated()), "success_rate" if the task has succeeded(), and every value of the
     task's metrics(). A task with roles gives the first three per role.
 
+    A Gymnasium VectorEnv plays one episode in each of its environments, whatever `episodes` says.
+
     `seed` drives reset() and "random". If reset() uses no randomness, a trained policy plays the
     same episode every time.
     """
     env = make(task, episodes, seed, threads, device)
+    if is_gym(task):
+        episodes = env.num_envs  # A VectorEnv has its own number.
     p, teams = _player(policy, env, seed), parts(env)
     obs = env.reset(seed)
     total = {k: np.zeros(t.num_envs) for k, t in teams.items()}
@@ -532,6 +543,9 @@ def evaluate(task, policy, episodes=100, seed=1, threads=0, device="cpu"):
     active = {k: np.ones(t.num_envs, bool) for k, t in teams.items()}
     playing, metrics = np.ones(episodes, bool), {}
     while any(a.any() for a in active.values()):
+        if is_gym(task) and max(x.max() for x in length.values()) >= 100_000:
+            raise ValueError("an episode did not end within 100000 steps; limit it with "
+                             "gymnasium.wrappers.TimeLimit")
         obs, *result, info = env.step(p(obs))
         reward, term, trunc = (split(env, x) for x in result)
         if info.get("metrics"):

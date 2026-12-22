@@ -786,13 +786,17 @@ class TaskEnv(Env):
 
 
 def make(task, num_envs=1, seed=1, threads=0, device="cpu"):
-    """Create environments of a built-in task (by name) or of a @task class.
+    """Create environments of a built-in task (by name), of a @task class, or of a Gymnasium
+    environment, which is copied. A VectorEnv keeps its own number of environments.
 
     device="gpu" simulates a @task class on the graphics chip; see Sim.
     """
+    from .gym import GymEnv, is_gym
     check_device(device)
     if num_envs < 1:
         raise ValueError("num_envs must be at least 1")
+    if is_gym(task):
+        return GymEnv(task, num_envs, seed)
     if isinstance(task, str):
         if device == "gpu":
             raise ValueError(f"the built-in task {task!r} runs on the CPU only; "
@@ -803,4 +807,5 @@ def make(task, num_envs=1, seed=1, threads=0, device="cpu"):
     if isinstance(task, Env):
         raise TypeError("this needs the task itself (its class or name), not the environment "
                         "that make() returned")
-    raise TypeError("expected a built-in task name or a class decorated with @bourbon.task")
+    raise TypeError("expected a built-in task name, a class decorated with @bourbon.task, or a "
+                    "Gymnasium environment")

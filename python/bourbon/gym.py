@@ -1,7 +1,174 @@
-"""Use any bourbon task with libraries that expect Gymnasium environments."""
+"""Gymnasium in both directions: train its environments here, or use our tasks elsewhere."""
+import copy
+import sys
+
 import numpy as np
 
-from .train import make
+from .env import Env, make
+
+
+def is_gym(task):
+    """A Gymnasium environment (one or a VectorEnv), its class, or a function that makes one?"""
+    if isinstance(task, (str, Env)) or hasattr(task, "_bourbon"):
+        return False
+    gym = sys.modules.get("gymnasium")
+    if isinstance(task, type):
+        return gym is not None and issubclass(task, gym.Env)
+    return callable(task) or gym is not None and isinstance(task, (gym.Env, gym.vector.VectorEnv))
+
+
+def _single(make_one):
+    env = make_one()
+    gym = sys.modules.get("gymnasium")
+    if gym is None or not isinstance(env, gym.Env):
+        raise TypeError("the function must return a gymnasium.Env, not "
+                        f"{type(env).__module__}.{type(env).__name__}")
+    return env
+
+
+def _copies(task, n):
+    if callable(task):
+        return [_single(task) for _ in range(n)]
+    try:
+        return [copy.deepcopy(task) for _ in range(n)]
+    except Exception as e:
+        raise ValueError("this environment cannot be copied; give a function that makes one, such as "
+                         'train(lambda: gymnasium.make("CartPole-v1"))') from e
+
+
+class GymEnv(Env):
+    """Gymnasium environments as one Env.
+
+    Observations are flattened to one row of numbers. Continuous actions from -1 to 1 cover the
+    range of the action space, or pass unchanged where it has no limits.
+    """
+
+    def __init__(self, task, num_envs=1, seed=1):
+        from gymnasium import spaces
+        from gymnasium.vector import SyncVectorEnv, VectorEnv
+        self.envs, self.vector = None, None
+        if type(task) is SyncVectorEnv:  # Its parts can be stepped here, whatever its reset mode.
+            self.envs = task.envs
+        elif isinstance(task, VectorEnv):
+            mode = task.metadata.get("autoreset_mode")
+            if getattr(mode, "value", mode) != "SameStep":
+                raise ValueError("a VectorEnv must restart episodes in the same step: create it with "
+                                 "autoreset_mode=gymnasium.vector.AutoresetMode.SAME_STEP, or give "
+                                 "train() a single environment, which it copies itself")
+            self.vector = task
+        else:
+            self.envs = _copies(task, num_envs)
+        one = self.vector or self.envs[0]
+        self.num_envs = one.num_envs if self.vector else len(self.envs)
+        self.seen = one.single_observation_space if self.vector else one.observation_space
+        self.acts = a = one.single_action_space if self.vector else one.action_space
+        self.spec = one.spec
+        self.name = (self.spec.id if self.spec else type(one.unwrapped).__name__)
+        self.name = self.name.replace("/", "-").replace(":", "-")
+        self.control_dt = 1 / (one.metadata.get("render_fps") or 50)
+        self.seed, self.first = seed, True
+
+        try:
+            self.obs_dim = spaces.flatdim(self.seen)
+        except (NotImplementedError, ValueError) as e:
+            raise ValueError(f"observations of the kind {self.seen} have no fixed size") from e
+        if isinstance(a, spaces.Discrete):
+            self.choices, self.start = (int(a.n),), int(a.start)
+        elif isinstance(a, spaces.MultiDiscrete):
+            self.choices = tuple(int(n) for n in a.nvec.ravel())
+            self.start = np.ravel(getattr(a, "start", 0))
+        elif isinstance(a, spaces.MultiBinary):
+            self.choices, self.start = (2,) * int(np.prod(a.shape)), 0
+        elif isinstance(a, spaces.Box):
+            self.low, self.high = (x.ravel().astype(float) for x in (a.low, a.high))
+            self.scaled = np.isfinite(self.low) & np.isfinite(self.high)
+        else:
+            raise ValueError(f"actions of the kind {type(a).__name__} are not supported; "
+                             "use Box, Discrete, MultiDiscrete, or MultiBinary")
+        self.act_dim = len(self.choices) or len(self.low)
+
+    def _row(self, obs):
+        from gymnasium import spaces
+        if isinstance(self.seen, spaces.Box):
+            return np.ravel(obs)
+        return spaces.flatten(self.seen, obs)
+
+    def _rows(self, obs):
+        from gymnasium import spaces
+        from gymnasium.vector.utils import iterate
+        if isinstance(self.seen, spaces.Box):
+            return np.array(obs, np.float32).reshape(self.num_envs, -1)
+        return np.array([self._row(o) for o in iterate(self.vector.observation_space, obs)], np.float32)
+
+    def actions(self, actions):
+        """Rows of policy actions as a batch for the action space."""
+        x = np.asarray(actions, float).reshape(self.num_envs, self.act_dim)
+        if self.choices:
+            x = np.rint(x) + self.start
+        else:
+            middle, half = np.zeros_like(self.low), np.ones_like(self.low)
+            s = self.scaled
+            middle[s], half[s] = (self.high[s] + self.low[s]) / 2, (self.high[s] - self.low[s]) / 2
+            x = np.clip(middle + half * np.where(s, np.clip(x, -1, 1), x), self.low, self.high)
+            if np.issubdtype(self.acts.dtype, np.integer):
+                x = np.rint(x)
+        return x.astype(self.acts.dtype).reshape(self.num_envs, *self.acts.shape)
+
+    def reset(self, seed=None):
+        if seed is None and self.first:
+            seed = self.seed
+        self.first = False
+        if self.vector:
+            return self._rows(self.vector.reset(seed=seed)[0])
+        return np.array([self._row(e.reset(seed=None if seed is None else seed + i)[0])
+                         for i, e in enumerate(self.envs)], np.float32)
+
+    def step(self, actions):
+        a = self.actions(actions)
+        if self.vector:
+            obs, reward, term, trunc, info = self.vector.step(a)
+            term, trunc = np.array(term, bool), np.array(trunc, bool)
+            obs = self._rows(obs)
+            last = obs.copy()
+            for i in np.flatnonzero(term | trunc):
+                last[i] = self._row(_take(info["final_obs"], i))
+            return obs, np.array(reward, np.float32), term, trunc, {"final_obs": last}
+        n = self.num_envs
+        last, reward = np.empty((n, self.obs_dim), np.float32), np.empty(n, np.float32)
+        term, trunc, new = np.empty(n, bool), np.empty(n, bool), {}
+        for i, e in enumerate(self.envs):
+            o, reward[i], term[i], trunc[i], _ = e.step(a[i])
+            last[i] = self._row(o)
+            if term[i] or trunc[i]:
+                new[i] = self._row(e.reset()[0])
+        obs = last.copy()
+        for i, o in new.items():
+            obs[i] = o
+        return obs, reward, term, trunc, {"final_obs": last}
+
+    def recorder(self, title=None):
+        raise ValueError("replays, videos, and the live view need a bourbon world. For a Gymnasium "
+                         "environment use bourbon.show(run) or gymnasium.wrappers.RecordVideo")
+
+
+def _take(x, i):
+    return {k: _take(v, i) for k, v in x.items() if not k.startswith("_")} if isinstance(x, dict) else x[i]
+
+
+def play(task, policy, seconds, seed):
+    """Play in the window of the environment itself."""
+    import gymnasium
+    from .train import _player
+    spec = GymEnv(task, 1, seed).spec
+    if spec is None:
+        raise ValueError("show() can open a window only for environments from gymnasium.make()")
+    env = GymEnv(lambda: gymnasium.make(spec, render_mode="human"), 1, seed)
+    try:
+        act, obs = _player(policy, env, seed), env.reset(seed)
+        for _ in range(max(1, round(seconds / env.control_dt))):
+            obs, *_ = env.step(act(obs))
+    finally:
+        env.envs[0].close()
 
 
 def to_gym(task, num_envs=None, seed=1, threads=0, device="cpu"):

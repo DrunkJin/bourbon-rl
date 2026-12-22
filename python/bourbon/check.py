@@ -3,6 +3,7 @@ import numpy as np
 
 from ._lib import Error
 from .env import join, make, parts, split
+from .gym import is_gym
 
 
 def check(task, seconds=4, num_envs=32, seed=1, verbose=True, threads=0):
@@ -27,6 +28,7 @@ def check(task, seconds=4, num_envs=32, seed=1, verbose=True, threads=0):
 
 def _run(task, seconds, n, seed, threads, say):
     env = make(task, n, seed, threads)
+    n = getattr(env, "worlds", env.num_envs)
     teams = parts(env)
     steps = max(20, round(seconds / env.control_dt))
     first, again = split(env, env.reset(seed)), split(env, env.reset(seed))
@@ -40,7 +42,7 @@ def _run(task, seconds, n, seed, threads, say):
         _start_pose(env, say)
 
     rng = np.random.default_rng(seed)
-    runs = {}
+    runs, ended = {}, set()
     for mode in ("still", "random"):
         obs = split(env, env.reset(seed))
         seen, rewards = {k: [obs[k]] for k in teams}, {k: [] for k in teams}
@@ -61,6 +63,8 @@ def _run(task, seconds, n, seed, threads, say):
                         where = f" (observation column {i})" if what == "observe" else ""
                         say("error", f"{what}{of} returned nan or inf at step {step + 1}{where}")
                         return
+                if term[k].any():
+                    ended.add(k)
                 seen[k].append(last[k])
                 rewards[k].append(reward[k])
                 if step == 0 and term[k].mean() > .5:
@@ -75,8 +79,12 @@ def _run(task, seconds, n, seed, threads, say):
             say("error", f"actions do not change the observations{of}; "
                          "check the motors or control(), or observe what they move")
         both = np.concatenate([s_rew, r_rew])
-        if np.ptp(both) < 1e-7:
-            say("error", f"the reward{of} is constant, so there is nothing to learn")
+        # The same reward every step still teaches, if episodes can end: survive, or finish soon.
+        if np.ptp(both) < 1e-7 and not (k in ended and both.any()):
+            if is_gym(task):
+                say("note", "the reward never changed in this short trial")
+            else:
+                say("error", f"the reward{of} is constant, so there is nothing to learn")
         everything = np.concatenate([s_obs, r_obs]).reshape(-1, t.obs_dim)
         flat = np.flatnonzero(np.ptp(everything, axis=0) < 1e-9)
         if len(flat):

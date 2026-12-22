@@ -151,7 +151,8 @@ def test_check_accepts_good_and_explains_bad_tasks():
     def messages(**m):
         return " ".join(t for _, t in bb.check(balance(**m), seconds=1, verbose=False))
     assert messages() == ""
-    assert "reward is constant" in messages(reward=lambda self, s: 1.0)
+    assert "reward is constant" in messages(reward=lambda self, s: 0.0)
+    assert "constant" not in messages(reward=lambda self, s: 1.0)  # Survive: episodes can end.
     assert "first step" in messages(terminated=lambda self, s: s.time > 0)
     assert "nan" in messages(reward=lambda self, s: np.full(s.n, np.nan))
     assert "actions do not change" in messages(observe=lambda self, s: s.q * 0)

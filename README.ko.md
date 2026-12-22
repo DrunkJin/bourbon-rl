@@ -80,6 +80,10 @@ run = bb.train(Balance, live=True)
 - **이어서 학습**: `bb.train(Balance, resume=run)` 또는 `resume="runs/Balance"`.
 - **URDF 로봇**: 모터는 직접 붙입니다. `robot.efforts.items()`마다 `robot.motor(joint, force=effort)`를 부르세요.
 - **목표를 피한다면**: 매 스텝 보상을 주면서 목표 도달 때 에피소드를 끝내면 버티는 쪽이 이득입니다. 마지막 보상을 남은 스텝의 보상보다 크게 하세요.
+- **이미 만든 Gymnasium 환경**: `run = bb.train(gym.make("CartPole-v1"))`처럼 바로 학습합니다. `bb.evaluate`, `bb.check`,
+  환경의 창을 여는 `bb.show(run)`에도 그대로 넣습니다. 복사할 수 없는 환경이면 환경을 만드는 함수를 넣고, 같은 스텝에서 다시 시작하는
+  `VectorEnv`도 됩니다. 관측은 한 줄로 펴고(이미지용 합성곱은 없습니다), 행동은 -1~1을 원래 범위로 바꿉니다. `live`와 `record`는
+  bourbon 세계에서만 됩니다.
 - **다른 학습 라이브러리**: `bb.to_gym(Balance)`는 Gymnasium 환경, `bb.to_gym(Balance, 64)`는 벡터 환경입니다.
 - **물리가 필요 없는 환경**: `bb.Learner(obs_dim, choices=(3,))` 또는 `bb.Learner(obs_dim, act_dim)`로 PPO만 쓸 수 있습니다.
 

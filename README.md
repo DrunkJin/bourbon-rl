@@ -158,7 +158,11 @@ newest. Any saved policy can be recorded later: `bourbon record biped runs/biped
 
 ## Other libraries and languages
 
-- **Gymnasium**: `bb.to_gym(Balance)` or, vectorized, `bb.to_gym(Balance, 64)`.
+- **Your Gymnasium environment here**: `run = bb.train(gym.make("CartPole-v1"))`. `bb.evaluate`, `bb.check`, and
+  `bb.show(run)`, which opens the window of the environment, take it too. Give a function that makes the environment if it
+  cannot be copied, or a `VectorEnv` that restarts in the same step. Observations are flattened, there are no
+  convolutions for images, and actions from -1 to 1 cover the action space. `live` and `record` need a bourbon world.
+- **Our tasks in other Gymnasium libraries**: `bb.to_gym(Balance)` or, vectorized, `bb.to_gym(Balance, 64)`.
 - **Your own loop**: `bb.Learner(obs_dim, act_dim)` or `bb.Learner(obs_dim, choices=(3,))` is PPO alone.
   `help(bb.Learner)` shows the loop and every array shape.
 - **Game engines, browsers, robots**: `run.policy.export("walk.onnx")`, or `bourbon export runs/biped --out walk.onnx`,

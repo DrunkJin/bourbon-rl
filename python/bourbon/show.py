@@ -8,6 +8,7 @@ import webbrowser
 from pathlib import Path
 
 from .env import Recorder, Sim
+from .gym import is_gym, play
 from .train import Run, _player, _rollout, make
 from .world import World
 
@@ -18,12 +19,15 @@ def show(what, policy=None, seconds=5, open=True, seed=1, threads=0):
     A World moves on its own: bodies fall and servos hold their home position. A task uses
     `policy`, or stands still without one. In a notebook the result appears inline; otherwise a
     page opens in the browser. `open=False` only returns the path of the page.
+    A Gymnasium environment plays in its own window instead.
     """
     if isinstance(what, World):
         recorder = _drop(what, seconds)
     else:
         if isinstance(what, Run):
             what, policy = what.task, policy or what
+        if is_gym(what):
+            return play(what, policy, seconds, seed)
         env = make(what, 1, seed, threads)
         recorder = _rollout(env, _player(policy, env, seed), seconds, env.name, seed)
     if open and "ipykernel" in sys.modules:
