@@ -135,11 +135,13 @@ def lump(rng, rings=3, sides=5):
 def test_mass_of_dented_and_open_meshes(kind, tmp_path):
     mujoco = pytest.importorskip("mujoco")
     rng = np.random.default_rng(1)
-    for cut in (0, 0, 4):
+    for k, cut in enumerate((0, 0, 4)):
         p, f = lump(rng)
         assert solid(p, f)[0] > 0
-        write(tmp_path / "m.stl", p + (.1, 0, .3), f[cut:])
-        x = tmp_path / "m.xml"
+        folder = tmp_path / str(k)  # MuJoCo may remember a file whose contents change too soon.
+        folder.mkdir()
+        write(folder / "m.stl", p + (.1, 0, .3), f[cut:])
+        x = folder / "m.xml"
         x.write_text(f'''<mujoco><asset><mesh file="m.stl" inertia="{kind}"/></asset><worldbody><body><freejoint/>
           <geom type="mesh" mesh="m"/></body></worldbody></mujoco>''')
         check_mass(bb.load_mjcf(x), mujoco.MjModel.from_xml_path(str(x)), mujoco)
@@ -184,8 +186,10 @@ def test_contacts_are_where_mujoco_has_them(second, tmp_path):
     mujoco = pytest.importorskip("mujoco")
     rng = np.random.default_rng(4)
     checked = 0
-    for _ in range(6):
-        f = scene(tmp_path, rng, second)
+    for k in range(6):
+        folder = tmp_path / str(k)  # MuJoCo may remember a file whose contents change too soon.
+        folder.mkdir()
+        f = scene(folder, rng, second)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             w = bb.load_mjcf(f)
