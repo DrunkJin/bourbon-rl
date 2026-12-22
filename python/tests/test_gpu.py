@@ -1,4 +1,6 @@
 """The graphics chip must do what the processor does, within single precision."""
+import os
+
 import numpy as np
 import pytest
 
@@ -9,6 +11,8 @@ try:
     _w.body("a", free=True).sphere(.1, mass=1)
     bb.Sim(_w, 1, device="gpu")
 except bb.Error as e:
+    if os.environ.get("BOURBON_GPU_SOFTWARE"):  # CI asks for these tests: do not skip them.
+        raise
     pytest.skip(f"no usable GPU: {e}", allow_module_level=True)
 
 COPIES = 70  # More than one group of 64.

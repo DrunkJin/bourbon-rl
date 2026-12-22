@@ -24,7 +24,7 @@ run.show()                                              # 학습된 결과 보�
 
 ## 설치
 
-Linux(x86-64, ARM)와 Apple 칩 Mac에서 됩니다. Python 3.9 이상이 필요합니다.
+Windows(x86-64), Linux(x86-64, ARM), Apple 칩 Mac에서 됩니다. Python 3.9 이상이 필요합니다.
 
 ```sh
 pip install bourbon-rl

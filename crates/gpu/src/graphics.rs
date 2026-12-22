@@ -48,7 +48,8 @@ fn connect() -> Result<(wgpu::Device, wgpu::Queue, String), String> {
         ..Default::default()
     })).map_err(|e| format!("no graphics chip found ({e})"))?;
     let info = adapter.get_info();
-    if info.device_type == wgpu::DeviceType::Cpu {
+    // Drivers that imitate a chip on the processor are slow, but good enough to test the programs.
+    if info.device_type == wgpu::DeviceType::Cpu && std::env::var_os("BOURBON_GPU_SOFTWARE").is_none() {
         return Err("no graphics chip found, only a software imitation of one".into());
     }
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {

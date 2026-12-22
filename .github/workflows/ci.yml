@@ -32,6 +32,15 @@ jobs:
       - run: cargo test --release --workspace
       - run: pip install pytest gymnasium onnx onnxruntime ./python
       - run: python -m pytest python/tests
+      - name: GPU programs on drivers that imitate a chip (Vulkan on Linux, DirectX 12 on Windows)
+        if: runner.os != 'macOS'
+        shell: bash
+        env:
+          BOURBON_GPU_SOFTWARE: 1
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get install -y mesa-vulkan-drivers; fi
+          python -c "import bourbon; print(bourbon.gpu_name())"
+          python -m pytest python/tests/test_gpu.py --durations 5
       - name: C and C++ examples
         if: runner.os != 'Windows'
         run: |

@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -30,6 +30,15 @@ jobs:
       - run: cargo test --release --workspace
       - run: pip install pytest gymnasium onnx onnxruntime ./python
       - run: python -m pytest python/tests
+      - name: GPU programs on drivers that imitate a chip (Vulkan on Linux, DirectX 12 on Windows)
+        if: runner.os != 'macOS'
+        shell: bash
+        env:
+          BOURBON_GPU_SOFTWARE: 1
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get install -y mesa-vulkan-drivers; fi
+          python -c "import bourbon; print(bourbon.gpu_name())"
+          python -m pytest python/tests/test_gpu.py --durations 5
       - name: C and C++ examples
         if: runner.os != 'Windows'
         run: |
@@ -47,46 +56,4 @@ jobs:
           pendulum.exe || exit /b 1
           cl /nologo /O2 /EHsc /std:c++17 /Icrates\capi\include examples\train.cpp target\release\bourbon_core.dll.lib || exit /b 1
           train.exe || exit /b 1
-
-  wheels:
-    strategy:
-      fail-fast: false
-      matrix:
-        # Ubuntu 24.04 still has Python 3.9, the oldest that the wheels support.
-        include:
-          - { os: windows-latest }
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v5
-      - name: Build in an old Linux image, so the wheel runs on most distributions
-        if: matrix.image
-        run: |
-          docker run --rm -v "$PWD:/src" -w /src ${{ matrix.image }} bash -ec '
-            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-            . "$HOME/.cargo/env"
-            /opt/python/cp312-cp312/bin/pip wheel --no-deps -w raw ./python
-            auditwheel repair raw/*.whl -w dist'
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.9"
-      - if: runner.os == 'macOS'
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "11.0"
-          _PYTHON_HOST_PLATFORM: macosx-11.0-arm64
-        run: |
-          rustup toolchain install stable --profile minimal && rustup default stable
-          pip wheel --no-deps -w dist ./python
-      - if: runner.os == 'Windows'
-        run: |
-          rustup toolchain install stable --profile minimal && rustup default stable
-          pip wheel --no-deps -w dist ./python
-      - run: pip install dist/*.whl && bourbon train cartpole --preset quick
-      - run: pip install twine && twine check --strict dist/*.whl
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheel-${{ matrix.os }}
-          path: dist/*.whl
 

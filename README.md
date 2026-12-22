@@ -26,7 +26,7 @@ video encoder are written from scratch in Rust. It needs no GPU, and can use one
 
 ## Install
 
-For Linux (x86-64 and ARM) and Macs with Apple chips, with Python 3.9 or newer:
+For Windows (x86-64), Linux (x86-64 and ARM), and Macs with Apple chips, with Python 3.9 or newer:
 
 ```sh
 pip install bourbon-rl
