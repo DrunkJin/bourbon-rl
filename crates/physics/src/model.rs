@@ -283,6 +283,9 @@ pub struct Model {
     /// `row_at[d]` and `row_at[d + 1]`. The mass matrix has its entries at the same places.
     pub(crate) row_at: Vec<usize>,
     pub(crate) row_dofs: Vec<u32>,
+    /// Which tree of joints each coordinate belongs to, and the number of trees.
+    pub(crate) dof_tree: Vec<u32>,
+    pub(crate) trees: usize,
     /// Free joints of bodies that carry no other joint.
     pub loose: Vec<usize>,
     /// Coordinates of the joints with dry friction, which always take part in the solver. Then where
@@ -336,6 +339,8 @@ impl Model {
             dof_body: vec![],
             dof_block: vec![],
             row_at: vec![],
+            dof_tree: vec![],
+            trees: 0,
             loose: vec![],
             row_dofs: vec![],
             dry: vec![],
@@ -532,6 +537,12 @@ impl Model {
             if let Some(p) = self.dof_parent[d] {
                 root[d] = root[p];
             }
+        }
+        (self.dof_tree, self.trees) = (vec![], 0);
+        for d in 0..self.nv {
+            let new = root[d] == d;
+            self.dof_tree.push(if new { self.trees as u32 } else { self.dof_tree[root[d]] });
+            self.trees += new as usize;
         }
         self.dof_block = vec![(0, 0); self.nv];
         let (mut earliest, mut end) = (self.nv, self.nv);

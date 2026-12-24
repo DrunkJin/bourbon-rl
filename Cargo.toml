@@ -13,5 +13,6 @@ debug = false
 
 [profile.release]
 opt-level = 3
-codegen-units = 4
-incremental = true
+# One unit, built anew: faster and smaller, and the same source always gives the same machine code.
+codegen-units = 1
+incremental = false
