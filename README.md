@@ -220,10 +220,17 @@ Physics steps per second on an Apple M1, 256 copies of each scene, 4 ms time ste
 | Installed size, without numpy | 7.3 MB (2.0 MB without the GPU part), 2 MB more on x86 | 43.5 MB |
 | Start of Python to first step, without Python and numpy | 0.02 s | 0.06 s |
 
-More scenes on one thread, bourbon against MuJoCo: the robot of [hound.py](examples/hound.py), whose own parts can
-collide, with random motor commands 294,000 and 154,000 steps; a tower of ten boxes, pushed a little at the start, 77,000
-and 43,000; 20 bodies dropped between four walls 22,000 and 19,000. Measure it yourself:
-`PYTHONPATH=python python benchmarks/speed.py --mujoco`.
+More scenes on one thread, 16 copies: how many times as fast bourbon is. The piles are 12 random models each, with masses
+from 0.2 to 5 kg; in brackets the 95 % interval over models.
+
+| | MuJoCo, elliptic cones | MuJoCo, pyramids (its default) |
+|---|---|---|
+| Robot of [hound.py](examples/hound.py), whose own parts can collide, random commands | 2.2x | 1.9x |
+| 3 to 10 boxes on top of each other | 1.32x (1.27 to 1.38) | 1.44x (1.38 to 1.51) |
+| 8 boxes, balls, and capsules on the floor | 1.10x (1.04 to 1.16) | 1.10x (1.04 to 1.17) |
+| 16 of them between four walls | 1.09x (1.06 to 1.11) | 1.00x (0.97 to 1.02) |
+
+Measure it yourself: `PYTHONPATH=python python benchmarks/speed.py --mujoco` and `benchmarks/piles.py`.
 
 On x86 the wheels bring two builds and load the one for AVX2 where it can run. One thread of an Intel Xeon 8573C
 steps the three scenes of the table at 2,403,000, 245,000, and 188,000, and MuJoCo at 413,000, 114,000, and 125,000.
