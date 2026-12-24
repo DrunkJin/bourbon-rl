@@ -17,39 +17,44 @@ fn rotvec(r: vec3f) -> vec4f {
 }
 /// Where a free body is after the step if nothing touches it: see `Tree::fly` of the physics crate.
 struct Flight { com: vec3f, q: vec4f, speed: vec3f, w: vec3f, arm: vec3f }
-struct Turn { q: vec4f, w: vec3f, good: bool }
+/// `more` is what the turn adds to the angular velocity, seen from before it. Single precision needs this small
+/// change by itself: going to the axes of the body and back adds the same rounding error in each step.
+struct Turn { q: vec4f, w: vec3f, more: vec3f, good: bool }
 /// Turn by itself for `dt`, about the principal axes: see `Spin::midpoint`.
 fn midpoint(w: vec3f, rates: vec3f, dt: f32) -> Turn {
     let square = dot(w, w);
     let y = min(0.25 * dt * dt * square, 0.7);
     let half = 0.5 * dt * (945.0 - y * (105.0 - y)) / (945.0 - y * (420.0 - 15.0 * y));
     let a = rates * half;
-    var x = w + a * w.yzx * w.zxy;
+    var e = a * w.yzx * w.zxy; // x - w
     var d = vec3f();
     for (var i = 0u; i < 2u; i++) {
-        let f = w + a * x.yzx * x.zxy - x;
+        let x = w + e;
+        let f = a * x.yzx * x.zxy - e;
         let p = x * a.x; let g = x * a.y; let r = x * a.z;
         let c = vec3f(1.0 - g.x * r.x, g.z + g.x * r.y, g.z * r.x + r.y);
         d = vec3f(
             f.x * c.x + f.y * (p.z + p.y * r.x) + f.z * (p.y + p.z * g.x),
             f.x * c.y + f.y * (1.0 - p.y * r.y) + f.z * (g.x + p.y * g.z),
             f.x * c.z + f.y * (r.x + p.z * r.y) + f.z * (1.0 - p.z * g.z)) / (c.x - p.z * c.y - p.y * c.z);
-        x += d;
+        e += d;
     }
-    let good = y <= 0.36 && dot(d, d) <= 1e-7 * square && dot(x - w, x - w) <= 0.25 * square;
-    return Turn(normalize(vec4f(x * half, 1.0)), 2.0 * x - w, good);
+    let good = y <= 0.36 && dot(d, d) <= 1e-7 * square && dot(e, e) <= 0.25 * square;
+    let q = normalize(vec4f((w + e) * half, 1.0));
+    let t = 2.0 * cross(q.xyz, w);
+    return Turn(q, w + 2.0 * e, 2.0 * e - q.w * t - cross(q.xyz, t), good);
 }
 fn spin(w: vec3f, rates: vec3f) -> Turn {
-    if all(rates == vec3f()) { return Turn(rotvec(DT * w), w, true); }
+    if all(rates == vec3f()) { return Turn(rotvec(DT * w), w, vec3f(), true); }
     var one = midpoint(w, rates, DT);
     for (var parts = 2u; !one.good && parts <= 64u; parts *= 2u) {
-        one = Turn(vec4f(0.0, 0.0, 0.0, 1.0), w, true);
+        one = Turn(vec4f(0.0, 0.0, 0.0, 1.0), w, vec3f(), true);
         for (var i = 0u; i < parts && one.good; i++) {
             let next = midpoint(one.w, rates, DT / f32(parts));
-            one = Turn(normalize(qmul(one.q, next.q)), next.w, next.good);
+            one = Turn(normalize(qmul(one.q, next.q)), next.w, one.more + rot(one.q, next.more), next.good);
         }
     }
-    if !one.good { return Turn(rotvec(DT * w), w, true); }
+    if !one.good { return Turn(rotvec(DT * w), w, vec3f(), true); }
     return one;
 }
 fn fly(k: u32, at: u32, d: u32, axes: vec4f, rates: vec3f, com: vec3f) {
@@ -58,8 +63,7 @@ fn fly(k: u32, at: u32, d: u32, axes: vec4f, rates: vec3f, com: vec3f) {
     let old = qmul(pose, axes);
     let turned = spin(unrot(old, kick), rates);
     let now = qmul(old, turned.q);
-    var w = kick;
-    if any(rates != vec3f()) { w = rot(now, turned.w); }
+    let w = kick + rot(old, turned.more);
     let arm = rot(pose, com);
     let speed = vec3f(v[d], v[d + 1u], v[d + 2u]) + cross(kick, arm);
     let start = vec3f(q[at], q[at + 1u], q[at + 2u]);
