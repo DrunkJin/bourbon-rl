@@ -37,8 +37,6 @@ const SWEEPS: usize = 3;
 const MOST_INFLUENCE: usize = 48;
 /// How hard contacts push back in Newton steps, relative to what stops one body.
 const STIFF: f64 = 2.5e4;
-/// The same where Newton steps decide which contacts are open or slide.
-const JUDGE: f64 = 2.0;
 /// Newton steps begin when more sweeps are left than this many times the price of one.
 const NEWTON_PAYS: f64 = 3.0;
 /// The bodies are put in a better order where factors take this many times the work of the matrix.
@@ -1315,6 +1313,8 @@ impl Sim {
         let mut first = 0.0;
         let mut last_newton = f64::INFINITY;
         let mut stuck = 0;
+        // Energies of the last sweeps.
+        let mut past = [f64::INFINITY; 8];
         let mut refused = 0;
         let mut states = !0;
         // Error before the last jump, until the next sweep judges it.
@@ -1358,8 +1358,12 @@ impl Sim {
             // Nothing will come of constraints that contradict each other, like a body stuck in a gap
             // that is too small: each sweep pushes as hard as the one before.
             stuck = if (energy - last_energy).abs() < 1e-9 * energy { stuck + 1 } else { 0 };
+            // Where many contacts hold a body with speeds that differ by less than anyone can see, they shift
+            // their load among each other by the same little amount in each sweep. More sweeps gain nothing.
+            let before = std::mem::replace(&mut past[k % 8], energy);
+            let idle = change <= 100.0 * tolerance && energy > 0.7 * before;
             // The last operation must be a sweep, which leaves every impulse in its cone.
-            if change <= tolerance || k + 1 == sweeps || stuck == 3 {
+            if change <= tolerance || k + 1 == sweeps || stuck == 3 || idle {
                 if last_newton.is_finite() && due != usize::MAX && change <= tolerance {
                     self.newton.failed = 0;
                 }
@@ -1493,9 +1497,10 @@ impl Sim {
     /// A primal-dual active set method. As if springs held each contact to its target speed, on top of the
     /// impulses found so far, starting with the present ones: each step solves for the velocities, and what
     /// the springs then push are the next impulses. So they need not be very hard, `STIFF` times what stops
-    /// one body. Which contacts are open or slide is judged at the scale of a single body, `JUDGE`: at that
-    /// of the springs, the smallest error of a speed would open contacts that carry a load. Friction is
-    /// limited by the normal impulse of the step before.
+    /// one body. Which contacts are open or slide is judged with what stops one body exactly: a contact
+    /// alone is then judged right whatever its impulse, while with the hard springs the smallest error of a
+    /// speed would open contacts that carry a load. Friction is limited by the normal impulse of the step
+    /// before.
     ///
     /// Returns how many sweeps would have taken as long, at most little more than `budget`.
     #[inline(never)]
@@ -1539,7 +1544,7 @@ impl Sim {
             w.limit_springs.clear();
             for (((r, (speed, _)), trial), old) in self.limits.iter().zip(&w.limit_speed).zip(&w.limit_trial).zip(stiff_limits) {
                 let off = r.inv_diag * (speed - r.target);
-                let judged = trial - JUDGE * off;
+                let judged = trial - off;
                 let most = r.clip(judged);
                 let holds = most == judged;
                 let now = [if holds { STIFF * r.inv_diag } else { 0.0 }, 0.0, 0.0, 0.0];
@@ -1807,10 +1812,15 @@ impl Sim {
         rows.clear();
         rows.extend(self.limits.iter().enumerate().filter(|(_, r)| r.holds()).map(|(i, _)| i));
         let holding = rows.len();
-        for (i, t) in self.touches.iter().enumerate() {
-            if t.lambda[0] > 0.0 {
-                let at = first + 3 * i;
-                rows.extend([at, at + 1, at + 2]);
+        // Sliding contacts come last: up to there the matrix is symmetric.
+        let mut even = holding;
+        for slides in [false, true] {
+            even = rows.len();
+            for (i, t) in self.touches.iter().enumerate() {
+                if t.lambda[0] > 0.0 && t.slides() == slides {
+                    let at = first + 3 * i;
+                    rows.extend([at, at + 1, at + 2]);
+                }
             }
         }
         let n = rows.len();
@@ -1822,7 +1832,8 @@ impl Sim {
         step.clear();
         for (i, &r) in rows.iter().enumerate() {
             let from = &influence[r * size..(r + 1) * size];
-            for (a, &c) in a[i * n..(i + 1) * n].iter_mut().zip(rows.iter()) {
+            let left = if i < even { i } else { 0 };
+            for (a, &c) in a[i * n + left..(i + 1) * n].iter_mut().zip(&rows[left..]) {
                 *a = from[c];
             }
             // Contacts can share a load in many ways. A trace of softness picks the nearest one. It
@@ -1840,11 +1851,8 @@ impl Sim {
                 Some(k) => self.touches[k / 3].target[k % 3],
             } - speeds[r]);
         }
-        for i in (holding..n).step_by(3) {
+        for i in (even..n).step_by(3) {
             let t = &self.touches[(rows[i] - first) / 3];
-            if !t.slides() {
-                continue;
-            }
             // Friction is `max` times the direction of z = lambda + k (target - speed).
             let k = t.slide;
             let z = [t.lambda[1] + k * step[i + 1], t.lambda[2] + k * step[i + 2]];
@@ -1868,7 +1876,7 @@ impl Sim {
             step[i + 1] = max * x - t.lambda[1];
             step[i + 2] = max * y - t.lambda[2];
         }
-        if !eliminate(a, step) {
+        if !eliminate(a, step, even) {
             return false;
         }
         let mut change = |r: usize, d: f64| {
@@ -2094,10 +2102,14 @@ impl Team {
             sims.iter_mut().for_each(|s| s.near.clear());
             t.near_pairs(model, |i, pair| sims[i].near.push(pair));
             for (i, s) in sims.iter_mut().enumerate() {
-                for &pair in &s.near {
-                    let (a, b) = model.pairs[pair as usize];
-                    s.tree.geom_pose[a] = t.geom_pose[a].lane(i);
-                    s.tree.geom_pose[b] = t.geom_pose[b].lane(i);
+                if 2 * s.near.len() > t.geom_pose.len() {
+                    scatter(&mut s.tree.geom_pose, &t.geom_pose, |x| x.lane(i));
+                } else {
+                    for &pair in &s.near {
+                        let (a, b) = model.pairs[pair as usize];
+                        s.tree.geom_pose[a] = t.geom_pose[a].lane(i);
+                        s.tree.geom_pose[b] = t.geom_pose[b].lane(i);
+                    }
                 }
                 s.detect();
             }
@@ -2183,12 +2195,12 @@ impl Spring {
     fn new(t: &Touch, impulse: [f64; 4], speed: [f64; 4]) -> Spring {
         let [n, f1, f2, _] = impulse;
         let [v, s1, s2, _] = std::array::from_fn(|i| speed[i] - t.target[i]);
-        if n - JUDGE * t.inv_diag[0] * v <= 0.0 {
+        if n - t.inv_diag[0] * v <= 0.0 {
             return Spring { force: [0.0; 4], normal: 0.0, tangent: [0.0; 3] };
         }
         let (normal, k) = (STIFF * t.inv_diag[0], STIFF * t.slide);
         let push = n - normal * v;
-        let (t1, t2) = (f1 - JUDGE * t.slide * s1, f2 - JUDGE * t.slide * s2);
+        let (t1, t2) = (f1 - t.slide * s1, f2 - t.slide * s2);
         let (size, max) = ((t1 * t1 + t2 * t2).sqrt(), t.friction * n.max(0.0));
         if size <= max {
             return Spring { force: [push, f1 - k * s1, f2 - k * s2, 0.0], normal, tangent: [k, 0.0, k] };
@@ -2196,7 +2208,7 @@ impl Spring {
         // It slides. Along the friction force nothing gives way. Across it the force turns: its projection on
         // the cone has the derivative max / size, and a spring of stiffness k in series.
         let (u1, u2) = (t1 / size, t2 / size);
-        let part = max / (max + STIFF / JUDGE * (size - max));
+        let part = max / (max + STIFF * (size - max));
         let turn = part * ((f1 - k * s1) * u2 - (f2 - k * s2) * u1);
         Spring {
             force: [push, max * u1 + turn * u2, max * u2 - turn * u1, 0.0],
@@ -2404,33 +2416,25 @@ fn inverse(diag: f64) -> f64 {
     if diag > 1e-12 { 1.0 / diag } else { 0.0 }
 }
 
-/// Solve A x = b in place, with A by rows. Returns false if A is singular.
-fn eliminate(a: &mut [f64], b: &mut [f64]) -> bool {
+/// Solve A x = b in place, with A by rows. The first `even` rows and columns are symmetric and positive;
+/// of those rows, only the entries from the diagonal on are read. Returns false if a pivot is not positive.
+fn eliminate(a: &mut [f64], b: &mut [f64], even: usize) -> bool {
     let n = b.len();
     for i in 0..n {
-        let mut best = i;
-        for r in i + 1..n {
-            if a[r * n + i].abs() > a[best * n + i].abs() {
-                best = r;
-            }
-        }
-        // Not only small, but also infinite or not a number.
-        if !(a[best * n + i].abs() > 1e-14 && a[best * n + i].is_finite()) {
-            return false;
-        }
         let (above, below) = a.split_at_mut((i + 1) * n);
         let row = &mut above[i * n..];
-        if best > i {
-            row[i..].swap_with_slice(&mut below[(best - i - 1) * n + i..][..n - i]);
-            b.swap(i, best);
+        // Not only small, but also infinite or not a number.
+        if !(row[i] > 1e-14 && row[i].is_finite()) {
+            return false;
         }
         let inv = 1.0 / row[i];
         row[i] = inv;
-        for (r, other) in below.chunks_exact_mut(n).enumerate() {
-            let f = other[i] * inv;
+        for (r, other) in (i + 1..n).zip(below.chunks_exact_mut(n)) {
+            // What is left stays symmetric.
+            let (from, f) = if r < even { (r, row[r] * inv) } else { (i + 1, other[i] * inv) };
             if f != 0.0 {
-                axpy(-f, &row[i + 1..], &mut other[i + 1..]);
-                b[i + 1 + r] -= f * b[i];
+                axpy(-f, &row[from..], &mut other[from..]);
+                b[r] -= f * b[i];
             }
         }
     }
