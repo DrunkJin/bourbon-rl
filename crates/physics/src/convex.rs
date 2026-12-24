@@ -390,7 +390,9 @@ fn along_best_axis(
                 continue;
             }
             let Some(found) = cross(i, k) else { continue };
-            if found.0 > best.0 {
+            // Where faces beside an edge are almost level, rounding may take one for an outermost edge that is not.
+            let n = found.1;
+            if found.0 > best.0 && (found.0 <= gap || n.dot(last_along(bp, -n) - last_along(ap, n)) >= found.0 - 1e-6) {
                 best = found;
             }
         }

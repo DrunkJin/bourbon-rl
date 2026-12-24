@@ -1,5 +1,6 @@
 //! Accuracy of the integrators, against fine-step references and MuJoCo trajectories.
 
+use physics::collide::collide;
 use physics::*;
 use std::sync::Arc;
 
@@ -740,6 +741,38 @@ fn arcs_of_moving_bases_hit() {
         s.step();
         assert!(s.v[2] > 0.5, "{shape:?}: {} m/s", s.v[2]);
     }
+}
+
+/// Prisms of many corners that are not quite even, and almost parallel: the sides are almost level with each other.
+#[test]
+fn uneven_meshes_do_not_miss_each_other() {
+    let mut seed = 98263u64;
+    let mut u = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 11) as f64 / 4503599627370496.0 - 1.0
+    };
+    let mut random = || v3(u(), u(), u());
+    let points: Vec<V3> = (0..64)
+        .map(|i| {
+            let (x, y) = (std::f64::consts::TAU * (i / 2) as f64 / 32.0).sin_cos();
+            v3(x, y, (i % 2) as f64 * 2.0 - 1.0) * 0.1 + random() * 4e-6
+        })
+        .collect();
+    let hull = Hull::new(&points, 64).unwrap().0;
+    let shape = Shape::Hull(Arc::new(hull.clone()));
+    let mut missed = 0;
+    for _ in 0..20000 {
+        let a = Quat::from_rotvec(random() * 2.0);
+        let b = a * Quat::from_rotvec(random() * 0.0009);
+        // Each of them has a corner at the same place, and the second one goes on a quarter of the way into the first one.
+        let far = |q: Quat, n: V3| hull.points.iter().map(|p| q.rotate(*p)).max_by(|x, y| x.dot(n).total_cmp(&y.dot(n))).unwrap();
+        let n = random().unit_or(V3::X);
+        let at = (far(a, n) - far(b, -n)) * 0.75;
+        let mut hits = vec![];
+        collide(&shape, &Pose { p: V3::ZERO, q: a }, &shape, &Pose { p: at, q: b }, 0.0, &mut hits);
+        missed += hits.iter().all(|h| h.gap >= 0.0) as usize;
+    }
+    assert_eq!(missed, 0);
 }
 
 /// Nothing of a moving base is left after a reset, neither for one that steps alone nor for a team.
