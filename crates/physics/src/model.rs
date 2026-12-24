@@ -323,10 +323,11 @@ pub struct Model {
     pub(crate) pair_reach: Vec<f64>,
     /// Geoms that can touch something and move.
     pub(crate) live_geoms: Vec<usize>,
-    /// Of each pair: do both have edges?
-    pub(crate) pair_edged: Vec<bool>,
-    /// The moving geoms of those pairs.
-    pub(crate) edged_geoms: Vec<usize>,
+    /// Of each pair: do both have edges, and are they on free bodies? One may be a plane, or stand still.
+    pub(crate) pair_flies: Vec<bool>,
+    /// The moving geoms of those pairs, and those that can touch a plane: which of `spins` they belong to, and the largest distance of their points
+    /// from the center of mass.
+    pub(crate) flying: Vec<(usize, usize, f64)>,
     pub nq: usize,
     pub nv: usize,
 }
@@ -380,8 +381,8 @@ impl Model {
             pair_friction: vec![],
             pair_reach: vec![],
             live_geoms: vec![],
-            pair_edged: vec![],
-            edged_geoms: vec![],
+            pair_flies: vec![],
+            flying: vec![],
             nq: 0,
             nv: 0,
         }
@@ -689,13 +690,21 @@ impl Model {
         live.sort_unstable();
         live.dedup();
         let edged = |g: usize| matches!(self.geoms[g].shape, Shape::Box { .. } | Shape::Hull(_));
-        self.pair_edged = self.pairs.iter().map(|&(a, b)| edged(a) && edged(b)).collect();
-        let mut edges: Vec<usize> =
-            self.pairs.iter().zip(&self.pair_edged).filter(|x| *x.1).flat_map(|(&(a, b), _)| [a, b]).collect();
-        edges.retain(|&g| self.geoms[g].body != WORLD);
-        edges.sort_unstable();
-        edges.dedup();
-        self.edged_geoms = edges;
+        let flies = |g: usize| self.geom_flight[g].is_some();
+        let known = |g: usize| edged(g) && (flies(g) || self.geoms[g].body == WORLD || self.stands_still(self.geoms[g].body));
+        let flat = |g: usize| matches!(self.geoms[g].shape, Shape::Plane);
+        let of = |(a, b): (usize, usize)| (known(a) || flat(a)) && (known(b) || flat(b)) && (edged(a) && flies(a) || edged(b) && flies(b));
+        self.pair_flies = self.pairs.iter().map(|&pair| of(pair)).collect();
+        self.flying = (0..self.geoms.len())
+            .filter(|&g| {
+                let of = |(&(a, b), &x): (&(usize, usize), &bool)| (x || flat(a) || flat(b)) && (a == g || b == g);
+                self.pairs.iter().zip(&self.pair_flies).any(of)
+            })
+            .filter_map(|g| {
+                let (k, pose) = self.geom_flight[g]?;
+                Some((g, k, (pose.p - self.spins[k].com).norm() + radius(g)))
+            })
+            .collect();
         self.live_geoms = live;
     }
 }

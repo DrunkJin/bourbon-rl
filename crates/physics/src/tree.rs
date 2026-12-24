@@ -63,7 +63,7 @@ pub(crate) struct Flight<T = f64> {
     /// Angular velocity after the forces of the step, before the body turns by itself.
     kick: V3<T>,
     /// From the origin of the body to its center of mass when the step begins.
-    arm: V3<T>,
+    pub arm: V3<T>,
 }
 
 /// tan(z) / z * dt / 2 for z^2 = `y`, up to z = 1.2: a body that turns by dt w has the quaternion (1, w times that).
@@ -80,23 +80,34 @@ impl<T: Real> Flight<T> {
     }
 }
 
-impl Tree {
-    /// Where geom `g` is at the end of the step if nothing touches it, and the velocity of its body that the contact
-    /// solver starts from. For parts of robots it is that of the last step, which is good enough: the solver only
-    /// asks how the end changes if the velocity does.
-    pub(crate) fn end(&self, model: &Model, g: usize) -> (Pose, Sv) {
-        let (body, now) = (model.geoms[g].body, &self.geom_pose[g]);
-        if let Some((k, local)) = model.geom_flight[g] {
-            let f = &self.flights[k];
-            let at = f.com - f.speed * model.dt - f.arm;  // Origin of the body now.
-            let pose = Pose { p: f.com - f.q.rotate(model.spins[k].com), q: f.q };
-            let v = f.speed - f.w.cross(f.arm);
-            return (pose * local, Sv { a: f.w, l: v - f.w.cross(at) });
-        }
-        let v = self.body_v[body];
-        let p = now.p + v.velocity_at(now.p) * model.dt;
-        (Pose { p, q: (Quat::from_rotvec(v.a * model.dt) * now.q).normalized() }, v)
+impl<T: Real> Flight<T> {
+    /// Center of mass and rotation at the end of the step if contacts change the velocities by so much.
+    #[inline(always)]
+    fn land(&self, speed: V3<T>, turn: V3<T>, dt: f64) -> (V3<T>, Quat<T>) {
+        let half = half_turn((turn.dot(turn) * T::of(0.25 * dt * dt)).clamp(T::of(0.0), T::of(1.44)), dt);
+        (self.com + speed * T::of(dt), (Quat { w: T::of(1.0), v: turn * half } * self.q).unit())
     }
+}
+
+impl Tree {
+    /// Where the first body of `model.spins[k]` comes to at the end of the step with the present velocities, its
+    /// velocity, and how far the center of mass goes.
+    pub(crate) fn landed(&self, model: &Model, k: usize) -> Landed {
+        let (f, spin) = (&self.flights[k], &model.spins[k]);
+        let j = &model.joints[spin.joint];
+        let (from, v) = (&self.q[j.qadr..j.qadr + 3], &self.v[j.vadr..j.vadr + 6]);
+        let (from, u, w) = (v3(from[0], from[1], from[2]), v3(v[0], v[1], v[2]), v3(v[3], v[4], v[5]));
+        let (com, q) = f.land(u + w.cross(f.arm) - f.speed, w - f.w, model.dt);
+        Landed { pose: Pose { p: com - q.rotate(spin.com), q }, v: Sv { a: w, l: u - w.cross(from) }, way: com - from - f.arm }
+    }
+}
+
+/// See `Tree::landed`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Landed {
+    pub pose: Pose,
+    pub v: Sv,
+    pub way: V3,
 }
 
 impl Spin {
@@ -471,13 +482,6 @@ impl<T: Real> Tree<T> {
             *v += *d;
         }
         self.bias = dv;
-        for &g in &model.edged_geoms {
-            let geom = &model.geoms[g];
-            let v = self.body_v[geom.body];
-            let center = v.velocity_at(self.geom_pose[g].p);
-            let far = center.dot(center).root() + v.a.dot(v.a).root() * T::of(geom.shape.bounding_radius());
-            self.way[g] = far * T::of(dt);
-        }
         self.fly(model);
     }
 
@@ -566,6 +570,10 @@ impl<T: Real> Tree<T> {
             let u = speed - w.cross(arm);
             v.copy_from_slice(&[u.x, u.y, u.z, w.x, w.y, w.z]);
         }
+        for &(g, k, radius) in &model.flying {
+            let Flight { speed, w, .. } = &self.flights[k];
+            self.way[g] = (speed.dot(*speed).root() + w.dot(*w).root() * T::of(radius)) * dt;
+        }
     }
 
     /// Move `q` along `v` to the end of the time step. With the velocities before it, along their mean, which is
@@ -589,9 +597,7 @@ impl<T: Real> Tree<T> {
                 shift = (shift - (f.speed - v3(v0[0], v0[1], v0[2]) - w0.cross(f.arm))) * half;
                 turn = (turn - (f.kick - w0)) * half;
             }
-            let com = f.com + shift * T::of(dt);
-            let half_turn = turn * half_turn((turn.dot(turn) * T::of(0.25 * dt * dt)).clamp(T::of(0.0), T::of(1.44)), dt);
-            let new = (Quat { w: T::of(1.0), v: half_turn } * f.q).unit();
+            let (com, new) = f.land(shift, turn, dt);
             let arm = new.rotate(spin.com.all());
             let (p, u) = (com - arm, speed - w.cross(arm));
             q.copy_from_slice(&[p.x, p.y, p.z, new.w, new.v.x, new.v.y, new.v.z]);
@@ -605,14 +611,15 @@ impl<T: Real> Tree<T> {
         for (k, (&(a, b), &reach)) in model.pairs.iter().zip(&model.pair_reach).enumerate() {
             let (pa, pb) = (&self.geom_pose[a], &self.geom_pose[b]);
             let d = pb.p - pa.p;
-            let reach = T::of(reach) + self.way[a] + self.way[b];
+            let way = if model.pair_flies[k] { self.way[a] + self.way[b] } else { T::of(0.0) };
+            let reach = T::of(reach) + way;
             let mut far = d.dot(d).above(reach * reach);
             if far == all {
                 continue;
             }
             if let Shape::Plane = model.geoms[a].shape {
                 let r = model.geoms[b].shape.bounding_radius();
-                far |= d.dot(pa.q.rotate(V3::Z.all())).above(T::of(r + MARGIN) + self.way[a] + self.way[b]);
+                far |= d.dot(pa.q.rotate(V3::Z.all())).above(T::of(r + MARGIN) + self.way[b]);
             }
             for i in (0..T::N).filter(|i| far >> i & 1 == 0) {
                 found(i, k as u32);

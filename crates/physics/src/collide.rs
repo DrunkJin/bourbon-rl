@@ -22,13 +22,9 @@ pub struct Before {
     pub way: f64,
 }
 
-/// Append contacts whose gap is below `margin`.
-pub fn collide(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, margin: f64, out: &mut Vec<Hit>) {
-    collide_moving(sa, a, sb, b, None, margin, out)
-}
-
-/// The same at the end of a time step in which the shapes move.
-pub fn collide_moving(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, before: Option<Before>, margin: f64, out: &mut Vec<Hit>) {
+/// Append contacts whose gap is below `margin`. Returns a distance that the shapes are apart at least, as far as that
+/// is known.
+pub fn collide(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, margin: f64, out: &mut Vec<Hit>) -> f64 {
     use Shape::*;
     let start = out.len();
     match (sa, sb) {
@@ -53,7 +49,7 @@ pub fn collide_moving(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, before: Option
         }
         (Sphere { r }, Box { half }) => point_box(a.p, *r, b, *half, 0, out),
         (Capsule { r, half: h }, Box { half }) => capsule_box(a, *r, *h, b, *half, margin, out),
-        (Box { half: ha }, Box { half: hb }) => box_box(a, *ha, b, *hb, before, margin, out),
+        (Box { half: ha }, Box { half: hb }) => return box_box(a, *ha, b, *hb, None, margin, out),
         (Plane, Hull(h)) => convex::plane_hull(a, h, b, margin, out),
         (Sphere { r }, Hull(h)) => convex::ball_hull(a.p, *r, h, b, 0, out),
         (Capsule { r, half }, Hull(h)) => {
@@ -68,7 +64,7 @@ pub fn collide_moving(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, before: Option
         (Plane | Terrain, Plane | Terrain) | (Terrain, _) | (_, Terrain) => {}
         // Remaining cases are the mirrored pairs.
         _ => {
-            collide_moving(sb, b, sa, a, before.map(|x| Before { a: x.b, b: x.a, ..x }), margin, out);
+            collide(sb, b, sa, a, margin, out);
             for h in &mut out[start..] {
                 h.n = -h.n;
             }
@@ -82,6 +78,7 @@ pub fn collide_moving(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, before: Option
             out.swap_remove(i);
         }
     }
+    0.0
 }
 
 fn segment(pose: &Pose, half: f64) -> (V3, V3) {
@@ -351,12 +348,12 @@ fn axis_of(ra: &M3, rb: &M3, k: usize) -> Option<V3> {
     }
 }
 
-/// Distance of two boxes along each axis, and whether the second one is on the side it points to.
-fn separations(a: &Pose, ha: V3, b: &Pose, hb: V3) -> [(f64, bool); 15] {
+/// For each axis: how far the second box is along it, and what the two reach together.
+fn separations(a: &Pose, ha: V3, b: &Pose, hb: V3) -> [(f64, f64); 15] {
     let (ra, rb, d) = (a.q.matrix(), b.q.matrix(), b.p - a.p);
     std::array::from_fn(|k| match axis_of(&ra, &rb, k) {
-        Some(n) => (n.dot(d).abs() - reach(&ra, ha, n) - reach(&rb, hb, n), n.dot(d) >= 0.0),
-        None => (f64::NEG_INFINITY, true),
+        Some(n) => (n.dot(d), reach(&ra, ha, n) + reach(&rb, hb, n)),
+        None => (0.0, f64::INFINITY),
     })
 }
 
@@ -365,26 +362,113 @@ fn reach(r: &M3, h: V3, n: V3) -> f64 {
     r.c[0].dot(n).abs() * h.x + r.c[1].dot(n).abs() * h.y + r.c[2].dot(n).abs() * h.z
 }
 
-/// Boxes that end a time step deep in each other, if nothing stops them, may be least deep along an axis that has
-/// nothing to do with their hit: across a thin plate, for example, through which one of them goes. No axis along
-/// which they overlapped before by more than their `way` can be the one along which they meet, for there they
-/// overlap all the time. Returns the best of the others, and if the second box started on the side it points to.
-fn meeting_axis(before: &Before, a: &Pose, ha: V3, b: &Pose, hb: V3) -> (usize, bool) {
+/// Boxes that end a time step deep in each other may be least deep along an axis that has nothing to do with their
+/// hit: across a thin plate, for example, through which one of them goes. No axis along which they overlapped before
+/// by more than their `way` can be the one along which they meet, for there they overlap all the time. Returns the
+/// best of the others, their distance along it, seen from the side where the second box started, and this side.
+fn meeting_axis(before: &Before, a: &Pose, ha: V3, b: &Pose, hb: V3) -> (usize, f64, bool) {
     let (old, new) = (separations(&before.a, ha, &before.b, hb), separations(a, ha, b, hb));
-    let least = old.iter().fold(f64::NEG_INFINITY, |m, x| m.max(x.0)).min(0.0) - before.way;
-    let best = |mut axes: std::ops::Range<usize>| {
-        axes.by_ref().fold((f64::NEG_INFINITY, 0), |best, k| {
-            // Where one went through the other they are apart again, but on the wrong side.
-            let gap = if old[k].1 == new[k].1 { new[k].0 } else { -before.way };
-            if old[k].0 >= least && gap > best.0 + 1e-6 { (gap, k) } else { best }
+    let apart = |(along, reach): (f64, f64)| along.abs() - reach;
+    let least = old.iter().fold(f64::NEG_INFINITY, |m, x| m.max(apart(*x))).min(0.0) - before.way;
+    let best = |axes: std::ops::Range<usize>| {
+        axes.fold((f64::NEG_INFINITY, 0), |best, k| {
+            let gap = if old[k].0 >= 0.0 { new[k].0 } else { -new[k].0 } - new[k].1;
+            if apart(old[k]) >= least && gap > best.0 + 1e-6 { (gap, k) } else { best }
         })
     };
     let (face, edge) = (best(0..6), best(6..15));
-    let k = if edge.0 > face.0 + 1e-3 { edge.1 } else { face.1 };
-    (k, old[k].1)
+    let (gap, k) = if edge.0 > face.0 + 1e-3 { edge } else { face };
+    (k, gap, old[k].0 >= 0.0)
 }
 
-fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, before: Option<Before>, margin: f64, out: &mut Vec<Hit>) {
+/// Is there an axis along which two boxes overlap by no more than `most`, and are on the same side as before?
+/// Mostly one of the first will do.
+fn still_apart(before: &Before, a: &Pose, ha: V3, b: &Pose, hb: V3, most: f64) -> bool {
+    let (ra, rb, d) = (a.q.matrix(), b.q.matrix(), b.p - a.p);
+    let old = before.b.p - before.a.p;
+    let mut sides = None;
+    (0..15).any(|k| {
+        let Some(n) = axis_of(&ra, &rb, k) else { return false };
+        let along = n.dot(d);
+        if along.abs() - reach(&ra, ha, n) - reach(&rb, hb, n) < -most {
+            return false;
+        }
+        let (qa, qb) = sides.get_or_insert_with(|| (before.a.q.matrix(), before.b.q.matrix()));
+        axis_of(qa, qb, k).is_some_and(|n| (n.dot(old) >= 0.0) == (along >= 0.0))
+    })
+}
+
+/// What `collide_sunk` found.
+pub enum Sunk {
+    No,
+    /// By so much, with the contacts at the end of the way.
+    By(f64),
+    /// One went through the other. The contacts are those before.
+    Through,
+}
+
+/// Contacts of two boxes, hulls, or one of them and a plane that sank by more than `most` into each other while they
+/// moved.
+pub fn collide_sunk(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, before: Before, most: f64, margin: f64, out: &mut Vec<Hit>) -> Sunk {
+    if let (Shape::Box { half: ha }, Shape::Box { half: hb }) = (sa, sb) {
+        if still_apart(&before, a, *ha, b, *hb, most) {
+            return Sunk::No;
+        }
+        let old = separations(&before.a, *ha, &before.b, *hb);
+        let old = old.iter().fold(f64::NEG_INFINITY, |m, x| m.max(x.0.abs() - x.1)).min(0.0);
+        let sunk = old - meeting_axis(&before, a, *ha, b, *hb).1;
+        if sunk <= most {
+            return Sunk::No;
+        }
+        box_box(a, *ha, b, *hb, Some(before), margin, out);
+        return Sunk::By(sunk);
+    }
+    // How far a shape reaches from its origin along `n`. A plane ends there.
+    let ahead = |s: &Shape, pose: &Pose, n: V3| {
+        let n = pose.q.conj().rotate(n);
+        match s {
+            Shape::Hull(h) => h.points.iter().fold(f64::NEG_INFINITY, |m, p| m.max(p.dot(n))),
+            Shape::Box { half } => half.x * n.x.abs() + half.y * n.y.abs() + half.z * n.z.abs(),
+            _ => 0.0,
+        }
+    };
+    let from = out.len();
+    let nearest = |hits: &[Hit]| hits.iter().copied().min_by(|x, y| x.gap.total_cmp(&y.gap));
+    if let Shape::Plane = sa {
+        let up = a.q.rotate(V3::Z);
+        if up.dot(b.p - a.p) - ahead(sb, b, -up) >= -most {
+            return Sunk::No;
+        }
+        collide(sa, a, sb, b, margin, out);
+    } else {
+        collide(sa, a, sb, b, margin.max(before.way), out);
+        let Some(now) = nearest(&out[from..]) else { return Sunk::No };
+        if now.gap >= -most && now.n.dot(before.b.p - before.a.p) >= 0.0 {
+            out.truncate(from);
+            return Sunk::No;
+        }
+        let mut old = vec![];
+        collide(sa, &before.a, sb, &before.b, margin.max(before.way), &mut old);
+        // Apart, or least deep, on the other side.
+        if nearest(&old).is_some_and(|old| old.gap > -most && old.n.dot(now.n) < -0.5) {
+            out.truncate(from);
+            out.append(&mut old);
+            return Sunk::Through;
+        }
+    }
+    let Some(now) = nearest(&out[from..]) else { return Sunk::No };
+    let n = now.n;
+    // How far they were apart along the same normal.
+    let old = n.dot(before.b.p - before.a.p) - ahead(sa, &before.a, n) - ahead(sb, &before.b, -n);
+    let sunk = old.min(0.0) - now.gap;
+    if old < -before.way || sunk <= most {
+        out.truncate(from);
+        return Sunk::No;
+    }
+    Sunk::By(sunk)
+}
+
+fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, before: Option<Before>, margin: f64, out: &mut Vec<Hit>) -> f64 {
     let (ra, rb) = (a.q.matrix(), b.q.matrix());
     let mut d = b.p - a.p;
     // Separating axis test: 6 face axes, then 9 edge pairs. In the axes of A and B, everything
@@ -407,8 +491,8 @@ fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, before: Option<Before>, margin: f
         if s > face.0 + 1e-6 {
             face = (s, i);
         }
-        if s >= margin {
-            return;
+        if s >= margin && before.is_none() {
+            return s;
         }
     }
     let mut edge = (f64::NEG_INFINITY, 0usize, 0usize, V3::Z);
@@ -431,14 +515,14 @@ fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, before: Option<Before>, margin: f
             }
         }
     }
-    if edge.0 >= margin {
-        return;
+    if edge.0 >= margin && before.is_none() {
+        return edge.0;
     }
     if edge.0 > f64::NEG_INFINITY {
         edge.3 = ra.c[edge.1].cross(rb.c[edge.2]).unit_or(V3::Z);
     }
-    if let Some(before) = before.filter(|_| edge.0.max(face.0) < -1e-3) {
-        let (k, side) = meeting_axis(&before, a, ha, b, hb);
+    if let Some(before) = before {
+        let (k, _, side) = meeting_axis(&before, a, ha, b, hb);
         let n = axis_of(&ra, &rb, k).unwrap_or(V3::Z);
         // From here on, `d` only tells on which side they are.
         let along = n.dot(d) * if side { 1.0 } else { -1.0 };
@@ -477,7 +561,7 @@ fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, before: Option<Before>, margin: f
         let t = (v.dot(w) - uv * u.dot(w)) / denom;
         let p = (pa + u * s + pb + v * t) * 0.5;
         out.push(Hit { p, n, gap, feature: 100 + (i * 3 + j) as u32 });
-        return;
+        return 0.0;
     }
 
     // Face contact: clip the incident face against the reference face.
@@ -536,7 +620,7 @@ fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, before: Option<Before>, margin: f
             }
             count = n;
             if count == 0 {
-                return;
+                return 0.0;
             }
         }
     }
@@ -546,8 +630,11 @@ fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, before: Option<Before>, margin: f
     for c in &poly[..count] {
         let gap = n.dot(c.p) - top;
         let feature = 200 + base + c.into * 8 + c.out;
-        out.push(Hit { p: c.p - n * (0.5 * gap), n: normal, gap, feature });
+        if gap < margin {
+            out.push(Hit { p: c.p - n * (0.5 * gap), n: normal, gap, feature });
+        }
     }
+    0.0
 }
 
 #[cfg(test)]
@@ -613,7 +700,8 @@ mod tests {
         }
     }
 
-    /// Boxes that hit each other fast while they spin: other edges touch at the end of a step than at its start.
+    /// Boxes that hit each other fast while they spin: other edges touch at the end of a step than at its start, and
+    /// the hit itself turns them.
     #[test]
     fn fast_boxes_hardly_sink_into_each_other() {
         use crate::{Joint, Model, Sim, Geom, WORLD};
@@ -622,7 +710,7 @@ mod tests {
             (x ^= x << 13, x ^= x >> 7, x ^= x << 17);
             a + (b - a) * (x >> 11) as f64 / (1u64 << 53) as f64
         };
-        let (mut deep, count) = (0, 600);
+        let (mut deep, count) = (0, 1000);
         for _ in 0..count {
             let mut m = Model::new();
             (m.dt, m.gravity) = (0.004, V3::ZERO);
@@ -644,10 +732,33 @@ mod tests {
             for _ in 0..60 {
                 s.step();
                 let gaps = separations(&s.pose[1], halves[0], &s.pose[2], halves[1]);
-                worst = worst.min(gaps.iter().fold(f64::NEG_INFINITY, |m, x| m.max(x.0)));
+                worst = worst.min(gaps.iter().fold(f64::NEG_INFINITY, |m, x| m.max(x.0.abs() - x.1)));
             }
             deep += (worst < -1e-3) as usize;
         }
-        assert!(deep * 100 < count * 6, "{deep} of {count} by more than 1 mm");
+        assert!(deep <= 12, "{deep} of {count} by more than 1 mm");
+    }
+
+    /// Plates thinner than their way in a step do not get through each other, whatever they are made of.
+    #[test]
+    fn thin_plates_stop_each_other() {
+        use crate::{Geom, Hull, Joint, Model, Sim, WORLD};
+        let half = v3(0.1, 0.1, 0.001);
+        let hull = Shape::Hull(std::sync::Arc::new(Hull::cuboid(half)));
+        for shape in [Shape::Box { half }, hull] {
+            for speed in [1.0, 1.26, 4.0, 8.0] {
+                let mut m = Model::new();
+                (m.dt, m.gravity) = (0.004, V3::ZERO);
+                m.geom(WORLD, Geom::new(shape.clone(), 1.0));
+                let b = m.body(WORLD, V3::ZERO);
+                m.joint(b, Joint::free());
+                m.geom(b, Geom::new(shape.clone(), 1.0));
+                let mut s = Sim::new(std::sync::Arc::new(m.finalize()));
+                s.set_free_pose(0, Pose { p: v3(0.0, 0.0, 0.0022), q: Quat::IDENTITY });
+                s.v[2] = -speed;
+                (0..50).for_each(|_| s.step());
+                assert!((s.pose[1].p.z - 0.002).abs() < 1e-5, "{shape:?} at {speed} m/s: {}", s.pose[1].p.z);
+            }
+        }
     }
 }

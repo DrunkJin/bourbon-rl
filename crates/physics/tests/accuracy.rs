@@ -238,3 +238,36 @@ fn the_length_of_a_quaternion_does_not_matter() {
     };
     assert!(worst(&end(1.0), &end(2.0)) < 1e-14);
 }
+
+/// A springy plate in a narrow slot has no room to bounce as fast as it should. It must not gain energy from that.
+#[test]
+fn a_plate_in_a_slot_gains_no_energy() {
+    let half = v3(0.15, 0.06, 0.01);
+    let mut m = Model::new();
+    (m.dt, m.gravity) = (0.004, V3::ZERO);
+    for z in [-0.05, 0.079] {
+        m.geom(WORLD, Geom::new(Shape::Box { half: v3(1.0, 1.0, 0.05) }, 0.0).at(V3::Z * z).friction(0.0));
+    }
+    let b = m.body(WORLD, V3::ZERO);
+    m.joint(b, Joint::free());
+    m.geom(b, Geom::new(Shape::Box { half }, 1.0).friction(0.0).bounce(1.0));
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    let mut x = 88172645463325252u64;
+    let mut random = |to: f64| {
+        (x ^= x << 13, x ^= x >> 7, x ^= x << 17);
+        to * ((x >> 10) as f64 / (1u64 << 53) as f64 - 1.0)
+    };
+    for _ in 0..2000 {
+        s.reset();
+        let q = Quat::from_rotvec(v3(random(0.02), random(0.02), 0.0));
+        let up = q.matrix().c.map(|x| x.z.abs());
+        let z = up[0] * half.x + up[1] * half.y + up[2] * half.z + 0.0002;
+        s.set_free_pose(0, Pose { p: V3::Z * z, q });
+        let spin = v3(random(1.0), random(1.0), random(1.0)).unit_or(V3::X) * 10.0;
+        s.v.copy_from_slice(&[0.0, 0.0, -1.5, spin.x, spin.y, spin.z]);
+        s.forward();
+        let before = s.energy();
+        s.step();
+        assert!(s.energy() < 1.02 * before, "{} after {before}", s.energy());
+    }
+}
