@@ -26,6 +26,8 @@ video encoder are written from scratch in Rust. It needs no GPU, and can use one
 
 [![Open in Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://www.kaggle.com/code/cocoyachi/bourbon-rl-build-train-and-test-a-simulator) A longer tour: a game, a robot that learns to run, tests against MuJoCo, and an NVIDIA GPU.
 
+[![Open in Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://www.kaggle.com/code/cocoyachi/car-soccer-four-cars-learn-by-self-play) Car soccer, two against two: watch four cars learn the game by playing against themselves.
+
 ## Install
 
 For Windows (x86-64), Linux (x86-64 and ARM), and Macs with Apple chips, with Python 3.9 or newer:

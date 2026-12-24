@@ -24,6 +24,8 @@ run.show()                                              # 학습된 결과 보�
 
 [![Open in Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://www.kaggle.com/code/cocoyachi/bourbon-rl-build-train-and-test-a-simulator) 게임 만들기, 달리기를 배우는 로봇, MuJoCo와의 비교 시험, NVIDIA GPU까지 한 번에 봅니다(영어).
 
+[![Open in Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://www.kaggle.com/code/cocoyachi/car-soccer-four-cars-learn-by-self-play) 2대2 자동차 축구: 자동차 네 대가 자기들끼리 겨루며 축구를 배우는 과정을 지켜봅니다(영어).
+
 ## 설치
 
 Windows(x86-64), Linux(x86-64, ARM), Apple 칩 Mac에서 됩니다. Python 3.9 이상이 필요합니다.
