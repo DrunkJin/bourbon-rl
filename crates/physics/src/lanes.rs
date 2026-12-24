@@ -1,7 +1,7 @@
 //! Numbers that hold one value for each of several worlds, for vector units.
 //!
 //! The code that all worlds run through in the same order is written once, for any `Real`. With
-//! `f64` it steps one world, with `Lanes` four or eight at a time. Every operation here rounds as the
+//! `f64` it steps one world, with `Lanes` four at a time. Every operation here rounds as the
 //! same operation on `f64` does, so a world gets the same bits either way.
 
 use std::fmt::Debug;
@@ -366,12 +366,13 @@ mod register {
     }
 }
 
-const REGISTERS: usize = 2;
+/// Processors work on several registers at once, and with one of two numbers would mostly wait for the
+/// result of the operation before. Two of four numbers were slower than one, by up to a fifth.
+const REGISTERS: usize = 4 / register::SIZE;
 /// Worlds that are stepped together.
 pub const WIDTH: usize = REGISTERS * register::SIZE;
 
-/// One number for each of `WIDTH` worlds. Two registers instead of one, since processors work on
-/// several at once and would otherwise wait for the result of the operation before.
+/// One number for each of `WIDTH` worlds.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Lanes([register::Register; REGISTERS]);
@@ -493,7 +494,7 @@ mod tests {
         let x = [0.0, -0.0, 1.0, -1.0, 5.0, -5.0, f64::NAN, f64::INFINITY];
         for (low, high) in [(-1.0, 1.0), (-0.0, 0.0), (0.0, 0.0), (-2.0, -1.0)] {
             for four in x.chunks(4) {
-                let lanes = Lanes::from_lanes(|i| four[i % 4]).clamp(Lanes::of(low), Lanes::of(high));
+                let lanes = Lanes::from_lanes(|i| four[i]).clamp(Lanes::of(low), Lanes::of(high));
                 for (i, x) in four.iter().enumerate() {
                     assert_eq!(lanes.lane(i).to_bits(), x.clamp(low, high).to_bits(), "{x} in {low}..{high}");
                 }
@@ -509,7 +510,7 @@ mod tests {
             let ((s, c), (es, ec)) = (Real::sin_cos(x), x.sin_cos());
             worst = worst.max((s - es).abs()).max((c - ec).abs());
             let y = [x, -x, x + 1.0, 0.5 * x];
-            let (ls, lc) = Lanes::from_lanes(|i| y[i % 4]).sin_cos();
+            let (ls, lc) = Lanes::from_lanes(|i| y[i]).sin_cos();
             for (k, y) in y.into_iter().enumerate() {
                 assert_eq!((ls.lane(k), lc.lane(k)), Real::sin_cos(y), "{y}");
             }
