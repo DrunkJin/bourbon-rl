@@ -1655,8 +1655,14 @@ impl Sim {
             slope += old * (new - old);
             curve += (new - old) * (new - old);
         }
-        let sound = curve > 0.0 && curve.is_finite() && slope.is_finite();
-        let part = if sound { (-slope / curve).clamp(0.0, 1.0) } else { 0.0 };
+        let part = if !curve.is_finite() || !slope.is_finite() {
+            0.0
+        } else if curve > 0.0 {
+            (-slope / curve).clamp(0.0, 1.0)
+        } else {
+            // Contacts only share the load in another way. That still counts where they aim at different speeds.
+            (slope < 0.0) as usize as f64
+        };
         if part == 0.0 {
             // Exactly the old state, also if the new one is not even a number.
             self.touches.iter_mut().zip(&w.kept).for_each(|(t, old)| t.lambda = *old);
