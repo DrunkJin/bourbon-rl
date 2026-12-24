@@ -104,6 +104,10 @@ pub struct Sim {
     touches: Vec<Touch>,
     packed: Vec<[f64; 4]>,
     packed_dof: Vec<u32>,
+    /// Work space of `arrange`.
+    blocks: Vec<Block>,
+    levels: Vec<(u32, u32)>,
+    next_level: Vec<u32>,
     /// For contacts that share bodies and normal: rows of the relative turning, and where the rows of the
     /// first contact are and its point.
     turn: Vec<[f64; 4]>,
@@ -264,6 +268,66 @@ fn apart(gap: f64, dt: f64) -> f64 {
     if gap >= 0.0 { -gap / dt } else { (ERP * (-gap - SLOP).max(0.0) / dt).min(MAX_PUSH) }
 }
 
+/// The rows of a contact between loose bodies, for `sweep_blocks`. Each body has six coordinates in a row,
+/// so its velocities are three pairs that go in and out of vector registers whole.
+#[derive(Clone, Copy)]
+struct Block {
+    /// By body, direction, and pair of coordinates.
+    rows: [[[[f64; 2]; 3]; 3]; 2],
+    /// First coordinate of each body.
+    at: [u32; 2],
+    /// Number of bodies that move. 0 for all other contacts, which `Touch` knows how to solve.
+    bodies: u32,
+    touch: u32,
+}
+
+impl Block {
+    fn new(touch: u32, packed: &[[f64; 4]], dofs: &[u32]) -> Block {
+        let mut b = Block { rows: [[[[0.0; 2]; 3]; 3]; 2], at: [0; 2], bodies: 0, touch };
+        let loose = |d: &[u32]| d.iter().zip(d[0]..).all(|(a, b)| *a == b);
+        if !matches!(dofs.len(), 6 | 12) || !dofs.chunks_exact(6).all(loose) {
+            return b;
+        }
+        for (body, (rows, dofs)) in packed.chunks_exact(6).zip(dofs.chunks_exact(6)).enumerate() {
+            b.at[body] = dofs[0];
+            b.rows[body] = std::array::from_fn(|k| std::array::from_fn(|i| [rows[2 * i][k], rows[2 * i + 1][k]]));
+            b.bodies += 1;
+        }
+        b
+    }
+
+    /// Set the impulses of the contact and return what was added to them.
+    #[inline(always)]
+    fn sweep<const BODIES: usize>(&self, t: &mut Touch, w: &mut [f64]) -> [f64; 4] {
+        let add = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| [madd(a[0], b[0], c[0]), madd(a[1], b[1], c[1])];
+        let of: [[[f64; 2]; 3]; BODIES] = std::array::from_fn(|b| {
+            let w: &[f64; 6] = w[self.at[b] as usize..][..6].try_into().unwrap();
+            [[w[0], w[1]], [w[2], w[3]], [w[4], w[5]]]
+        });
+        let mut speed = [0.0; 4];
+        for (k, speed) in speed[..3].iter_mut().enumerate() {
+            let sums: [[f64; 2]; BODIES] = std::array::from_fn(|b| {
+                let (r, w) = (&self.rows[b][k], &of[b]);
+                add(r[2], w[2], add(r[1], w[1], [r[0][0] * w[0][0], r[0][1] * w[0][1]]))
+            });
+            let sum = sums[1..].iter().fold(sums[0], |s, x| [s[0] + x[0], s[1] + x[1]]);
+            *speed = sum[0] + sum[1];
+        }
+        let d = t.update(speed);
+        if d != [0.0; 4] {
+            for b in 0..BODIES {
+                let w: &mut [f64; 6] = (&mut w[self.at[b] as usize..][..6]).try_into().unwrap();
+                let r = &self.rows[b];
+                for i in 0..3 {
+                    let x = add(r[0][i], [d[0]; 2], add(r[1][i], [d[1]; 2], add(r[2][i], [d[2]; 2], of[b][i])));
+                    (w[2 * i], w[2 * i + 1]) = (x[0], x[1]);
+                }
+            }
+        }
+        d
+    }
+}
+
 /// Work space of `jump`.
 #[derive(Clone, Default)]
 struct Jump {
@@ -363,6 +427,9 @@ impl Sim {
             column_dof: vec![],
             touches: vec![],
             packed: vec![],
+            blocks: Vec::new(),
+            levels: Vec::new(),
+            next_level: Vec::new(),
             packed_dof: vec![],
             turn: vec![],
             parts: Vec::new(),
@@ -1139,7 +1206,14 @@ impl Sim {
         // Sweeps that Newton steps may still cost.
         let mut budget = sweeps as f64;
         for k in 0..sweeps {
-            let (energy, change) = if by_influence { self.sweep_influence() } else { self.sweep() };
+            if k == 1 && !by_influence {
+                self.arrange();
+            }
+            let (energy, change) = match by_influence {
+                true => self.sweep_influence(),
+                false if k > 0 => self.sweep_blocks(),
+                false => self.sweep(),
+            };
             if let Some(before) = jumped.take() {
                 // A jump supposed that no contact changes its state. Where that is far off, it may
                 // land anywhere: go back unless the error fell.
@@ -1708,6 +1782,19 @@ impl Sim {
     /// One Gauss-Seidel pass: joint limits and dry friction, then each contact with its friction
     /// cone. Returns the energy it moved, and the largest change of a velocity (m/s).
     fn sweep(&mut self) -> (f64, f64) {
+        let (mut energy, mut change) = self.sweep_limits();
+        for t in &mut self.touches {
+            let speed = t.velocity(&self.packed, &self.packed_dof, &self.w);
+            let d = t.update(speed);
+            if d != [0.0; 4] {
+                t.push(d, &self.packed, &self.packed_dof, &mut self.w);
+                t.count(d, &mut energy, &mut change);
+            }
+        }
+        (energy, change)
+    }
+
+    fn sweep_limits(&mut self) -> (f64, f64) {
         let (mut energy, mut change) = (0.0, 0.0f64);
         for r in &mut self.limits {
             let speed = r.velocity(&self.column, &self.column_dof, &self.w);
@@ -1718,11 +1805,48 @@ impl Sim {
             energy += r.step * r.step * r.diag;
             change = change.max((r.step * r.diag).abs());
         }
-        for t in &mut self.touches {
-            let speed = t.velocity(&self.packed, &self.packed_dof, &self.w);
-            let d = t.update(speed);
+        (energy, change)
+    }
+
+    /// Prepare the contacts for many sweeps. Mostly a sweep waits for numbers, as a contact needs the
+    /// velocities that the one before left. So contacts go by levels: each comes after all earlier ones
+    /// that share a coordinate with it. Neighbors then have nothing to do with each other and the processor
+    /// works on several, while the result is the same as in the old order.
+    fn arrange(&mut self) {
+        self.next_level.clear();
+        self.next_level.resize(self.w.len(), 0);
+        self.levels.clear();
+        for (i, t) in self.touches.iter().enumerate() {
+            let dofs = &self.packed_dof[t.at..t.at + t.len];
+            let level = dofs.iter().map(|&d| self.next_level[d as usize]).max().unwrap_or(0);
+            dofs.iter().for_each(|&d| self.next_level[d as usize] = level + 1);
+            self.levels.push((level, i as u32));
+        }
+        self.levels.sort_unstable();
+        self.blocks.clear();
+        self.blocks.extend(self.levels.iter().map(|&(_, i)| {
+            let t = &self.touches[i as usize];
+            Block::new(i, &self.packed[t.at..t.at + t.len], &self.packed_dof[t.at..t.at + t.len])
+        }));
+    }
+
+    /// `sweep` over what `arrange` has prepared.
+    fn sweep_blocks(&mut self) -> (f64, f64) {
+        let (mut energy, mut change) = self.sweep_limits();
+        for b in &self.blocks {
+            let t = &mut self.touches[b.touch as usize];
+            let d = match b.bodies {
+                0 => {
+                    let d = t.update(t.velocity(&self.packed, &self.packed_dof, &self.w));
+                    if d != [0.0; 4] {
+                        t.push(d, &self.packed, &self.packed_dof, &mut self.w);
+                    }
+                    d
+                }
+                1 => b.sweep::<1>(t, &mut self.w),
+                _ => b.sweep::<2>(t, &mut self.w),
+            };
             if d != [0.0; 4] {
-                t.push(d, &self.packed, &self.packed_dof, &mut self.w);
                 t.count(d, &mut energy, &mut change);
             }
         }
