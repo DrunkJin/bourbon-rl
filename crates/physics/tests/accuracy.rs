@@ -657,6 +657,46 @@ fn no_bounce_comes_a_step_late() {
     }
 }
 
+/// A cube that comes down on the edge of another one just before it would have left it, and one that just misses it.
+#[test]
+fn hits_at_an_edge_count_and_misses_do_not() {
+    let half = v3(0.05, 0.05, 0.05);
+    for shape in [Shape::Box { half }, Shape::Hull(Arc::new(Hull::cuboid(half)))] {
+        // It comes down to the other one after this part of the step, and leaves it that much later.
+        for (down, later) in [(0.99375, 0.0042), (0.5, 0.002), (0.9, 0.05), (0.99375, -0.0042), (0.5, -0.05)] {
+            let v = v3(5.0, 0.0, -2.0);
+            let at = v3(0.1 - v.x * 0.004 * (down + later), 0.0, 0.1 - v.z * 0.004 * down);
+            let mut s = flying(false, &[(shape.clone(), V3::ZERO)], &[(shape.clone(), 1.0, at, v, V3::ZERO)], Integrator::SemiImplicit);
+            s.step();
+            assert_eq!(s.v[2] > -1.0, later > 0.0, "{shape:?}: down after {down}, out {later} later, {} m/s", s.v[2]);
+        }
+    }
+}
+
+/// Nothing of a moving base is left after a reset, neither for one that steps alone nor for a team.
+#[test]
+fn a_reset_forgets_moving_bases() {
+    let mut m = Model::new();
+    let base = m.body(WORLD, V3::Z * 0.1);
+    let slider = m.body(base, V3::Z * 0.01);
+    m.joint(slider, Joint::slide(V3::Z));
+    m.geom(slider, Geom::new(Shape::Box { half: v3(0.1, 0.1, 0.1) }, 1.0));
+    m.ground();
+    let fresh = Sim::new(Arc::new(m.finalize()));
+    let mut used = fresh.clone();
+    used.glide(base, V3::X * 10.0, V3::ZERO);
+    used.step();
+    used.reset();
+    let mut together = vec![used.clone(); WIDTH];
+    let mut alone = fresh;
+    (0..3).for_each(|_| alone.step());
+    (0..3).for_each(|_| used.step());
+    Team::new(&alone.model).step(&mut together, 3, |_, _| {});
+    for s in together.iter().chain([&used]) {
+        assert_eq!((&s.q[..], &s.v[..]), (&alone.q[..], &alone.v[..]));
+    }
+}
+
 /// A hit is the same for those who move along: against a still plate, and against one that moves by itself.
 #[test]
 fn hits_on_moving_bases_are_like_those_on_still_ones() {

@@ -632,7 +632,9 @@ impl Sim {
         for x in [&mut self.glide, &mut self.glide_next, &mut self.surge] {
             x.fill((V3::ZERO, V3::ZERO));
         }
-        self.gliding = false;
+        (self.gliding, self.carried) = (false, false);
+        self.tree.way.fill(0.0);
+        self.goes.fill(0.0);
         for j in &model.joints {
             if j.kind == JointKind::Free {
                 let local = model.bodies[j.body].local;
@@ -1373,7 +1375,7 @@ impl Sim {
                 continue;
             }
             self.found.clear();
-            if self.find_sunk_pair(i) <= SUNK && !self.just_meet(&self.contacts[at].clone()) {
+            if self.find_sunk_pair(i) <= SUNK && !self.just_meet(at..at + n, v) {
                 self.contacts.drain(at..at + n);
                 self.missed.push(self.fast[i]);
             }
@@ -1381,17 +1383,36 @@ impl Sim {
         self.found.clear();
     }
 
-    /// Do the bodies of this contact just touch at the end of the step, on the sides that face each other now? What
-    /// `find_sunk_pair` found is less than it looks for then.
-    fn just_meet(&mut self, c: &Contact) -> bool {
+    /// Do two bodies touch, on the sides that face each other now, when one of these contacts closes or at the end of the
+    /// step? That may be less, or shorter, than what `find_sunk_pair` looks for. `v` is how the second one moves,
+    /// seen from the first one.
+    fn just_meet(&mut self, contacts: std::ops::Range<usize>, v: Sv) -> bool {
         let model = self.shared_model();
-        let [a, b] = [c.geom_a, c.geom_b].map(|g| match model.geom_flight[g] {
-            Some((k, local)) if self.landed[k].0 == self.look => self.landed[k].1.pose * local,
-            _ => self.carried_pose(g, 1.0),
+        let mut hits = std::mem::take(&mut self.hits);
+        let meet = contacts.into_iter().any(|i| {
+            let c = &self.contacts[i];
+            let closed = c.gap / (-c.n.dot(v.velocity_at(c.p)) * model.dt) + 1e-3;
+            [closed, 1.0].into_iter().filter(|t| (0.0..=1.0).contains(t)).any(|t| {
+                let [a, b] = [c.geom_a, c.geom_b].map(|g| self.flown_pose(g, t));
+                hits.clear();
+                collide(&model.geoms[c.geom_a].shape, &a, &model.geoms[c.geom_b].shape, &b, 0.0, &mut hits);
+                hits.iter().any(|h| h.gap < 0.0 && h.n.dot(c.n) > 0.5)
+            })
         });
-        self.hits.clear();
-        collide(&model.geoms[c.geom_a].shape, &a, &model.geoms[c.geom_b].shape, &b, 0.0, &mut self.hits);
-        self.hits.iter().any(|h| h.gap < 0.0 && h.n.dot(c.n) > 0.5)
+        self.hits = hits;
+        meet
+    }
+
+    /// Pose of a geom after the part `t` of the step, as `find_sunk_pair` saw it last. The center of mass of a free body
+    /// goes straight on.
+    fn flown_pose(&self, geom: usize, t: f64) -> Pose {
+        let Some((k, local)) = self.model.geom_flight[geom] else { return self.carried_pose(geom, t) };
+        let end = &self.landed[k].1;
+        if t == 1.0 {
+            return end.pose * local;
+        }
+        let q = self.tree.turned(&self.model, k, t);
+        Pose { p: end.from + end.way * t - q.rotate(self.model.spins[k].com), q } * local
     }
 
     /// Find contacts where fast bodies sink into each other within the step. Returns how far they do at most.
@@ -1430,13 +1451,7 @@ impl Sim {
             }
             None => Landed { pose: self.carried_pose(g, 1.0), v: self.base_twist(g), ..Landed::default() },
         });
-        let tree = &self.tree;
-        // Where a geom is after a part of the way. Its center of mass goes straight on.
-        let between = |i: usize, t: f64| {
-            let Some((k, local)) = model.geom_flight[[a, b][i]] else { return self.carried_pose([a, b][i], t) };
-            let q = tree.turned(model, k, t);
-            Pose { p: end[i].from + end[i].way * t - q.rotate(model.spins[k].com), q } * local
-        };
+        let between = |i: usize, t: f64| self.flown_pose([a, b][i], t);
         // How much further a corner may be in the middle of its turn than on the straight line.
         let bulge = |i: usize| 0.125 * (end[i].v.a * model.dt).norm().powi(2) * model.geoms[[a, b][i]].shape.bounding_radius();
         let way = self.tree.way[a] + self.tree.way[b];
