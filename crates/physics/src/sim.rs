@@ -10,7 +10,7 @@ use crate::collide::{collide, Hit};
 use crate::math::*;
 use crate::model::*;
 use crate::lanes::{Lanes, Real, WIDTH};
-use crate::tree::{row, Tree};
+use crate::tree::{row, Tree, unit_impulse};
 
 /// Fraction of position error corrected per step.
 const ERP: f64 = 0.2;
@@ -81,13 +81,9 @@ pub struct Sim {
     packed_dof: Vec<u32>,
     /// Impulses of the last step on each joint: dry friction, lower limit, upper limit.
     joint_impulse: Vec<[f64; 3]>,
-    /// Square roots of the diagonal of the factored mass matrix, and their inverses.
-    root: Vec<f64>,
-    inv_root: Vec<f64>,
-    /// Velocities as the solver sees them, see `solve_constraints`. Then: before it, their
-    /// conjugate search direction, and before the current sweep.
+    /// Velocities as the solver sees them, see `solve_constraints`. Then their conjugate search
+    /// direction, and before the current sweep.
     w: Vec<f64>,
-    free_w: Vec<f64>,
     search_w: Vec<f64>,
     start_w: Vec<f64>,
     /// How fast each constraint moves: joint limits and dry friction, then three numbers for each
@@ -285,6 +281,8 @@ struct Row {
     /// Where `joint_impulse` keeps its impulse.
     joint: usize,
     kind: usize,
+    /// Its place in `Model::dry`.
+    known: Option<usize>,
 }
 
 impl Sim {
@@ -309,10 +307,7 @@ impl Sim {
             packed: vec![],
             packed_dof: vec![],
             joint_impulse: vec![[0.0; 3]; model.joints.len()],
-            root: vec![0.0; nv],
-            inv_root: vec![0.0; nv],
             w: vec![0.0; nv],
-            free_w: vec![0.0; nv],
             search_w: vec![0.0; nv],
             start_w: vec![0.0; nv],
             speeds: vec![],
@@ -476,7 +471,14 @@ impl Sim {
 
         self.look_around();
         self.detect();
-        self.solve_constraints();
+        if self.needs_solver() {
+            self.tree.prepare(model);
+            self.solve_constraints();
+        } else {
+            self.touches.clear();
+            self.limits.clear();
+            self.joint_impulse.fill([0.0; 3]);
+        }
         let v = std::mem::take(&mut self.tree.v);
         match start {
             Some(v0) if self.is_smooth(&v0, &v) => {
@@ -644,7 +646,7 @@ impl Sim {
     fn whiten(&self, v: &mut [f64]) {
         for d in (0..v.len()).rev() {
             let x = row(&self.tree.mass, &self.model, d).fold(v[d], |x, (l, i)| madd(l, v[i], x));
-            v[d] = x * self.root[d];
+            v[d] = x * self.tree.root[d];
         }
     }
 
@@ -667,7 +669,7 @@ impl Sim {
                     to[k] = madd(-l, own[k], to[k]);
                 }
             }
-            *own = own.map(|x| x * self.inv_root[d]);
+            *own = own.map(|x| x * self.tree.inv_root[d]);
         }
     }
 
@@ -728,16 +730,8 @@ impl Sim {
         self.column_dof.extend_from_slice(chain);
         self.column.resize(at + chain.len(), 0.0);
         let x = &mut self.column[at..];
-        x[chain.len() - 1] = 1.0;
-        let mut diag = 0.0;
-        for (i, &d) in chain.iter().enumerate().rev() {
-            let (before, own) = x.split_at_mut(i);
-            for (to, l) in before.iter_mut().zip(&self.tree.mass[model.row_at[d as usize]..]) {
-                *to = madd(-l, own[0], *to);
-            }
-            own[0] *= self.inv_root[d as usize];
-            diag += own[0] * own[0];
-        }
+        unit_impulse(&self.tree.mass, &self.tree.inv_root, model, d, x);
+        let diag = x.iter().fold(0.0, |sum, x| madd(*x, *x, sum));
         (at, x.len(), diag)
     }
 
@@ -774,10 +768,9 @@ impl Sim {
         self.touches.clear();
         self.packed.clear();
         self.packed_dof.clear();
-        for d in 0..model.nv {
-            self.root[d] = self.tree.mass[model.row_at[d + 1] - 1].sqrt();
-            self.inv_root[d] = self.root[d] * self.tree.inv_diag[d];
-        }
+        self.column.extend_from_slice(&self.tree.dry_column);
+        self.column_dof.extend_from_slice(&model.dry_dofs);
+        let mut dry = 0;
 
         // Positive gap: may close it exactly this step. Negative gap: push out gently.
         let target = |gap: f64| {
@@ -792,13 +785,19 @@ impl Sim {
                 continue;
             }
             let old = std::mem::take(&mut self.joint_impulse[joint]);
-            let mut column = None;
+            // Columns of joints with dry friction are there already.
+            let known = (j.friction > 0.0).then_some(dry);
+            let mut column = known.map(|i| {
+                dry += 1;
+                let at = model.dry_at[i];
+                (at, model.dry_at[i + 1] - at, self.tree.dry_influence[i * model.dry.len() + i])
+            });
             let mut row = |sim: &mut Sim, kind: usize, sign: f64, target: f64, bound: f64| {
                 let (at, len, diag) = *column.get_or_insert_with(|| sim.joint_column(j.vadr));
                 let inv_diag = if diag > 1e-12 { 1.0 / diag } else { 0.0 };
                 let lambda = if bound > 0.0 { old[kind].clamp(-bound, bound) } else { old[kind] };
                 sim.limits.push(Row {
-                    at, len, sign, diag, inv_diag, target, lambda, bound, step: 0.0, search: 0.0, joint, kind,
+                    at, len, sign, diag, inv_diag, target, lambda, bound, step: 0.0, search: 0.0, joint, kind, known,
                 });
             };
             if j.friction > 0.0 {
@@ -815,11 +814,7 @@ impl Sim {
         if self.limits.is_empty() && self.contacts.is_empty() {
             return;
         }
-        let mut w = std::mem::take(&mut self.w);
-        w.copy_from_slice(&self.tree.v);
-        self.whiten(&mut w);
-        self.w = w;
-        self.free_w.copy_from_slice(&self.w);
+        self.w.copy_from_slice(&self.tree.free_w);
         for i in 0..self.contacts.len() {
             let c = self.contacts[i];
             let (a, b) = (model.geoms[c.geom_a].body, model.geoms[c.geom_b].body);
@@ -851,7 +846,7 @@ impl Sim {
             std::mem::swap(&mut self.w, &mut self.speeds);
             self.iterate(true);
             std::mem::swap(&mut self.w, &mut self.speeds);
-            self.w.copy_from_slice(&self.free_w);
+            self.w.copy_from_slice(&self.tree.free_w);
             for t in &self.touches {
                 if t.lambda[0] != 0.0 {
                     t.push(t.lambda, &self.packed, &self.packed_dof, &mut self.w);
@@ -874,9 +869,9 @@ impl Sim {
 
         // Back to the velocities of the coordinates. Those that nothing touched stay as they were.
         for i in 0..model.nv {
-            let x = (self.w[i] - self.free_w[i]) * self.inv_root[i];
-            let x = row(&self.tree.mass, model, i).fold(x, |x, (l, j)| madd(-l, self.free_w[j], x));
-            self.free_w[i] = x;
+            let x = (self.w[i] - self.tree.free_w[i]) * self.tree.inv_root[i];
+            let x = row(&self.tree.mass, model, i).fold(x, |x, (l, j)| madd(-l, self.tree.free_w[j], x));
+            self.tree.free_w[i] = x;
             self.tree.v[i] += x;
         }
     }
@@ -1038,7 +1033,7 @@ impl Sim {
             }
             // Downhill: free velocities, plus what the impulses add, minus the velocities.
             w.d.clear();
-            w.d.extend(self.free_w.iter().zip(&w.x).map(|(f, x)| f - x));
+            w.d.extend(self.tree.free_w.iter().zip(&w.x).map(|(f, x)| f - x));
             for (t, (speed, _)) in self.touches.iter().zip(&w.speed) {
                 // At first go by the state after the sweeps: the springs are so hard that what is
                 // left of the error would open half of the contacts.
@@ -1088,7 +1083,7 @@ impl Sim {
                 *change = r.velocity(column, column_dof, &w.d);
             }
             // Slope of the function at a part of the step.
-            let (along, across) = (dot(&w.d, &w.d), dot(&w.d, &w.x) - dot(&w.d, &self.free_w));
+            let (along, across) = (dot(&w.d, &w.d), dot(&w.d, &w.x) - dot(&w.d, &self.tree.free_w));
             let slope = |part: f64| {
                 let mut sum = across + part * along;
                 for (t, (v, d)) in self.touches.iter().zip(&w.speed) {
@@ -1141,7 +1136,7 @@ impl Sim {
 
         // The impulses of the springs, and the velocities that belong to exactly those. `step` and
         // `slope` say how far they are from the old ones.
-        self.w.copy_from_slice(&self.free_w);
+        self.w.copy_from_slice(&self.tree.free_w);
         let mut slope = 0.0;
         for (t, (v, _)) in self.touches.iter_mut().zip(&self.newton.speed) {
             let mut new = Spring::new(t, *v, false).force;
@@ -1211,15 +1206,19 @@ impl Sim {
         for (t, u) in self.touches.iter().zip(self.speeds[first..].chunks_exact_mut(3)) {
             u.copy_from_slice(&t.velocity(packed, dofs, &self.w)[..3]);
         }
+        let known = self.model.dry.len();
         // Constraint `i` on all from itself on, and the same numbers the other way around.
         let a = &mut self.influence;
         let mut own = std::mem::take(&mut self.search_w);
         own.clear();
-        own.resize(self.free_w.len(), 0.0);
+        own.resize(self.tree.free_w.len(), 0.0);
         for (i, r) in self.limits.iter().enumerate() {
             r.push(1.0, column, column_dof, &mut own);
             for (j, q) in self.limits.iter().enumerate().skip(i) {
-                let x = q.velocity(column, column_dof, &own);
+                let x = match (r.known, q.known) {
+                    (Some(a), Some(b)) => r.sign * q.sign * self.tree.dry_influence[a * known + b],
+                    _ => q.velocity(column, column_dof, &own),
+                };
                 (a[i * size + j], a[j * size + i]) = (x, x);
             }
             for (j, t) in self.touches.iter().enumerate() {
@@ -1236,7 +1235,7 @@ impl Sim {
         self.search_w = own;
         let own = &mut self.dense_touch;
         own.clear();
-        own.resize(self.free_w.len(), [0.0; 4]);
+        own.resize(self.tree.free_w.len(), [0.0; 4]);
         for (i, t) in self.touches.iter().enumerate() {
             let range = t.at..t.at + t.len;
             for (p, &d) in packed[range.clone()].iter().zip(&dofs[range.clone()]) {
@@ -1513,6 +1512,7 @@ impl Team {
             t.local[b] = Pose::from_lanes(|i| sims[i].tree.local[b]);
         }
         t.forward(model, None);
+        let mut needed = [false; WIDTH];
         for _ in 0..steps {
             t.predict(model);
             sims.iter_mut().for_each(|s| s.near.clear());
@@ -1524,9 +1524,22 @@ impl Team {
                     s.tree.geom_pose[b] = t.geom_pose[b].lane(i);
                 }
                 s.detect();
+            }
+            for (i, s) in sims.iter_mut().enumerate() {
                 scatter(&mut s.tree.q, &t.q, |x| x.lane(i));
                 scatter(&mut s.tree.v, &t.v, |x| x.lane(i));
-                if s.needs_solver() {
+                needed[i] = s.needs_solver();
+            }
+            if needed.contains(&true) {
+                t.prepare(model);
+            }
+            for (i, s) in sims.iter_mut().enumerate() {
+                if needed[i] {
+                    scatter(&mut s.tree.root, &t.root, |x| x.lane(i));
+                    scatter(&mut s.tree.inv_root, &t.inv_root, |x| x.lane(i));
+                    scatter(&mut s.tree.free_w, &t.free_w, |x| x.lane(i));
+                    scatter(&mut s.tree.dry_column, &t.dry_column, |x| x.lane(i));
+                    scatter(&mut s.tree.dry_influence, &t.dry_influence, |x| x.lane(i));
                     scatter(&mut s.tree.mass, &t.mass, |x| x.lane(i));
                     scatter(&mut s.tree.inv_diag, &t.inv_diag, |x| x.lane(i));
                     if !s.contacts.is_empty() {

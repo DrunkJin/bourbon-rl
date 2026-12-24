@@ -282,6 +282,13 @@ pub struct Model {
     /// `row_at[d]` and `row_at[d + 1]`. The mass matrix has its entries at the same places.
     pub(crate) row_at: Vec<usize>,
     pub(crate) row_dofs: Vec<u32>,
+    /// Coordinates of the joints with dry friction, which always take part in the solver. Then where
+    /// the row of each starts if they are stored one after the other, and the coordinates there. At
+    /// last how many ancestors, or they themselves, each two of them have in common.
+    pub(crate) dry: Vec<usize>,
+    pub(crate) dry_at: Vec<usize>,
+    pub(crate) dry_dofs: Vec<u32>,
+    pub(crate) dry_shared: Vec<usize>,
     pub pairs: Vec<(usize, usize)>,
     /// Friction of each entry of `pairs`.
     pub pair_friction: Vec<f64>,
@@ -327,6 +334,10 @@ impl Model {
             dof_block: vec![],
             row_at: vec![],
             row_dofs: vec![],
+            dry: vec![],
+            dry_at: vec![],
+            dry_dofs: vec![],
+            dry_shared: vec![],
             pairs: vec![],
             pair_friction: vec![],
             pair_reach: vec![],
@@ -496,6 +507,16 @@ impl Model {
             self.row_dofs.push(d as u32);
             self.row_at.push(self.row_dofs.len());
         }
+        let rubs = |j: &&Joint| j.kind != JointKind::Free && j.friction > 0.0;
+        self.dry = self.joints.iter().filter(rubs).map(|j| j.vadr).collect();
+        (self.dry_at, self.dry_dofs) = (vec![0], vec![]);
+        for &d in &self.dry {
+            self.dry_dofs.extend_from_slice(&self.row_dofs[self.row_at[d]..self.row_at[d + 1]]);
+            self.dry_at.push(self.dry_dofs.len());
+        }
+        let row = |i: usize| self.dry_dofs[self.dry_at[i]..self.dry_at[i + 1]].iter();
+        let n = self.dry.len();
+        self.dry_shared = (0..n * n).map(|k| row(k / n).zip(row(k % n)).take_while(|(a, b)| a == b).count()).collect();
 
         // Trees whose coordinates interleave share one block: a block starts where no later
         // coordinate belongs to an earlier tree.

@@ -36,6 +36,15 @@ pub struct Tree<T = f64> {
     pub(crate) mass: Vec<T>,
     /// Inverse of the diagonal D of the factored mass matrix.
     pub(crate) inv_diag: Vec<T>,
+    /// Square roots of D, and their inverses.
+    pub(crate) root: Vec<T>,
+    pub(crate) inv_root: Vec<T>,
+    /// Velocities as the contact solver sees them: `v` times sqrt(D) L.
+    pub(crate) free_w: Vec<T>,
+    /// What an impulse on each joint with dry friction does to those, see `Model::dry`, and what it
+    /// does to the speeds of all such joints.
+    pub(crate) dry_column: Vec<T>,
+    pub(crate) dry_influence: Vec<T>,
     pub(crate) bias: Vec<T>,
 }
 
@@ -44,6 +53,22 @@ pub struct Tree<T = f64> {
 pub(crate) fn row<'a, T: Real>(mass: &'a [T], model: &'a Model, d: usize) -> impl Iterator<Item = (T, usize)> + 'a {
     let range = model.row_at[d]..model.row_at[d + 1] - 1;
     mass[range.clone()].iter().zip(&model.row_dofs[range]).map(|(l, i)| (*l, *i as usize))
+}
+
+/// What an impulse on coordinate `d` alone does to the velocities of the contact solver. `x` has
+/// one entry for each coordinate in the row of `d`.
+#[inline(always)]
+pub(crate) fn unit_impulse<T: Real>(mass: &[T], inv_root: &[T], model: &Model, d: usize, x: &mut [T]) {
+    let chain = &model.row_dofs[model.row_at[d]..model.row_at[d + 1]];
+    x.fill(T::of(0.0));
+    x[chain.len() - 1] = T::of(1.0);
+    for (i, &d) in chain.iter().enumerate().rev() {
+        let (before, own) = x.split_at_mut(i);
+        for (to, l) in before.iter_mut().zip(&mass[model.row_at[d as usize]..]) {
+            *to = (-*l).madd(own[0], *to);
+        }
+        own[0] = own[0] * inv_root[d as usize];
+    }
 }
 
 impl<T: Real> Tree<T> {
@@ -67,6 +92,11 @@ impl<T: Real> Tree<T> {
             force: vec![Sv::default(); nb],
             mass: vec![zero; model.row_dofs.len()],
             inv_diag: vec![zero; nv],
+            root: vec![zero; nv],
+            inv_root: vec![zero; nv],
+            free_w: vec![zero; nv],
+            dry_column: vec![zero; model.dry_dofs.len()],
+            dry_influence: vec![zero; model.dry.len().pow(2)],
             bias: vec![zero; nv],
         }
     }
@@ -269,6 +299,30 @@ impl<T: Real> Tree<T> {
             *v += *d;
         }
         self.bias = dv;
+    }
+
+    /// All that the contact solver needs whatever touches. Expects the factored mass matrix.
+    pub(crate) fn prepare(&mut self, model: &Model) {
+        for d in 0..model.nv {
+            self.root[d] = self.mass[model.row_at[d + 1] - 1].root();
+            self.inv_root[d] = self.root[d] * self.inv_diag[d];
+            let x = row(&self.mass, model, d).fold(self.v[d], |x, (l, i)| l.madd(self.v[i], x));
+            self.free_w[d] = x * self.root[d];
+        }
+        let n = model.dry.len();
+        for a in 0..n {
+            let (at, end) = (model.dry_at[a], model.dry_at[a + 1]);
+            let (before, x) = self.dry_column[..end].split_at_mut(at);
+            unit_impulse(&self.mass, &self.inv_root, model, model.dry[a], x);
+            let own = x.iter().fold(T::of(0.0), |sum, x| x.madd(*x, sum));
+            self.dry_influence[a * n + a] = own;
+            for b in 0..a {
+                let y = &before[model.dry_at[b]..][..model.dry_shared[a * n + b]];
+                let sum = y.iter().zip(&*x).fold(T::of(0.0), |sum, (y, x)| y.madd(*x, sum));
+                self.dry_influence[a * n + b] = sum;
+                self.dry_influence[b * n + a] = sum;
+            }
+        }
     }
 
     /// Add actuator forces times `scale`.

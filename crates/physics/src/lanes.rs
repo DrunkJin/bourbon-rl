@@ -26,6 +26,7 @@ pub trait Real:
     fn from_lanes(f: impl FnMut(usize) -> f64) -> Self;
     fn lane(self, i: usize) -> f64;
     fn recip(self) -> Self;
+    fn root(self) -> Self;
     /// self * b + c, fused where that is a single instruction.
     fn madd(self, b: Self, c: Self) -> Self;
     fn clamp(self, low: Self, high: Self) -> Self;
@@ -127,6 +128,10 @@ impl Real for f64 {
         1.0 / self
     }
     #[inline(always)]
+    fn root(self) -> f64 {
+        self.sqrt()
+    }
+    #[inline(always)]
     fn madd(self, b: f64, c: f64) -> f64 {
         if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
             self.mul_add(b, c)
@@ -165,6 +170,10 @@ mod pair {
     #[inline(always)]
     pub fn neg(a: Pair) -> Pair {
         unsafe { vnegq_f64(a) }
+    }
+    #[inline(always)]
+    pub fn root(a: Pair) -> Pair {
+        unsafe { vsqrtq_f64(a) }
     }
     #[inline(always)]
     pub fn madd(a: Pair, b: Pair, c: Pair) -> Pair {
@@ -215,6 +224,10 @@ mod pair {
         unsafe { _mm_xor_pd(a, _mm_set1_pd(-0.0)) }
     }
     #[inline(always)]
+    pub fn root(a: Pair) -> Pair {
+        unsafe { _mm_sqrt_pd(a) }
+    }
+    #[inline(always)]
     pub fn madd(a: Pair, b: Pair, c: Pair) -> Pair {
         #[cfg(target_feature = "fma")]
         return unsafe { _mm_fmadd_pd(a, b, c) };
@@ -262,6 +275,10 @@ mod pair {
     #[inline(always)]
     pub fn neg(a: Pair) -> Pair {
         [-a[0], -a[1]]
+    }
+    #[inline(always)]
+    pub fn root(a: Pair) -> Pair {
+        a.map(f64::sqrt)
     }
     #[inline(always)]
     pub fn madd(a: Pair, b: Pair, c: Pair) -> Pair {
@@ -380,6 +397,10 @@ impl Real for Lanes {
     #[inline(always)]
     fn recip(self) -> Lanes {
         Lanes::of(1.0).zip(self, pair::div)
+    }
+    #[inline(always)]
+    fn root(self) -> Lanes {
+        Lanes(self.0.map(pair::root))
     }
     #[inline(always)]
     fn madd(self, b: Lanes, c: Lanes) -> Lanes {
