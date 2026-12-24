@@ -50,6 +50,10 @@ const APART: f64 = 0.12;
 /// On terrain even close ones have different directions.
 pub const ANYWHERE: f64 = 0.0;
 
+/// A contact stands for another one near it only if it is as deep, up to this. Otherwise the other
+/// one sinks in unseen, and being pushed out again keeps the body rocking for ever.
+const AS_DEEP: f64 = 1e-6;
+
 /// Keep contacts that are deep and far from each other.
 pub fn keep(spots: &[Hit], apart: f64, out: &mut Vec<Hit>) {
     if spots.len() <= if apart > 0.0 { 2 } else { KEPT } {
@@ -68,13 +72,20 @@ pub fn keep(spots: &[Hit], apart: f64, out: &mut Vec<Hit>) {
     }
     debug_assert!(spots.len() <= CLIPPED);
     let mut away = [f64::MAX; CLIPPED];
-    let mut least = 1e-12;
+    let (mut least, mut size) = (1e-12, 0.0f64);
     for k in 0..KEPT {
+        let Hit { p: o, gap, .. } = spots[chosen];
         out.push(spots[chosen]);
-        let o = spots[chosen].p;
+        let last = chosen;
         let mut far = least;
         for (i, s) in spots.iter().enumerate() {
-            away[i] = away[i].min((s.p - o).dot(s.p - o));
+            let d = (s.p - o).dot(s.p - o);
+            if k == 0 {
+                size = size.max(d);
+            }
+            if i == last || gap <= s.gap + AS_DEEP {
+                away[i] = away[i].min(d);
+            }
             if away[i] > far * (1.0 + 1e-6) {
                 (far, chosen) = (away[i], i);
             }
@@ -83,7 +94,7 @@ pub fn keep(spots: &[Hit], apart: f64, out: &mut Vec<Hit>) {
             break;
         }
         if k == 0 {
-            least = (apart * far).max(least);
+            least = (apart * size).max(least);
         }
     }
 }

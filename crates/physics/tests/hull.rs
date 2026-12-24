@@ -196,6 +196,23 @@ fn a_tower_of_hulls_stands_like_a_tower_of_boxes() {
 }
 
 #[test]
+fn nearly_round_stones_come_to_rest() {
+    // Some rocked for ever while a corner next to a higher one was left out of the contacts.
+    for seed in 1000..1030 {
+        let mut r = Random(seed);
+        for case in 0..12 {
+            let mut m = Model::new();
+            m.ground();
+            let b = m.body(WORLD, v3(0.0, 0.0, 0.4));
+            m.joint(b, Joint::free());
+            m.geom(b, Geom::new(Shape::Hull(Arc::new(stone(&mut r, 8 + 4 * case))), 1.0));
+            let speed = settle(m, 10.0).v.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            assert!(speed < 0.02, "seed {seed}, case {case}: still moving, {speed}");
+        }
+    }
+}
+
+#[test]
 fn hulls_come_to_rest_on_the_ground_and_on_terrain() {
     let mut r = Random(31);
     let heights: Vec<f32> = (0..40 * 40).map(|i| 0.03 * ((i % 40) as f32 * 0.9).sin()).collect();

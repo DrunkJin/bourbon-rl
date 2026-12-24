@@ -46,7 +46,7 @@ fn keep(apart: f32) {
         let x = dot(spot[i].xyz - o, t);
         if spot[i].w < deepest + 1e-4 && x > best + 1e-6 { chosen = i; best = x; }
     }
-    var least = 1e-12;
+    var least = 1e-12; var size = 0.0;
     let all = spots <= select(KEPT, 2u, apart > 0.0);
     for (var k = 0u; k < KEPT; k++) {
         if all { chosen = k; }
@@ -57,13 +57,16 @@ fn keep(apart: f32) {
             continue;
         }
         var far = least;
+        let last = chosen;
         for (var i = 0u; i < spots; i++) {
-            let d = spot[i].xyz - s.xyz;
-            away[i] = min(away[i], dot(d, d));
+            let v = spot[i].xyz - s.xyz;
+            let d = dot(v, v);
+            if k == 0u { size = max(size, d); }
+            if i == last || s.w <= spot[i].w + 1e-6 { away[i] = min(away[i], d); }
             if away[i] > far * 1.000001 { far = away[i]; chosen = i; }
         }
         if far <= least { return; }
-        if k == 0u { least = max(apart * far, least); }
+        if k == 0u { least = max(apart * size, least); }
     }
 }
 
