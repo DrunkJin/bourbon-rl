@@ -517,3 +517,45 @@ fn fast_bodies_step_the_same_together() {
         }
     }
 }
+
+/// How deep two equal boxes are in each other (m).
+fn depth(a: Pose, b: Pose, half: V3) -> f64 {
+    let (u, v, d) = (a.q.matrix().c, b.q.matrix().c, b.p - a.p);
+    let reach = |axes: [V3; 3], n: V3| (0..3).map(|k| axes[k].dot(n).abs() * half.get(k)).sum::<f64>();
+    let axes = u.into_iter().chain(v).chain(u.into_iter().flat_map(|x| v.map(|y| x.cross(y)))).filter(|n| n.norm() > 1e-6);
+    axes.map(|n| (reach(u, n) + reach(v, n) - d.dot(n).abs()) / n.norm()).fold(f64::INFINITY, f64::min)
+}
+
+/// Bodies that rush at each other and turn meet along the last direction that parted them, not along the one in which they
+/// overlap least when the step is over.
+#[test]
+fn bodies_that_rush_at_each_other_stop_where_they_met() {
+    for half in [v3(0.07, 0.05, 0.025), v3(0.1, 0.06, 0.002)] {
+        for shape in [Shape::Box { half }, Shape::Hull(Arc::new(Hull::cuboid(half)))] {
+            let body = (shape.clone(), 0.0, V3::ZERO, V3::ZERO, V3::ZERO);
+            let mut s = flying(false, &[], &[body.clone(), body], Integrator::SemiImplicit);
+            let mut seed = 7u64;
+            let mut random = |size: f64| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((seed >> 11) as f64 / 2f64.powi(52) - 1.0) * size
+            };
+            let mut deep = 0;
+            for _ in 0..1000 {
+                s.reset();
+                let mut z = 0.0;
+                for (i, side) in [1.0, -1.0].into_iter().enumerate() {
+                    let q = Quat::from_rotvec(v3(random(0.2), random(0.2), random(1.0)));
+                    let c = q.matrix().c;
+                    let up = c[0].z.abs() * half.x + c[1].z.abs() * half.y + c[2].z.abs() * half.z;
+                    s.set_free_pose(i, Pose { p: v3(random(0.8 * half.x), random(0.8 * half.y), z + up), q });
+                    z += 2.0 * up + 0.0002;
+                    let v = [random(6.0), random(6.0), side * (7.0 + random(5.0)), random(60.0), random(60.0), random(60.0)];
+                    s.v[6 * i..6 * i + 6].copy_from_slice(&v);
+                }
+                s.step();
+                deep += (depth(s.pose[1], s.pose[2], half) > 0.01) as usize;
+            }
+            assert!(deep <= 10, "{shape:?}: {deep} of 1000 are more than 10 mm deep");
+        }
+    }
+}

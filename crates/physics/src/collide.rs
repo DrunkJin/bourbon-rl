@@ -362,30 +362,60 @@ fn reach(r: &M3, h: V3, n: V3) -> f64 {
     r.c[0].dot(n).abs() * h.x + r.c[1].dot(n).abs() * h.y + r.c[2].dot(n).abs() * h.z
 }
 
-/// Boxes that end a time step deep in each other may be least deep along an axis that has nothing to do with their
-/// hit: across a thin plate, for example, through which one of them goes. No axis along which they overlapped before
-/// by more than their `way` can be the one along which they meet, for there they overlap all the time. Returns the
-/// best of the others, their distance along it, seen from the side where the second box started, and this side.
-fn meeting_axis(before: &Before, a: &Pose, ha: V3, b: &Pose, hb: V3) -> (usize, f64, bool) {
-    let new = separations(a, ha, b, hb);
-    // The axes at the end, seen at the start: those of a turning box may have come to point the other way.
-    let (ra, rb) = (a.q.matrix(), b.q.matrix());
-    let (qa, qb, d) = (before.a.q.matrix(), before.b.q.matrix(), before.b.p - before.a.p);
-    let old: [(f64, f64); 15] = std::array::from_fn(|k| match axis_of(&ra, &rb, k) {
-        Some(n) => (n.dot(d), reach(&qa, ha, n) + reach(&qb, hb, n)),
-        None => (0.0, f64::INFINITY),
-    });
-    let apart = |(along, reach): (f64, f64)| along.abs() - reach;
-    let least = old.iter().fold(f64::NEG_INFINITY, |m, x| m.max(apart(*x))).min(0.0) - before.way;
-    let best = |axes: std::ops::Range<usize>| {
-        axes.fold((f64::NEG_INFINITY, 0), |best, k| {
-            let gap = if old[k].0 >= 0.0 { new[k].0 } else { -new[k].0 } - new[k].1;
-            if apart(old[k]) >= least && gap > best.0 + 1e-6 { (gap, k) } else { best }
-        })
+/// What `look` says about two bodies on their way when they were apart for the last time before they met, or `first` if
+/// that was at the start. It says nothing where they overlap. `thin` is the least that they reach together.
+fn last_apart<T>(before: &Before, a: &Pose, b: &Pose, thin: f64, first: T, look: impl Fn(&Pose, &Pose) -> Option<T>) -> T {
+    let between = |from: &Pose, to: &Pose, t: f64| {
+        let near = if from.q.w * to.q.w + from.q.v.dot(to.q.v) < 0.0 { -t } else { t };
+        let q = Quat { w: from.q.w * (1.0 - t) + to.q.w * near, v: from.q.v * (1.0 - t) + to.q.v * near }.normalized();
+        Pose { p: from.p * (1.0 - t) + to.p * t, q }
     };
-    let (face, edge) = (best(0..6), best(6..15));
-    let (gap, k) = if edge.0 > face.0 + 1e-3 { edge } else { face };
-    (k, gap, old[k].0 >= 0.0)
+    let look = |t: f64| look(&between(&before.a, a, t), &between(&before.b, b, t));
+    // No step goes past the thinner halves of both.
+    let steps = (before.way / thin).ceil().clamp(1.0, 16.0);
+    let (mut lo, mut hi, mut last) = (0.0, 1.0, first);
+    for i in 1..steps as usize {
+        let t = i as f64 / steps;
+        let Some(now) = look(t) else {
+            hi = t;
+            break;
+        };
+        (last, lo) = (now, t);
+    }
+    for _ in 0..4 {
+        let t = 0.5 * (lo + hi);
+        match look(t) {
+            Some(now) => (last, lo) = (now, t),
+            None => hi = t,
+        }
+    }
+    last
+}
+
+/// Boxes that end a time step deep in each other may be least deep along an axis that has nothing to do with their
+/// hit: across a thin plate, for example, through which one of them goes. They meet along the last axis that parted them
+/// on the way. Returns this axis of the boxes, their distance along it at the end, seen from the side where the second box
+/// was, this side, and how far they were apart before.
+fn meeting_axis(before: &Before, a: &Pose, ha: V3, b: &Pose, hb: V3, most: f64) -> (usize, f64, bool, f64) {
+    let best = |all: &[(f64, f64); 15]| {
+        let of = |axes: std::ops::Range<usize>| {
+            axes.fold((f64::NEG_INFINITY, 0), |best, k| {
+                let gap = all[k].0.abs() - all[k].1;
+                if gap > best.0 + 1e-6 { (gap, k) } else { best }
+            })
+        };
+        let (face, edge) = (of(0..6), of(6..15));
+        let (gap, k) = if edge.0 > face.0 + 1e-3 { edge } else { face };
+        (gap, k, all[k].0 >= 0.0)
+    };
+    let first = best(&separations(&before.a, ha, &before.b, hb));
+    let all = separations(a, ha, b, hb);
+    let thin = |h: V3| h.x.min(h.y).min(h.z);
+    let end = best(&all);
+    // Mostly it is the same axis from the start to the end.
+    let (_, k, side) = if (first.1, first.2) == (end.1, end.2) { first } else { last_apart(before, a, b, thin(ha) + thin(hb), first, |a, b| Some(best(&separations(a, ha, b, hb))).filter(|x| x.0 > -most)) };
+    let (along, reach) = all[k];
+    (k, if side { along } else { -along } - reach, side, first.0)
 }
 
 /// Is there an axis along which two boxes overlap by no more than `most`, and are on the same side as before?
@@ -493,6 +523,14 @@ fn pierced(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, n: V3, out: &mut Vec<Hit>
     least
 }
 
+fn solid(s: &Shape) -> Solid<'_> {
+    match s {
+        Shape::Box { half } => Solid::cuboid(*half),
+        Shape::Hull(h) => Solid::hull(h),
+        _ => unreachable!("only boxes and hulls have edges"),
+    }
+}
+
 /// What `collide_sunk` found.
 pub enum Sunk {
     /// They cannot have met.
@@ -512,13 +550,12 @@ pub fn collide_sunk(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, before: Before, 
         if still_apart(&before, a, *ha, b, *hb, most) {
             return Sunk::Never;
         }
-        let old = separations(&before.a, *ha, &before.b, *hb);
-        let old = old.iter().fold(f64::NEG_INFINITY, |m, x| m.max(x.0.abs() - x.1)).min(0.0);
-        let sunk = old - meeting_axis(&before, a, *ha, b, *hb).1;
+        let (axis, gap, side, old) = meeting_axis(&before, a, *ha, b, *hb, most);
+        let sunk = old.min(0.0) - gap;
         if sunk <= most {
             return Sunk::No;
         }
-        box_box(a, *ha, b, *hb, Some(before), margin, out);
+        box_box(a, *ha, b, *hb, Some((axis, side)), margin, out);
         return Sunk::By(sunk);
     }
     let from = out.len();
@@ -543,6 +580,23 @@ pub fn collide_sunk(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, before: Before, 
         let mut hits = vec![];
         collide(sa, &before.a, sb, &before.b, margin.max(before.way), &mut hits);
         let first = nearest(&hits);
+        // Least deep along a normal along which they overlapped before: they met along another one, on the way.
+        if first.is_some_and(|old| old.gap > -most) {
+            let (x, y) = (solid(sa), solid(sb));
+            let look = |a: &Pose, b: &Pose| convex::along_axis(&x, a, &y, b, f64::INFINITY, None, None).filter(|x| x.0 > -most);
+            if let Some(axis) = look(&before.a, &before.b) {
+                let end = convex::along_axis(&x, a, &y, b, f64::INFINITY, None, None);
+                let same = end.is_some_and(|end| end.1 == axis.1);
+                let (_, axis) = if same { axis } else { last_apart(&before, a, b, sa.inner_radius() + sb.inner_radius(), axis, look) };
+                let mut hits = vec![];
+                convex::along_axis(&x, a, &y, b, margin, Some(axis), Some(&mut hits));
+                if let Some(now) = nearest(&hits).filter(|x| x.gap < -most) {
+                    out.truncate(from);
+                    out.append(&mut hits);
+                    return Sunk::By(-now.gap);
+                }
+            }
+        }
         // Apart, or least deep, on the other side.
         if let Some(first) = first.filter(|old| old.gap > -most && old.n.dot(now.n) < -0.5) {
             out.truncate(from);
@@ -566,7 +620,7 @@ pub fn collide_sunk(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, before: Before, 
     Sunk::By(sunk)
 }
 
-fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, before: Option<Before>, margin: f64, out: &mut Vec<Hit>) -> f64 {
+fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, given: Option<(usize, bool)>, margin: f64, out: &mut Vec<Hit>) -> f64 {
     let (ra, rb) = (a.q.matrix(), b.q.matrix());
     let mut d = b.p - a.p;
     // Separating axis test: 6 face axes, then 9 edge pairs. In the axes of A and B, everything
@@ -589,7 +643,7 @@ fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, before: Option<Before>, margin: f
         if s > face.0 + 1e-6 {
             face = (s, i);
         }
-        if s >= margin && before.is_none() {
+        if s >= margin && given.is_none() {
             return s;
         }
     }
@@ -613,14 +667,13 @@ fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, before: Option<Before>, margin: f
             }
         }
     }
-    if edge.0 >= margin && before.is_none() {
+    if edge.0 >= margin && given.is_none() {
         return edge.0;
     }
     if edge.0 > f64::NEG_INFINITY {
         edge.3 = ra.c[edge.1].cross(rb.c[edge.2]).unit_or(V3::Z);
     }
-    if let Some(before) = before {
-        let (k, _, side) = meeting_axis(&before, a, ha, b, hb);
+    if let Some((k, side)) = given {
         let n = axis_of(&ra, &rb, k).unwrap_or(V3::Z);
         // From here on, `d` only tells on which side they are.
         let along = n.dot(d) * if side { 1.0 } else { -1.0 };
