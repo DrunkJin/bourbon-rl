@@ -15,43 +15,70 @@ fn rotvec(r: vec3f) -> vec4f {
     if angle < 1e-6 { return normalize(vec4f(0.5 * r, 1.0)); }
     return turn(r / angle, angle);
 }
-/// A free body moves as it would by itself: see `Tree::drift` of the physics crate.
-fn drift(at: u32, d: u32, axes: vec4f, moments: vec3f, rates: vec3f, com: vec3f) {
-    let speed = vec3f(v[d], v[d + 1u], v[d + 2u]); let turning = vec3f(v[d + 3u], v[d + 4u], v[d + 5u]);
-    let pose = vec4f(q[at + 4u], q[at + 5u], q[at + 6u], q[at + 3u]);
-    let old = qmul(pose, axes);
-    let w = rot(vec4f(-old.xyz, old.w), turning);
-    var y = 0.25 * DT * DT * dot(w, w);
-    var half = 0.5 * DT;
-    if y > 0.64 { half *= sqrt(0.64 / y); y = 0.64; }
-    half *= (945.0 - y * (105.0 - y)) / (945.0 - y * (420.0 - 15.0 * y));
-    var x = w;
-    let round = all(rates == vec3f());
-    if !round {
-        let a = rates * half;
-        for (var i = 0u; i < 3u; i++) {
-            let f = w + a * x.yzx * x.zxy - x;
-            let e = x * a.x; let g = x * a.y; let r = x * a.z;
-            let c = vec3f(1.0 - g.x * r.x, g.z + g.x * r.y, g.z * r.x + r.y);
-            x += vec3f(
-                f.x * c.x + f.y * (e.z + e.y * r.x) + f.z * (e.y + e.z * g.x),
-                f.x * c.y + f.y * (1.0 - e.y * r.y) + f.z * (g.x + e.y * g.z),
-                f.x * c.z + f.y * (r.x + e.z * r.y) + f.z * (1.0 - e.z * g.z)) / (c.x - e.z * c.y - e.y * c.z);
+/// Where a free body is after the step if nothing touches it: see `Tree::fly` of the physics crate.
+struct Flight { com: vec3f, q: vec4f, speed: vec3f, w: vec3f, arm: vec3f }
+struct Turn { q: vec4f, w: vec3f, good: bool }
+/// Turn by itself for `dt`, about the principal axes: see `Spin::midpoint`.
+fn midpoint(w: vec3f, rates: vec3f, dt: f32) -> Turn {
+    let square = dot(w, w);
+    let y = min(0.25 * dt * dt * square, 0.7);
+    let half = 0.5 * dt * (945.0 - y * (105.0 - y)) / (945.0 - y * (420.0 - 15.0 * y));
+    let a = rates * half;
+    var x = w + a * w.yzx * w.zxy;
+    var d = vec3f();
+    for (var i = 0u; i < 2u; i++) {
+        let f = w + a * x.yzx * x.zxy - x;
+        let p = x * a.x; let g = x * a.y; let r = x * a.z;
+        let c = vec3f(1.0 - g.x * r.x, g.z + g.x * r.y, g.z * r.x + r.y);
+        d = vec3f(
+            f.x * c.x + f.y * (p.z + p.y * r.x) + f.z * (p.y + p.z * g.x),
+            f.x * c.y + f.y * (1.0 - p.y * r.y) + f.z * (g.x + p.y * g.z),
+            f.x * c.z + f.y * (r.x + p.z * r.y) + f.z * (1.0 - p.z * g.z)) / (c.x - p.z * c.y - p.y * c.z);
+        x += d;
+    }
+    let good = y <= 0.36 && dot(d, d) <= 1e-7 * square && dot(x - w, x - w) <= 0.25 * square;
+    return Turn(normalize(vec4f(x * half, 1.0)), 2.0 * x - w, good);
+}
+fn spin(w: vec3f, rates: vec3f) -> Turn {
+    if all(rates == vec3f()) { return Turn(rotvec(DT * w), w, true); }
+    var one = midpoint(w, rates, DT);
+    for (var parts = 2u; !one.good && parts <= 64u; parts *= 2u) {
+        one = Turn(vec4f(0.0, 0.0, 0.0, 1.0), w, true);
+        for (var i = 0u; i < parts && one.good; i++) {
+            let next = midpoint(one.w, rates, DT / f32(parts));
+            one = Turn(normalize(qmul(one.q, next.q)), next.w, next.good);
         }
     }
-    let turned = normalize(vec4f(x * half, 1.0));
-    let new_axes = qmul(old, turned);
-    let new_pose = normalize(qmul(new_axes, vec4f(-axes.xyz, axes.w)));
-    var after = turning;
-    if !round { after = rot(new_axes, rot(vec4f(-turned.xyz, turned.w), w * moments) / moments); }
-    // The center of mass moves straight on.
-    let arm = rot(pose, com); let arm_after = rot(new_pose, com);
-    let whole = speed + cross(turning, arm);
-    let move_by = whole * DT + (arm - arm_after);
-    let last = whole - cross(after, arm_after);
-    q[at] += move_by.x; q[at + 1u] += move_by.y; q[at + 2u] += move_by.z;
-    q[at + 3u] = new_pose.w; q[at + 4u] = new_pose.x; q[at + 5u] = new_pose.y; q[at + 6u] = new_pose.z;
-    v[d] = last.x; v[d + 1u] = last.y; v[d + 2u] = last.z; v[d + 3u] = after.x; v[d + 4u] = after.y; v[d + 5u] = after.z;
+    if !one.good { return Turn(rotvec(DT * w), w, true); }
+    return one;
+}
+fn fly(k: u32, at: u32, d: u32, axes: vec4f, rates: vec3f, com: vec3f) {
+    let kick = vec3f(v[d + 3u], v[d + 4u], v[d + 5u]);
+    let pose = normalize(vec4f(q[at + 4u], q[at + 5u], q[at + 6u], q[at + 3u]));
+    let old = qmul(pose, axes);
+    let turned = spin(unrot(old, kick), rates);
+    let now = qmul(old, turned.q);
+    var w = kick;
+    if any(rates != vec3f()) { w = rot(now, turned.w); }
+    let arm = rot(pose, com);
+    let speed = vec3f(v[d], v[d + 1u], v[d + 2u]) + cross(kick, arm);
+    let start = vec3f(q[at], q[at + 1u], q[at + 2u]);
+    flights[k] = Flight(start + arm + DT * speed, qmul(now, vec4f(-axes.xyz, axes.w)), speed, w, arm);
+    let u = speed - cross(w, arm);
+    v[d] = u.x; v[d + 1u] = u.y; v[d + 2u] = u.z; v[d + 3u] = w.x; v[d + 4u] = w.y; v[d + 5u] = w.z;
+}
+/// The end of the step, with what contacts changed.
+fn land(k: u32, at: u32, d: u32, com: vec3f) {
+    let f = flights[k];
+    let w = vec3f(v[d + 3u], v[d + 4u], v[d + 5u]);
+    let speed = vec3f(v[d], v[d + 1u], v[d + 2u]) + cross(w, f.arm);
+    let now = normalize(qmul(rotvec(DT * (w - f.w)), f.q));
+    let arm = rot(now, com);
+    let p = f.com + DT * (speed - f.speed) - arm;
+    let u = speed - cross(w, arm);
+    q[at] = p.x; q[at + 1u] = p.y; q[at + 2u] = p.z;
+    q[at + 3u] = now.w; q[at + 4u] = now.x; q[at + 5u] = now.y; q[at + 6u] = now.z;
+    v[d] = u.x; v[d + 1u] = u.y; v[d + 2u] = u.z;
 }
 fn matrix(q: vec4f) -> mat3x3f {
     let a = 2.0 * q.xyz;

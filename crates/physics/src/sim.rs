@@ -7,7 +7,7 @@
 use std::borrow::BorrowMut;
 use std::sync::Arc;
 
-use crate::collide::{collide, Hit};
+use crate::collide::{collide, collide_moving, Before, Hit};
 use crate::math::*;
 use crate::model::*;
 use crate::lanes::{Lanes, Real, WIDTH};
@@ -49,6 +49,9 @@ const REFUSALS: usize = 2;
 const NEWTON_STEPS: usize = 8;
 /// Contacts are created slightly before touching.
 pub(crate) const MARGIN: f64 = 0.01;
+/// Bodies with edges that move less than this in a time step touch where they are (m). Looking ahead costs time
+/// in heaps, and gains nothing for slow bodies.
+const STILL: f64 = 5e-3;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Contact {
@@ -713,25 +716,13 @@ impl Sim {
             self.limits.clear();
             self.joint_held.fill(Default::default());
         }
-        if model.integrator == Integrator::SemiImplicit {
-            self.tree.drift(model);
-            self.advance_bases(dt);
-            self.time += dt;
-            self.forward();
-            return;
-        }
-        let v = std::mem::take(&mut self.tree.v);
-        match start {
-            Some(v0) if self.is_smooth(&v0, &v) => {
-                // Forces are nearly constant over the step, so the mean velocity makes the
-                // position second-order accurate.
-                let mean: Vec<f64> = v0.iter().zip(&v).map(|(a, b)| 0.5 * (a + b)).collect();
-                self.advance(&mean, dt);
-            }
-            _ => self.advance(&v, dt),
+        // Where forces are nearly constant over the step, the mean velocity makes the position second-order accurate.
+        let start = start.filter(|v0| self.is_smooth(v0, &self.tree.v));
+        self.tree.land(model, start.as_deref());
+        if self.shifted {
+            self.shift_bodies();
         }
         self.advance_bases(dt);
-        self.tree.v = v;
         self.time += dt;
         self.forward();
     }
@@ -857,6 +848,29 @@ impl Sim {
                 (Some(t), other, Shape::Terrain) => {
                     t.collide(other, pa, MARGIN, &mut self.hits);
                     self.hits.iter_mut().for_each(|h| h.n = -h.n);
+                }
+                _ if !self.gliding && model.pair_edged[pair as usize] => {
+                    let way = self.tree.way[a] + self.tree.way[b];
+                    if way < STILL {
+                        collide(&ga.shape, pa, &gb.shape, pb, MARGIN, &mut self.hits);
+                    } else {
+                        // Look for contacts where the bodies will be at the end of the step if nothing stops them.
+                        // What touches there may be another edge than the one that is nearest now.
+                        let ((ea, va), (eb, vb)) = (self.tree.end(model, a), self.tree.end(model, b));
+                        let before = Before { a: *pa, b: *pb, way };
+                        collide_moving(&ga.shape, &ea, &gb.shape, &eb, Some(before), MARGIN, &mut self.hits);
+                        let back = match (ga.body, gb.body) {
+                            (WORLD, _) => eb.p - pb.p,
+                            (_, WORLD) => ea.p - pa.p,
+                            _ => (ea.p - pa.p + eb.p - pb.p) * 0.5,
+                        };
+                        for h in &mut self.hits {
+                            // Seen from where the bodies are now. The gap is what it would have to be now, so that
+                            // the velocities that lead to the end leave what was found there.
+                            h.p = h.p - back;
+                            h.gap -= h.n.dot(vb.velocity_at(h.p) - va.velocity_at(h.p)) * model.dt;
+                        }
+                    }
                 }
                 _ => collide(&ga.shape, pa, &gb.shape, pb, MARGIN, &mut self.hits),
             }
@@ -1267,9 +1281,16 @@ impl Sim {
         for i in 0..n {
             u[i] = row(&self.tree.mass, model, i).fold(u[i] * self.tree.inv_root[i], |x, (l, j)| madd(-l, u[j], x));
         }
+    }
+
+    /// Move the bodies by what `part` found.
+    fn shift_bodies(&mut self) {
+        let model = self.shared_model();
+        let dt = model.dt;
         // A loose body keeps the velocity of its center of mass, and its spin turns with it: then neither
         // its momentum nor its energy changes.
-        for j in model.loose.iter().map(|&i| &model.joints[i]) {
+        for (&i, com) in model.loose.iter().zip(&model.loose_com) {
+            let j = &model.joints[i];
             let at = |x: &[f64], k: usize| v3(x[k], x[k + 1], x[k + 2]);
             let (a, q) = (j.vadr, &self.tree.q[j.qadr + 3..]);
             let (turn, w) = (at(&self.shift, a + 3), at(&self.tree.v, a + 3));
@@ -1277,7 +1298,7 @@ impl Sim {
                 continue;
             }
             let turn = Quat::from_rotvec(turn * dt);
-            let out = w.cross(Quat { w: q[0], v: at(q, 1) }.rotate(model.bodies[j.body].com));
+            let out = w.cross(Quat { w: q[0], v: at(q, 1) }.rotate(*com));
             let v = at(&self.tree.v, a) + out - turn.rotate(out);
             self.tree.v[a..a + 3].copy_from_slice(&v.array());
             self.tree.v[a + 3..a + 6].copy_from_slice(&turn.rotate(w).array());
@@ -2118,11 +2139,27 @@ impl Team {
         }
         t.forward(model, None);
         let mut needed = [false; WIDTH];
+        let sv = |i: usize| move |x: Sv<Lanes>| Sv { a: x.a.lane(i), l: x.l.lane(i) };
         for _ in 0..steps {
             t.predict(model);
             sims.iter_mut().for_each(|s| s.near.clear());
             t.near_pairs(model, |i, pair| sims[i].near.push(pair));
             for (i, s) in sims.iter_mut().enumerate() {
+                // What `detect` asks about pairs that move fast.
+                for &pair in s.near.iter().filter(|p| model.pair_edged[**p as usize]) {
+                    let (a, b) = model.pairs[pair as usize];
+                    let to = &mut s.tree;
+                    (to.way[a], to.way[b]) = (t.way[a].lane(i), t.way[b].lane(i));
+                    if to.way[a] + to.way[b] >= STILL {
+                        for g in [a, b] {
+                            let body = model.geoms[g].body;
+                            to.body_v[body] = sv(i)(t.body_v[body]);
+                            if let Some((k, _)) = model.geom_flight[g] {
+                                to.flights[k] = t.flights[k].lane(i);
+                            }
+                        }
+                    }
+                }
                 if 2 * s.near.len() > t.geom_pose.len() {
                     scatter(&mut s.tree.geom_pose, &t.geom_pose, |x| x.lane(i));
                 } else {
@@ -2163,10 +2200,14 @@ impl Team {
                 after(i, s);
             }
             gather(&mut t.v, sims, |s| &s.v);
-            if sims.iter().any(|s| s.shifted) {
-                gather(&mut t.q, sims, |s| &s.q);
+            t.land(model, None);
+            for (i, s) in sims.iter_mut().enumerate().filter(|(_, s)| s.shifted) {
+                scatter(&mut s.tree.q, &t.q, |x| x.lane(i));
+                scatter(&mut s.tree.v, &t.v, |x| x.lane(i));
+                s.shift_bodies();
+                t.q.iter_mut().zip(&s.tree.q).for_each(|(to, x)| to.set_lane(i, *x));
+                t.v.iter_mut().zip(&s.tree.v).for_each(|(to, x)| to.set_lane(i, *x));
             }
-            t.drift(model);
             t.forward(model, None);
         }
         for (i, s) in sims.iter_mut().enumerate() {

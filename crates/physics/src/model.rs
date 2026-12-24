@@ -262,9 +262,8 @@ pub enum Integrator {
 pub struct Spin {
     pub joint: usize,
     pub com: V3,
-    /// Principal axes of its inertia, and its moments about them.
+    /// Principal axes of its inertia.
     pub axes: Quat,
-    pub moments: V3,
     /// Change of each speed per product of the other two (Euler's equations): (I2 - I3) / I1, and so on. Zero
     /// where all moments are equal.
     pub rates: V3,
@@ -303,9 +302,13 @@ pub struct Model {
     pub(crate) trees: usize,
     /// Free joints of bodies that carry no other joint.
     pub loose: Vec<usize>,
+    /// Centers of mass of those bodies, with all parts that are fixed to them.
+    pub loose_com: Vec<V3>,
     /// How those bodies turn by themselves, and which bodies are parts of them.
     pub spins: Vec<Spin>,
     pub spinning: Vec<bool>,
+    /// For the geoms of these bodies: which of `spins`, and the pose in its first body.
+    pub(crate) geom_flight: Vec<Option<(usize, Pose)>>,
     /// Coordinates of the joints with dry friction, which always take part in the solver. Then where
     /// the row of each starts if they are stored one after the other, and the coordinates there. At
     /// last how many ancestors, or they themselves, each two of them have in common.
@@ -320,6 +323,10 @@ pub struct Model {
     pub(crate) pair_reach: Vec<f64>,
     /// Geoms that can touch something and move.
     pub(crate) live_geoms: Vec<usize>,
+    /// Of each pair: do both have edges?
+    pub(crate) pair_edged: Vec<bool>,
+    /// The moving geoms of those pairs.
+    pub(crate) edged_geoms: Vec<usize>,
     pub nq: usize,
     pub nv: usize,
 }
@@ -360,8 +367,10 @@ impl Model {
             dof_tree: vec![],
             trees: 0,
             loose: vec![],
+            loose_com: vec![],
             spins: vec![],
             spinning: vec![],
+            geom_flight: vec![],
             row_dofs: vec![],
             dry: vec![],
             dry_at: vec![],
@@ -371,6 +380,8 @@ impl Model {
             pair_friction: vec![],
             pair_reach: vec![],
             live_geoms: vec![],
+            pair_edged: vec![],
+            edged_geoms: vec![],
             nq: 0,
             nv: 0,
         }
@@ -540,7 +551,14 @@ impl Model {
             .filter(|&i| self.joints[i].kind == JointKind::Free && !self.dof_parent.contains(&Some(self.joints[i].vadr + 5)))
             .collect();
         self.spinning = vec![false; self.bodies.len()];
-        self.spins = self.loose.clone().into_iter().filter_map(|i| self.find_spin(i)).collect();
+        self.geom_flight = vec![None; self.geoms.len()];
+        let mut flown = 0;
+        self.loose_com.clear();
+        self.spins = self.loose.clone().into_iter().filter_map(|i| {
+            let spin = self.find_spin(i, flown);
+            flown += spin.is_some() as usize;
+            spin
+        }).collect();
         let rubs = |j: &&Joint| j.kind != JointKind::Free && j.friction > 0.0;
         self.dry = self.joints.iter().filter(rubs).map(|j| j.vadr).collect();
         (self.dry_at, self.dry_dofs) = (vec![0], vec![]);
@@ -629,7 +647,7 @@ impl Model {
         self
     }
 
-    fn find_spin(&mut self, joint: usize) -> Option<Spin> {
+    fn find_spin(&mut self, joint: usize, place: usize) -> Option<Spin> {
         let j = self.joints[joint];
         let mut parts = vec![(j.body, Pose::default())];
         let mut at = 0;
@@ -640,6 +658,7 @@ impl Model {
         }
         let mass: f64 = parts.iter().map(|(b, _)| self.bodies[*b].mass).sum();
         let com = parts.iter().fold(V3::ZERO, |s, (b, p)| s + p.apply(self.bodies[*b].com) * self.bodies[*b].mass) * (1.0 / mass);
+        self.loose_com.push(com);
         let inertia = parts.iter().fold(M3::default(), |s, (b, p)| {
             let b = &self.bodies[*b];
             s + b.inertia.rotated(p.q.matrix()) + M3::point_inertia(b.mass, p.apply(b.com) - com)
@@ -649,20 +668,34 @@ impl Model {
         if !(j.armature == 0.0 && least > 1e-9 * most && com.dot(com).is_finite()) {
             return None;
         }
-        parts.iter().for_each(|(b, _)| self.spinning[*b] = true);
+        for (b, pose) in &parts {
+            self.spinning[*b] = true;
+            for (g, to) in self.geoms.iter().zip(&mut self.geom_flight).filter(|(g, _)| g.body == *b) {
+                *to = Some((place, *pose * g.local));
+            }
+        }
         let rates = v3((m.y - m.z) / m.x, (m.z - m.x) / m.y, (m.x - m.y) / m.z);
-        let round = most - least <= 1e-9 * most;
-        Some(Spin { joint, com, axes, moments: m, rates: if round { V3::ZERO } else { rates } })
+        // All speeds stay as they are where all moments are equal.
+        let round = most - least <= 1e-14 * most;
+        Some(Spin { joint, com, axes, rates: if round { V3::ZERO } else { rates } })
     }
 
     fn find_reach(&mut self) {
         let radius = |g: usize| self.geoms[g].shape.bounding_radius();
         self.pair_reach =
-            self.pairs.iter().map(|&(a, b)| (radius(a) + radius(b) + crate::sim::MARGIN).powi(2)).collect();
+            self.pairs.iter().map(|&(a, b)| radius(a) + radius(b) + crate::sim::MARGIN).collect();
         let mut live: Vec<usize> = self.pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
         live.retain(|&g| self.geoms[g].body != WORLD);
         live.sort_unstable();
         live.dedup();
+        let edged = |g: usize| matches!(self.geoms[g].shape, Shape::Box { .. } | Shape::Hull(_));
+        self.pair_edged = self.pairs.iter().map(|&(a, b)| edged(a) && edged(b)).collect();
+        let mut edges: Vec<usize> =
+            self.pairs.iter().zip(&self.pair_edged).filter(|x| *x.1).flat_map(|(&(a, b), _)| [a, b]).collect();
+        edges.retain(|&g| self.geoms[g].body != WORLD);
+        edges.sort_unstable();
+        edges.dedup();
+        self.edged_geoms = edges;
         self.live_geoms = live;
     }
 }

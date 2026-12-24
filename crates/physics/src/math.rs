@@ -309,6 +309,12 @@ impl<T: Real> Quat<T> {
         let s = (self.w * self.w + self.v.dot(self.v)).inverse_root();
         Quat { w: self.w * s, v: self.v * s }
     }
+    /// The same, faster where the length is not 1 already up to rounding.
+    #[inline(always)]
+    pub fn unit(self) -> Quat<T> {
+        let s = (self.w * self.w + self.v.dot(self.v)).root().recip();
+        Quat { w: self.w * s, v: self.v * s }
+    }
     #[inline]
     pub fn rotate(self, p: V3<T>) -> V3<T> {
         let t = self.v.cross(p) * T::of(2.0);

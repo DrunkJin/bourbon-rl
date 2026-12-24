@@ -174,7 +174,9 @@ fn a_free_body_keeps_what_it_has() {
         let part = m.body(b, v3(0.1, 0.1, 0.0));
         m.geom(part, Geom::new(Shape::Sphere { r: 0.05 }, 0.5));
         let mut s = Sim::new(Arc::new(m.finalize()));
-        s.v[..3].copy_from_slice(&[1.0, 0.5, -0.25]);
+        // Slowly on, since sums about the origin lose digits far away.
+        let v = v3(0.01, 0.005, -0.0025) - spin.cross(s.model.spins[0].com);
+        s.v[..3].copy_from_slice(&v.array());
         s.v[3..].copy_from_slice(&spin.array());
         s.forward();
         let (energy, (p, l)) = (s.energy(), s.momentum());
@@ -183,6 +185,56 @@ fn a_free_body_keeps_what_it_has() {
         }
         let (p1, l1) = s.momentum();
         assert!((s.energy() / energy - 1.0).abs() < 1e-10, "{} after {energy}", s.energy());
-        assert!((p1 - p).norm() < 1e-10 * p.norm() && (l1 - l).norm() < 1e-8 * l.norm(), "{l1:?} after {l:?}");
+        assert!((p1 - p).norm() < 1e-10 && (l1 - l).norm() < 1e-10 * l.norm(), "{l1:?} after {l:?}");
     }
+}
+
+/// Thin bodies, and spins far beyond what a time step resolves.
+#[test]
+fn no_spin_gains_energy() {
+    let mut worst = 0.0f64;
+    for moments in [v3(1.0, 2.0, 2.9), v3(1.0, 100.0, 100.999), v3(1.0, 1e6, 1e6 + 0.999), v3(1.0, 1.0, 1.0), v3(2.0, 1.0, 1.0)] {
+        for (i, speed) in [0.1, 10.0, 200.0, 299.0, 399.75, 500.0, 3000.0, 1e5, 1e8].into_iter().enumerate() {
+            for k in 0..40 {
+                let a = 0.001 * (1.7f64).powi(k % 20) / (1.7f64).powi(6);
+                let axis = v3(a, 1.0, if k < 20 { 0.0 } else { a * 3.0 }).unit_or(V3::X);
+                let mut m = Model::new();
+                (m.dt, m.gravity) = (0.004, V3::ZERO);
+                let b = m.body(WORLD, V3::ZERO);
+                m.joint(b, Joint::free());
+                m.set_mass(b, 1.0, V3::ZERO, M3::diag(moments));
+                let mut s = Sim::new(Arc::new(m.finalize()));
+                s.v[3..].copy_from_slice(&(axis * speed).array());
+                s.forward();
+                let (energy, l) = (s.energy(), s.momentum().1);
+                for _ in 0..5 {
+                    s.step();
+                }
+                let change = (s.energy() / energy - 1.0).abs();
+                worst = worst.max(change);
+                assert!(change < 1e-9, "{moments:?} {speed} {i} {k}: {change}");
+                // Up to some 10,000 rad/s the momentum stays as well.
+                assert!(speed > 1e4 || (s.momentum().1 - l).norm() < 1e-9 * l.norm(), "{moments:?} {speed} {k}");
+            }
+        }
+    }
+    println!("largest change of energy {worst:.1e}");
+}
+
+/// Two states with the same rotation, one of them with a quaternion of another length.
+#[test]
+fn the_length_of_a_quaternion_does_not_matter() {
+    let end = |scale: f64| {
+        let mut m = Model::new();
+        (m.dt, m.gravity) = (0.004, V3::ZERO);
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        m.set_mass(b, 1.0, V3::ZERO, M3::diag(v3(1.0, 2.0, 2.5)));
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        s.q[3..].copy_from_slice(&[0.8 * scale, 0.6 * scale, 0.0, 0.0]);
+        s.v[3..].copy_from_slice(&[1.0, 2.0, 3.0]);
+        s.step();
+        s.v.clone()
+    };
+    assert!(worst(&end(1.0), &end(2.0)) < 1e-14);
 }

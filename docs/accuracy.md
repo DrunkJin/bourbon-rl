@@ -22,7 +22,7 @@ PYTHONPATH=python python benchmarks/accuracy.py --mujoco
 slide: A box slides 2 s down a 20 degree slope, friction 0.2: relative error of the distance.
 time step                        1 ms         2 ms         4 ms         8 ms
 bourbon                      5.00e-04     1.00e-03     2.00e-03     4.00e-03
-bourbon rk4                  5.71e-13     2.13e-12     8.35e-12     3.31e-11
+bourbon rk4                  5.43e-13     2.14e-12     8.35e-12     3.31e-11
 MuJoCo default               5.10e-04     1.03e-03     2.09e-03     4.48e-03
 MuJoCo strict friction       5.54e-04     1.02e-03     2.17e-03     4.27e-03
 
@@ -36,14 +36,14 @@ MuJoCo strict friction       7.00e-05     1.02e-04     1.66e-04     2.93e-04
 roll: A ball rolls 2 s down the slope without slipping: relative error of the distance.
 time step                        1 ms         2 ms         4 ms         8 ms
 bourbon                      5.00e-04     1.00e-03     2.00e-03     4.00e-03
-bourbon rk4                  9.82e-15     2.78e-15     2.22e-15     7.41e-16
+bourbon rk4                  1.52e-14     3.34e-15     6.49e-15     9.27e-16
 MuJoCo default               1.38e-03     1.89e-03     2.89e-03     4.90e-03
 MuJoCo strict friction       1.49e-03     1.99e-03     2.99e-03     5.00e-03
 
 skid: A ball thrown at 5 m/s skids until it rolls at 5/7 of that: relative speed error.
 time step                        1 ms         2 ms         4 ms         8 ms
-bourbon                      1.47e-14     6.71e-15     5.84e-15     2.49e-16
-bourbon rk4                  1.45e-14     1.39e-14     7.96e-15     1.33e-14
+bourbon                      1.45e-14     6.71e-15     5.84e-15     2.49e-16
+bourbon rk4                  1.45e-14     6.71e-15     5.84e-15     1.24e-16
 MuJoCo default               5.93e-04     7.19e-04     1.16e-03     1.16e-03
 MuJoCo strict friction       6.19e-04     7.43e-04     1.87e-03     5.99e-03
 
@@ -56,23 +56,23 @@ MuJoCo strict friction       6.10e-03     6.10e-03     6.10e-03     6.10e-03
 
 heavy: A 100 kg box stands on a 1 kg box for 5 s: largest distance from the exact position (m).
 time step                        1 ms         2 ms         4 ms         8 ms
-bourbon                      7.16e-13     2.82e-12     1.88e-11     2.46e-08
-bourbon rk4                  7.17e-13     2.82e-12     1.82e-11     4.28e-08
+bourbon                      7.18e-13     2.82e-12     1.88e-11     2.46e-08
+bourbon rk4                  7.19e-13     2.82e-12     1.82e-11     4.28e-08
 MuJoCo default               9.91e-03     9.91e-03     9.91e-03     9.91e-03
 MuJoCo strict friction       9.91e-03     9.91e-03     9.91e-03     9.91e-03
 
 tumble: A 5 x 10 x 40 cm box spins 10 s in weightless space, first at 6 rad/s: relative change of its energy.
 time step                        1 ms         2 ms         4 ms         8 ms
-bourbon                      8.82e-13     3.90e-13     2.38e-13     1.40e-13
+bourbon                      1.42e-12     6.86e-13     3.30e-13     2.02e-13
 bourbon rk4                  2.82e-12     7.03e-11     1.94e-09     5.69e-08
 MuJoCo default               1.93e-01     4.29e-01     1.07e+00     3.57e+00
 MuJoCo strict friction       1.93e-01     4.29e-01     1.07e+00     3.57e+00
 
 speed: steps per second of the ten-box stack, one thread
-bourbon                         99462
-bourbon rk4                     79466
-MuJoCo default                  88419
-MuJoCo strict friction          25378
+bourbon                         94179
+bourbon rk4                     75310
+MuJoCo default                  89971
+MuJoCo strict friction          25606
 ```
 
 ## 계산 방법
@@ -80,8 +80,11 @@ MuJoCo strict friction          25378
 - 접촉과 마찰은 투영 가우스-자이델 반복에 비선형 켤레 기울기 가속을 더해 풉니다(Silcowitz 등, 2010).
   접촉이 적으면 접촉 상태가 두 번 이어서 같을 때 연립방정식을 바로 풀고, 오차가 줄지 않으면 되돌립니다.
   물체끼리 쌓여 있으면 모든 접촉을 한꺼번에 푸는 뉴턴 단계를 섞고, 효과가 없으면 반복 계산만 씁니다.
-- 관절이 달리지 않은 자유 물체는, 힘과 접촉이 속도를 바꾼 다음 힘 없이 도는 운동을 따로 계산합니다. 오일러 방정식을 중점 규칙으로 풀어서
-  각운동량과 회전 에너지가 반올림 오차 안에서 그대로 남습니다(`tumble`). MuJoCo의 기본 적분기는 같은 장면에서 에너지가 늘고,
-  `integrator="implicitfast"`는 4 ms에서 10초 동안 48 %를 잃었습니다. 관절이 있는 로봇의 몸통에는 아직 적용하지 않았습니다.
+- 관절이 달리지 않은 자유 물체는 먼저 걸음 끝까지 아무것도 닿지 않은 것처럼 움직이고, 접촉은 그 끝 상태를 고칩니다. 힘 없이 도는 운동은
+  오일러 방정식을 중점 규칙으로 풀어서 각운동량과 회전 에너지가 반올림 오차 안에서 그대로 남습니다(`tumble`). MuJoCo의 기본 적분기는
+  같은 장면에서 에너지가 늘고, `integrator="implicitfast"`는 4 ms에서 10초 동안 48 %를 잃었습니다. 관절이 있는 로봇의 몸통에는 아직
+  적용하지 않았습니다.
+- 한 걸음에 5 mm 넘게 움직이는 상자와 메시끼리는 걸음 끝에 있을 자리에서 접촉을 찾습니다. 도는 물체는 한 걸음 안에 맞닿는 모서리가
+  바뀌기 때문입니다. 그래픽 칩에서는 아직 걸음을 시작하는 자리에서 찾습니다.
 - `rk4`는 접촉이 없을 때 4차 룽게-쿠타를 씁니다. 접촉이 있어도 충돌이 없는 구간에서는 처음과 끝 속도의 평균으로 움직여 위치가 2차로 정확합니다.
 - 충돌하는 순간은 두 적분기 모두 1차입니다. 충돌이 중요하면 `dt`를 줄이세요.

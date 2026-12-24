@@ -211,9 +211,9 @@ Physics steps per second on an Apple M1, 256 copies of each scene, 4 ms time ste
 
 | | bourbon, 1 thread | MuJoCo 4.2.0, 1 thread | bourbon, 8 threads | MuJoCo, 8 threads |
 |---|---|---|---|---|
-| Arm with 7 joints | **2,054,000** | 505,000 | **5,919,000** | 2,552,000 |
-| Four-legged robot on the ground | **283,000** | 139,000 | **1,175,000** | 652,000 |
-| Tower of five loose boxes | **211,000** | 147,000 | **879,000** | 709,000 |
+| Arm with 7 joints | **2,041,000** | 505,000 | **5,616,000** | 2,552,000 |
+| Four-legged robot on the ground | **280,000** | 139,000 | **1,158,000** | 652,000 |
+| Tower of five loose boxes | **208,000** | 147,000 | **846,000** | 709,000 |
 
 | | bourbon | MuJoCo |
 |---|---|---|
@@ -225,10 +225,10 @@ from 0.2 to 5 kg; in brackets the 95 % interval over models.
 
 | | MuJoCo, elliptic cones | MuJoCo, pyramids (its default) |
 |---|---|---|
-| Robot of [hound.py](examples/hound.py), whose own parts can collide, random commands | 2.2x | 2.0x |
-| 3 to 10 boxes on top of each other | 1.33x (1.27 to 1.40) | 1.45x (1.38 to 1.53) |
-| 8 boxes, balls, and capsules on the floor | 1.13x (1.06 to 1.21) | 1.14x (1.07 to 1.22) |
-| 16 of them between four walls | 1.12x (1.10 to 1.15) | 1.03x (1.01 to 1.06) |
+| Robot of [hound.py](examples/hound.py), whose own parts can collide, random commands | 2.2x | 1.9x |
+| 3 to 10 boxes on top of each other | 1.30x (1.25 to 1.37) | 1.42x (1.35 to 1.49) |
+| 8 boxes, balls, and capsules on the floor | 1.10x (1.03 to 1.16) | 1.10x (1.04 to 1.18) |
+| 16 of them between four walls | 1.05x (1.03 to 1.08) | 0.97x (0.95 to 0.99) |
 
 Measure it yourself: `PYTHONPATH=python python benchmarks/speed.py --mujoco` and `benchmarks/piles.py`.
 
