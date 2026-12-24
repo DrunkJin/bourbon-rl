@@ -468,6 +468,33 @@ fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, margin: f64, out: &mut Vec<Hit>) 
 mod tests {
     use super::*;
 
+    /// Contacts of a capsule from `p` to `q` with a box at the origin.
+    fn capsule_from(p: V3, q: V3, r: f64, half: V3) -> Vec<Hit> {
+        let d = q - p;
+        let (axis, w) = (V3::Z.cross(d), d.norm() + d.z);
+        let size = (w * w + axis.dot(axis)).sqrt();
+        let a = Pose { p: (p + q) * 0.5, q: Quat { w: w / size, v: axis * (1.0 / size) } };
+        let mut hits = vec![];
+        capsule_box(&a, r, 0.5 * d.norm(), &Pose { p: V3::ZERO, q: Quat::IDENTITY }, half, 0.005, &mut hits);
+        hits
+    }
+
+    #[test]
+    fn a_long_capsule_touches_near_its_end() {
+        // The nearest point lies in the first hundredth of the capsule, yet its end is far away.
+        let hits = capsule_from(v3(-0.04, 1.009, 0.0), v3(3.96, 1.009, 0.0), 0.01, v3(0.01, 1.0, 1.0));
+        assert!(hits.iter().any(|h| (h.gap + 0.001).abs() < 1e-9), "{} contacts", hits.len());
+    }
+
+    #[test]
+    fn a_capsule_with_hardly_any_slope_touches() {
+        let hits = capsule_from(v3(-0.5, 1.0 + 8e-7, 0.0), v3(0.5, 1.0 - 2e-7, 0.0), 0.01, v3(1.0, 1.0, 1.0));
+        assert!(!hits.is_empty());
+        for h in hits {
+            assert!((h.gap + 0.01).abs() < 1e-5 && h.n.y.abs() > 0.999, "gap {}, {:?}", h.gap, h.n);
+        }
+    }
+
     #[test]
     fn equal_boxes_keep_four_named_contacts_while_they_turn() {
         let half = v3(0.1, 0.1, 0.1);

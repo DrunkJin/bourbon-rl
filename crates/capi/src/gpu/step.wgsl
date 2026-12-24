@@ -376,8 +376,13 @@ fn solve_contacts() {
             let e = want[c] - velocity(c);
             let normal = max(old.x + e.x * inv[c].x, 0.0);
             var t = old.yz + (e.yz - cross_nt[c] * (normal - old.x)) * inv[c].yz;
-            let size = length(t); let most = friction * normal;
-            if size > most { t *= most / size; }
+            let most = friction * normal;
+            if length(t) > most {
+                // It slides: friction acts against the velocity, so both tangents need one scale.
+                t = old.yz + (e.yz - cross_nt[c] * (normal - old.x)) * min(inv[c].y, inv[c].z);
+                let size = length(t);
+                if size > most { t *= most / size; }
+            }
             let next = vec3f(normal, t);
             let d = next - old;
             lam[c] = next;
