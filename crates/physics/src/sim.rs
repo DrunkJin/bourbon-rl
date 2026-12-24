@@ -279,6 +279,10 @@ struct Newton {
     /// Lower triangle by rows; row `i` starts to be nonzero at column `first[i]`.
     h: Vec<f64>,
     first: Vec<usize>,
+    /// Force and stiffness of the springs of contacts and limits.
+    springs: Vec<[f64; 4]>,
+    limit_force: Vec<f64>,
+    stiff: Vec<[f64; 4]>,
     /// Velocities on the way, before, and the step.
     x: Vec<f64>,
     old: Vec<f64>,
@@ -1133,26 +1137,54 @@ impl Sim {
                 break;
             }
             spent += price;
-            // The second derivative is the mass matrix, here the identity, and the springs.
-            for i in 0..n {
-                w.h[i * n + w.first[i]..i * n + i].fill(0.0);
-                w.h[i * n + i] = 1.0;
+            // The second derivative depends on the springs alone. Often no contact changed its state since
+            // the step before, and the factors of that one still hold.
+            let mut same = step > 0;
+            w.stiff.resize(self.touches.len() + self.limits.len(), [f64::NAN; 4]);
+            let (stiff, stiff_limits) = w.stiff.split_at_mut(self.touches.len());
+            w.springs.clear();
+            for ((t, (speed, _)), old) in self.touches.iter().zip(&w.speed).zip(stiff) {
+                // At first go by the state after the sweeps: the springs are so hard that what is
+                // left of the error would open half of the contacts.
+                let spring = Spring::new(t, *speed, step == 0);
+                let [k11, k12, k22] = spring.tangent;
+                let now = if spring.force == [0.0; 4] { [0.0; 4] } else { [spring.normal, k11, k12, k22] };
+                same &= now == *old;
+                *old = now;
+                w.springs.push(spring.force);
+            }
+            w.limit_force.clear();
+            for ((r, (speed, _)), old) in self.limits.iter().zip(&w.limit_speed).zip(stiff_limits) {
+                let k = STIFF * r.inv_diag;
+                let wanted = r.lambda - k * (speed - r.target);
+                let force = r.clip(wanted);
+                let holds = if step == 0 { r.holds() } else { force == wanted };
+                let now = [if holds { k } else { 0.0 }, 0.0, 0.0, 0.0];
+                same &= now == *old;
+                *old = now;
+                w.limit_force.push(if step == 0 && holds { wanted } else { force });
+            }
+            // It is the mass matrix, here the identity, and the springs.
+            if !same {
+                for i in 0..n {
+                    w.h[i * n + w.first[i]..i * n + i].fill(0.0);
+                    w.h[i * n + i] = 1.0;
+                }
             }
             // Downhill: free velocities, plus what the impulses add, minus the velocities.
             w.d.clear();
             w.d.extend(self.tree.free_w.iter().zip(&w.x).map(|(f, x)| f - x));
-            for (t, (speed, _)) in self.touches.iter().zip(&w.speed) {
-                // At first go by the state after the sweeps: the springs are so hard that what is
-                // left of the error would open half of the contacts.
-                let spring = Spring::new(t, *speed, step == 0);
-                let force = spring.force;
-                if force == [0.0; 4] {
+            let (stiff, stiff_limits) = w.stiff.split_at(self.touches.len());
+            for ((t, force), [kn, k11, k12, k22]) in self.touches.iter().zip(&w.springs).zip(stiff) {
+                if *force == [0.0; 4] {
+                    continue;
+                }
+                t.push(*force, packed, dofs, &mut w.d);
+                if same {
                     continue;
                 }
                 let (packed, dofs) = (&packed[t.at..t.at + t.len], &dofs[t.at..t.at + t.len]);
-                let (kn, [k11, k12, k22]) = (spring.normal, spring.tangent);
                 for (p, &gi) in packed.iter().zip(dofs) {
-                    w.d[gi as usize] += p[0] * force[0] + p[1] * force[1] + p[2] * force[2];
                     let y = [kn * p[0], k11 * p[1] + k12 * p[2], k12 * p[1] + k22 * p[2]];
                     let row = &mut w.h[gi as usize * n..(gi as usize + 1) * n];
                     for (q, &gj) in packed.iter().zip(dofs) {
@@ -1163,14 +1195,9 @@ impl Sim {
                     }
                 }
             }
-            for (r, (speed, _)) in self.limits.iter().zip(&w.limit_speed) {
-                let k = STIFF * r.inv_diag;
-                let wanted = r.lambda - k * (speed - r.target);
-                let force = r.clip(wanted);
-                let holds = if step == 0 { r.holds() } else { force == wanted };
-                let force = if step == 0 && holds { wanted } else { force };
-                r.push(force, column, column_dof, &mut w.d);
-                if !holds {
+            for ((r, force), [k, ..]) in self.limits.iter().zip(&w.limit_force).zip(stiff_limits) {
+                r.push(*force, column, column_dof, &mut w.d);
+                if same || *k == 0.0 {
                     continue;
                 }
                 let (column, dofs) = (&column[r.at..r.at + r.len], &column_dof[r.at..r.at + r.len]);
@@ -1181,7 +1208,10 @@ impl Sim {
                 }
             }
             let downhill: f64 = dot(&w.d, &w.d);
-            solve_envelope(&mut w.h, &w.first, &mut w.d);
+            if !same {
+                factor_envelope(&mut w.h, &w.first);
+            }
+            solve_envelope(&w.h, &w.first, &mut w.d);
 
             for (t, (_, change)) in self.touches.iter().zip(&mut w.speed) {
                 *change = t.velocity(packed, dofs, &w.d);
@@ -1747,11 +1777,10 @@ impl Spring {
     }
 }
 
-/// Solve H x = b in place, where only the lower triangle of H is given, by rows. Row `i` starts to be
-/// nonzero at column `first[i]`.
-fn solve_envelope(h: &mut [f64], first: &[usize], x: &mut [f64]) {
-    let n = x.len();
-    // H = L L^T.
+/// Factor H = L L^T in place, where only the lower triangle of H is given, by rows. Row `i` starts to be
+/// nonzero at column `first[i]`. The diagonal of L is stored as its inverse.
+fn factor_envelope(h: &mut [f64], first: &[usize]) {
+    let n = first.len();
     for i in 0..n {
         let fi = first[i];
         let (above, row) = h.split_at_mut(i * n);
@@ -1760,12 +1789,19 @@ fn solve_envelope(h: &mut [f64], first: &[usize], x: &mut [f64]) {
             let from = fi.max(first[j]);
             let other = &above[j * n..j * n + j + 1];
             let x = if from < j { row[j] - wide_dot(&row[from..j], &other[from..j]) } else { row[j] };
-            let x = x * other[j]; // Diagonals hold their inverse.
+            let x = x * other[j];
             row[j] = x;
             sum -= x * x;
         }
         row[i] = 1.0 / sum.max(1e-300).sqrt();
-        x[i] = (x[i] - dot(&row[fi..i], &x[fi..i])) * row[i];
+    }
+}
+/// Solve H x = b with the factors of `factor_envelope`. `x` holds b at first.
+fn solve_envelope(h: &[f64], first: &[usize], x: &mut [f64]) {
+    let n = x.len();
+    for i in 0..n {
+        let row = &h[i * n..i * n + i + 1];
+        x[i] = (x[i] - dot(&row[first[i]..i], &x[first[i]..i])) * row[i];
     }
     for i in (0..n).rev() {
         let row = &h[i * n..i * n + i + 1];
