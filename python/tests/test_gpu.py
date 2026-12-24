@@ -134,7 +134,8 @@ def test_every_pair_of_shapes_collides_the_same(low, high):
 @pytest.mark.parametrize("shape", SHAPES)
 def test_terrain_agrees(shape):
     x = np.linspace(-2, 2, 21)
-    w = bb.World(dt=.002, ground=False)
+    # As above: the many corners of a hull need more iterations to agree.
+    w = bb.World(dt=.002, ground=False, solver_iterations=500 if shape in ("stone", "can") else 50)
     w.terrain(.15 * np.sin(3 * x)[:, None] * np.cos(2 * x), .2)
     SHAPES[shape](w.body("b", at=(0, 0, .35), free=True))
 

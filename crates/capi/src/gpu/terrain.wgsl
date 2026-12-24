@@ -2,6 +2,13 @@
 fn node(i: i32, j: i32) -> vec3f {
     return vec3f(GX + f32(i) * CELL, GY + f32(j) * CELL, ground[clamp(j, 0, TY - 1) * TX + clamp(i, 0, TX - 1)]);
 }
+/// Does the ground bend down from a node, along any of the edges that pass through it? Only such
+/// nodes can touch a face away from its corners.
+fn ridge(i: i32, j: i32) -> bool {
+    let h = 2.0 * node(i, j).z;
+    return h - node(i - 1, j).z - node(i + 1, j).z > 1e-6 || h - node(i, j - 1).z - node(i, j + 1).z > 1e-6
+        || h - node(i - 1, j - 1).z - node(i + 1, j + 1).z > 1e-6;
+}
 /// Height, and height change per cell along x and y.
 fn surface(p: vec2f) -> vec3f {
     let size = vec2f(f32(TX - 1), f32(TY - 1));
@@ -77,7 +84,6 @@ fn ground_ball(c: vec3f, r: f32, feature: u32) {
 }
 fn ground_box(p: vec3f, q: vec4f, h: vec3f) {
     let r = matrix(q);
-    var deepest = MARGIN;
     var lo = p; var hi = p;
     for (var k = 0u; k < 8u; k++) {
         let c = p + r * select(-h, h, (vec3u(k) & vec3u(1u, 2u, 4u)) != vec3u());
@@ -85,9 +91,10 @@ fn ground_box(p: vec3f, q: vec4f, h: vec3f) {
         let s = surface(c.xy);
         let n = up(s);
         let gap = (c.z - s.x) * n.z;
-        if gap < MARGIN { deepest = min(deepest, gap); hit(c - n * (0.5 * gap), n, gap, k); }
+        if gap < MARGIN { hit(c - n * (0.5 * gap), n, gap, k); }
     }
-    // Peaks poking into the downward face between the corners.
+    // Peaks that may touch the downward face between the corners.
+    spots = 0u;
     var axis = 0u;
     if abs(r[1].z) > abs(r[0].z) { axis = 1u; }
     if abs(r[2].z) > abs(r[axis].z) { axis = 2u; }
@@ -102,9 +109,10 @@ fn ground_box(p: vec3f, q: vec4f, h: vec3f) {
             let d = at - p;
             if abs(dot(d, r[u])) > h[u] || abs(dot(d, r[v])) > h[v] { continue; }
             let gap = -h[axis] - dot(d, top);
-            if gap < deepest - 1e-3 && gap > -2.0 * h[axis] {
-                hit(at + top * (0.5 * gap), top, gap, 8u + u32(j * TX + i));
+            if gap < MARGIN && gap > -2.0 * h[axis] && ridge(i, j) {
+                peak(at + top * (0.5 * gap), top, gap, 8u + u32(j * TX + i));
             }
         }
     }
+    keep();
 }

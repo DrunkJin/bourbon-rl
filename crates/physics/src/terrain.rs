@@ -1,7 +1,7 @@
 //! Static height field on a regular grid, with each cell split into two triangles.
 
 use crate::collide::Hit;
-use crate::convex::{keep, ANYWHERE};
+use crate::convex::keep;
 use crate::hull::{Hull, MAX_CORNERS};
 use crate::math::*;
 use crate::model::Shape;
@@ -152,7 +152,7 @@ impl Terrain {
 
     fn hull(&self, hull: &Hull, pose: &Pose, margin: f64, out: &mut Vec<Hit>) {
         let mut spots = [Hit { p: V3::ZERO, n: V3::Z, gap: 0.0, feature: 0 }; MAX_CORNERS];
-        let (mut count, mut deepest) = (0, margin);
+        let mut count = 0;
         let (mut lo, mut hi) = (pose.p, pose.p);
         for (k, p) in hull.points.iter().enumerate() {
             let p = pose.apply(*p);
@@ -161,14 +161,14 @@ impl Terrain {
             let (h, n) = self.sample(p.x, p.y);
             let gap = (p.z - h) * n.z;
             if gap < margin {
-                deepest = deepest.min(gap);
                 spots[count] = Hit { p: p - n * (0.5 * gap), n, gap, feature: k as u32 };
                 count += 1;
             }
         }
-        keep(&spots[..count], ANYWHERE, out);
+        keep(&spots[..count], out);
         // Terrain peaks poking into a downward face between the corners.
         let up = pose.q.conj().rotate(V3::Z);
+        let mut peaks = Peaks::new();
         for j in self.nodes(lo.y, hi.y, self.origin.1, self.ny) {
             for i in self.nodes(lo.x, hi.x, self.origin.0, self.nx) {
                 let p = self.node(i, j);
@@ -190,13 +190,24 @@ impl Terrain {
                 }
                 let (gap, n) = below;
                 // Nodes level with the corners add nothing to them.
-                if inside && gap > f64::MIN && gap < deepest - 1e-3 {
+                if inside && gap > f64::MIN && gap < margin && self.ridge(i, j) {
                     let n = -pose.q.rotate(n);
                     let feature = (MAX_CORNERS + j * self.nx + i) as u32;
-                    out.push(Hit { p: p + n * (0.5 * gap), n, gap, feature });
+                    peaks.add(Hit { p: p + n * (0.5 * gap), n, gap, feature });
                 }
             }
         }
+        peaks.keep(out);
+    }
+
+    /// Does the ground bend down from a node, along any of the edges that pass through it? Only
+    /// such nodes can touch a face away from its corners.
+    fn ridge(&self, i: usize, j: usize) -> bool {
+        let at = |i: usize, j: usize| self.heights[j.min(self.ny - 1) * self.nx + i.min(self.nx - 1)] as f64;
+        let (h, a, b) = (at(i, j), i.saturating_sub(1), j.saturating_sub(1));
+        [(at(a, j), at(i + 1, j)), (at(i, b), at(i, j + 1)), (at(a, b), at(i + 1, j + 1))]
+            .iter()
+            .any(|(x, y)| 2.0 * h - x - y > 1e-6)
     }
 
     /// Numbers of the grid lines between two coordinates.
@@ -207,7 +218,6 @@ impl Terrain {
     }
 
     fn cuboid(&self, half: V3, pose: &Pose, margin: f64, out: &mut Vec<Hit>) {
-        let mut deepest = margin;
         let (mut lo, mut hi) = (pose.p, pose.p);
         for k in 0..8u32 {
             let s = |bit: u32| if k & bit != 0 { 1.0 } else { -1.0 };
@@ -217,7 +227,6 @@ impl Terrain {
             let (h, n) = self.sample(p.x, p.y);
             let gap = (p.z - h) * n.z;
             if gap < margin {
-                deepest = deepest.min(gap);
                 out.push(Hit { p: p - n * (0.5 * gap), n, gap, feature: k });
             }
         }
@@ -231,6 +240,7 @@ impl Terrain {
         }
         let up = r.c[axis] * r.c[axis].z.signum();
         let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+        let mut peaks = Peaks::new();
         for j in self.nodes(lo.y, hi.y, self.origin.1, self.ny) {
             for i in self.nodes(lo.x, hi.x, self.origin.0, self.nx) {
                 let p = self.node(i, j);
@@ -243,12 +253,49 @@ impl Terrain {
                 }
                 let gap = -half.get(axis) - d.dot(up);
                 // Coplanar nodes add nothing to the corner contacts.
-                if gap < deepest - 1e-3 && gap > -2.0 * half.get(axis) {
+                if gap < margin && gap > -2.0 * half.get(axis) && self.ridge(i, j) {
                     let feature = 8 + (j * self.nx + i) as u32;
-                    out.push(Hit { p: p + up * (0.5 * gap), n: up, gap, feature });
+                    peaks.add(Hit { p: p + up * (0.5 * gap), n: up, gap, feature });
                 }
             }
         }
+        peaks.keep(out);
+    }
+}
+
+/// Nodes that may touch one face and are looked at, before `keep` chooses.
+pub const PEAKS: usize = 32;
+
+/// Nodes of the ground that may touch a face, the lowest ones if there are too many.
+struct Peaks {
+    spots: [Hit; PEAKS],
+    count: usize,
+}
+
+impl Peaks {
+    fn new() -> Self {
+        Peaks { spots: [Hit { p: V3::ZERO, n: V3::Z, gap: 0.0, feature: 0 }; PEAKS], count: 0 }
+    }
+
+    fn add(&mut self, hit: Hit) {
+        if self.count < self.spots.len() {
+            self.spots[self.count] = hit;
+            self.count += 1;
+            return;
+        }
+        let mut worst = 0;
+        for i in 1..self.count {
+            if self.spots[i].gap > self.spots[worst].gap {
+                worst = i;
+            }
+        }
+        if hit.gap < self.spots[worst].gap {
+            self.spots[worst] = hit;
+        }
+    }
+
+    fn keep(&self, out: &mut Vec<Hit>) {
+        keep(&self.spots[..self.count], out);
     }
 }
 

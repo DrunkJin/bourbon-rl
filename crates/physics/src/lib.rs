@@ -12,6 +12,7 @@ pub mod terrain;
 mod tree;
 
 pub use convex::KEPT;
+pub use terrain::PEAKS;
 pub use hull::Hull;
 pub use lanes::WIDTH;
 pub use math::*;

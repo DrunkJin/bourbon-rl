@@ -213,6 +213,42 @@ fn nearly_round_stones_come_to_rest() {
 }
 
 #[test]
+fn a_long_plank_lies_still() {
+    for half in [v3(0.5, 0.025, 0.01), v3(0.1, 0.025, 0.015), v3(0.3, 0.05, 0.05)] {
+        let mut m = Model::new();
+        m.dt = 0.004;
+        m.ground();
+        let b = m.body(WORLD, v3(0.0, 0.0, half.z + 0.02));
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::hull(&corners(half), 64, 1.0).unwrap());
+        let mut s = settle(m, 2.0);
+        for _ in 0..250 {
+            s.step();
+            assert!(s.v.iter().all(|v| v.abs() < 1e-6), "{half:?}: {:?}", s.v);
+        }
+    }
+}
+
+#[test]
+fn boxes_come_to_rest_on_uneven_ground() {
+    // A wide box touches more nodes of the finer ground than are kept.
+    let mut r = Random(5);
+    for (cell, high) in [(0.2, 0.03), (0.05, 0.01)] {
+        let heights: Vec<f32> = (0..80 * 80).map(|_| (0.5 * high * r.next()) as f32).collect();
+        for case in 0..40 {
+            let mut m = Model::new();
+            let side = -40.0 * cell;
+            m.add_terrain(Arc::new(Terrain::new(80, 80, cell, (side, side), heights.clone())));
+            let b = m.body(WORLD, v3(r.next(), r.next(), 0.2));
+            m.joint(b, Joint::free());
+            m.geom(b, Geom::new(Shape::Box { half: v3(0.3, 0.2, 0.1) }, 5.0));
+            let speed = settle(m, 8.0).v.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            assert!(speed < 0.02, "cell {cell}, case {case}: still moving, {speed}");
+        }
+    }
+}
+
+#[test]
 fn hulls_come_to_rest_on_the_ground_and_on_terrain() {
     let mut r = Random(31);
     let heights: Vec<f32> = (0..40 * 40).map(|i| 0.03 * ((i % 40) as f32 * 0.9).sin()).collect();
