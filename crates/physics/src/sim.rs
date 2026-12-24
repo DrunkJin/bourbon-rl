@@ -122,7 +122,7 @@ pub struct Sim {
     anchor: (usize, V3),
     /// Impulses of the last step on each joint: dry friction, lower limit, upper limit.
     joint_impulse: Vec<[f64; 3]>,
-    /// Steps since the last one whose impulses had to be solved for.
+    /// Steps since the last one whose impulses had to be solved for: the errors of these are still in `v`.
     quiet: u32,
     /// Velocities as the solver sees them, see `solve_constraints`. Then their conjugate search
     /// direction, and before the current sweep.
@@ -288,9 +288,10 @@ struct Block {
 }
 
 impl Block {
-    fn new(touch: u32, packed: &[[f64; 4]], dofs: &[u32]) -> Block {
+    fn new(touch: u32, packed: &[[f64; 4]], dofs: &[u32], tree: &[u32]) -> Block {
         let mut b = Block { rows: [[[[0.0; 2]; 3]; 3]; 2], at: [0; 2], bodies: 0, touch };
-        let loose = |d: &[u32]| d.iter().zip(d[0]..).all(|(a, b)| *a == b);
+        // Six coordinates in a row, of one tree: then they stay in a row in any order of the trees.
+        let loose = |d: &[u32]| d.iter().zip(d[0]..).all(|(a, b)| *a == b) && tree[d[0] as usize] == tree[d[5] as usize];
         if !matches!(dofs.len(), 6 | 12) || !dofs.chunks_exact(6).all(loose) {
             return b;
         }
@@ -624,6 +625,8 @@ impl Sim {
             self.look_around();
             self.detect();
             if self.contacts.is_empty() && !self.near_limit() {
+                self.joint_impulse.fill([0.0; 3]);
+                self.quiet = 0;
                 self.step_rk4();
                 return;
             }
@@ -1066,16 +1069,20 @@ impl Sim {
             }
         }
         let by_influence = self.count_influence();
-        let quiet = self.quiet;
-        self.quiet += 1;
-        self.solve(by_influence);
+        let quiet = std::mem::take(&mut self.quiet);
+        let first = self.solve(by_influence);
+        if first <= 1.0 {
+            self.quiet = quiet.saturating_add(1);
+        }
         // Small errors may stay, and add up in the velocities until they are worth solving for. That step
         // finds impulses that also stop what the quiet steps before it left behind. All of them had the
         // same error, if the load is steady: so only its share of the change is one of the load, and the
         // next step starts from there. Starting from all of it would make the same error again, the other
         // way round, and nothing at rest would ever be left alone.
-        let share = if self.quiet == 0 { quiet } else { 0 };
-        let start = |old: f64, new: f64| if share == 0 { new } else { old + (new - old) / (share + 1) as f64 };
+        // Errors that were below the tolerance one step ago are at most twice that now. Anything larger is
+        // a new load.
+        let share = if first > 1.0 && first <= 2.0 { quiet } else { 0 };
+        let start = |old: f64, new: f64| if share == 0 { new } else { old + (new - old) / (share as f64 + 1.0) };
         for (c, t) in self.contacts.iter_mut().zip(&self.touches) {
             let old = std::mem::replace(&mut c.impulse, [t.lambda[0], t.lambda[1], t.lambda[2]]);
             c.start = std::array::from_fn(|k| start(old[k], c.impulse[k]));
@@ -1212,14 +1219,15 @@ impl Sim {
         self.shift = shift;
     }
 
-    /// Find the impulses, and the velocities `w` they lead to.
-    fn solve(&mut self, by_influence: bool) {
+    /// Find the impulses, and the velocities `w` they lead to. Returns the largest change of a speed in the
+    /// first sweep, in units of the tolerance: up to 1 nothing else was done.
+    fn solve(&mut self, by_influence: bool) -> f64 {
         if !by_influence {
             return self.iterate(false);
         }
         // The solver only looks at speeds of constraints. Put them where it keeps velocities.
         std::mem::swap(&mut self.w, &mut self.speeds);
-        self.iterate(true);
+        let first = self.iterate(true);
         std::mem::swap(&mut self.w, &mut self.speeds);
         self.w.copy_from_slice(&self.tree.free_w);
         for t in &self.touches {
@@ -1232,12 +1240,13 @@ impl Sim {
                 r.push(r.lambda, &self.column, &self.column_dof, &mut self.w);
             }
         }
+        first
     }
 
     /// Projected Gauss-Seidel sweeps, accelerated by a nonlinear conjugate gradient step
     /// between them (Silcowitz et al. 2010). Plain sweeps need far more iterations to carry
     /// weight through tall stacks or large mass ratios.
-    fn iterate(&mut self, by_influence: bool) {
+    fn iterate(&mut self, by_influence: bool) -> f64 {
         let model = self.shared_model();
         let sweeps = model.solver_iterations;
         let mut last_energy = f64::INFINITY;
@@ -1245,6 +1254,7 @@ impl Sim {
         self.search_w.clear();
         self.search_w.resize(self.w.len(), 0.0);
         self.start_w.clone_from(&self.w);
+        let mut first = 0.0;
         let mut last_newton = f64::INFINITY;
         let mut stuck = 0;
         let mut refused = 0;
@@ -1265,6 +1275,9 @@ impl Sim {
                 false if k > 0 => self.sweep_blocks(),
                 false => self.sweep(),
             };
+            if k == 0 {
+                first = change / tolerance;
+            }
             if let Some(before) = jumped.take() {
                 // A jump supposed that no contact changes its state. Where that is far off, it may
                 // land anywhere: go back unless the error fell.
@@ -1283,9 +1296,6 @@ impl Sim {
             stuck = if (energy - last_energy).abs() < 1e-9 * energy { stuck + 1 } else { 0 };
             // The last operation must be a sweep, which leaves every impulse in its cone.
             if change <= tolerance || k + 1 == sweeps || stuck == 3 {
-                if k > 0 || change > tolerance {
-                    self.quiet = 0;
-                }
                 if last_newton.is_finite() && due != usize::MAX && change <= tolerance {
                     self.newton.failed = 0;
                 }
@@ -1361,6 +1371,7 @@ impl Sim {
                 *old = *v;
             }
         }
+        first
     }
 
     /// How many sweeps take about as long as one Newton step. Also finds the shape of its matrix.
@@ -1388,7 +1399,12 @@ impl Sim {
         w.order.reset(&self.model);
         let mut solve = fill(&w.order.place);
         if solve > ORDER_PAYS * build && w.order.arrange(&self.model, spans) {
-            solve = fill(&w.order.place);
+            let other = fill(&w.order.place);
+            if other >= solve {
+                w.order.reset(&self.model);
+                fill(&w.order.place);
+            }
+            solve = solve.min(other);
         }
         // Measured on an M1, in nanoseconds. Contacts that wait for each other make sweeps slower. Only the
         // ratio counts, and it has to be the same on all computers: so nothing is timed here.
@@ -1905,7 +1921,7 @@ impl Sim {
         self.blocks.clear();
         self.blocks.extend(self.levels.iter().map(|&(_, i)| {
             let t = &self.touches[i as usize];
-            Block::new(i, &self.packed[t.at..t.at + t.len], &self.packed_dof[t.at..t.at + t.len])
+            Block::new(i, &self.packed[t.at..t.at + t.len], &self.packed_dof[t.at..t.at + t.len], &self.model.dof_tree)
         }));
     }
 
@@ -2426,6 +2442,68 @@ mod tests {
         }
         assert!((s.pose[base].q.rotate(V3::X) - v3(4.5f64.cos(), 4.5f64.sin(), 0.0)).norm() < 1e-6);
         *s.q.last().unwrap()
+    }
+
+    /// What was learned from quiet steps says nothing about a load that is new.
+    #[test]
+    fn a_new_load_after_a_long_rest_is_taken_whole() {
+        let mut m = Model::new();
+        (m.dt, m.gravity, m.solver_iterations) = (0.004, V3::ZERO, 1);
+        let mut at = WORLD;
+        for i in 0..2 {
+            at = m.body(at, v3(0.0, 0.0, i as f64));
+            let mut j = Joint::slide(V3::X);
+            j.friction = 10.0;
+            m.joint(at, j);
+            m.geom(at, Geom::new(Shape::Sphere { r: 0.1 }, 1.0));
+        }
+        let m = Arc::new(m.finalize());
+        let after = |rest: usize| {
+            let mut s = Sim::new(m.clone());
+            for _ in 0..rest {
+                s.step();
+            }
+            s.qfrc.copy_from_slice(&[-2.0, -1.0]);
+            for _ in 0..3 {
+                s.step();
+            }
+            s.v.clone()
+        };
+        assert!(after(0)[0] != 0.0, "one sweep should not be enough here");
+        assert_eq!(after(0), after(500));
+    }
+
+    #[test]
+    fn six_coordinates_of_two_trees_are_no_block() {
+        // Two sliding boxes that touch, and a long chain that makes another order of the coordinates pay.
+        let mut m = Model::new();
+        (m.dt, m.gravity) = (0.004, v3(0.0, 0.0, -9.81));
+        m.ground();
+        let slide = |m: &mut Model, b| {
+            for axis in [V3::X, V3::Y, V3::Z] {
+                m.joint(b, Joint::slide(axis));
+            }
+        };
+        for i in 0..2 {
+            let b = m.body(WORLD, v3(0.0, 0.0, 0.099 + 0.199 * i as f64));
+            slide(&mut m, b);
+            m.geom(b, Geom::new(Shape::Box { half: v3(0.1, 0.1, 0.1) }, 1.0));
+        }
+        let mut at = WORLD;
+        for i in 0..60 {
+            at = m.body(at, if i == 0 { v3(5.0, 0.0, 5.0) } else { v3(0.05, 0.0, 0.0) });
+            let mut j = Joint::hinge(V3::Y);
+            j.friction = 0.01;
+            m.joint(at, j);
+            let mut g = Geom::new(Shape::Sphere { r: 0.01 }, 0.1);
+            g.friction = 0.0;
+            m.geom(at, g);
+        }
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        for _ in 0..300 {
+            s.step();
+        }
+        assert!(s.is_finite() && s.pose[2].p.z > 0.29, "{:?}", s.pose[2].p);
     }
 
     /// Small errors may stay for some time. But solving for them must not be the cause of the next ones.
