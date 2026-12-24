@@ -28,6 +28,8 @@ pub const PUSH_LEAST: f64 = SLOP / 100.0;
 /// Contacts are solved once a pass changes no contact speed by more than this part of what gravity
 /// adds in a step.
 const SOLVED: f64 = 1e-5;
+/// So many times that change of speed is still too small to matter where bodies hit each other.
+const SMALL: f64 = 100.0;
 /// Gaps that stay open, as a multiple of the distance that the largest accepted error moves a body in
 /// one time step.
 const REST_GAP: f64 = 100.0;
@@ -1304,13 +1306,19 @@ impl Sim {
     /// weight through tall stacks or large mass ratios.
     fn iterate(&mut self, by_influence: bool) -> f64 {
         let model = self.shared_model();
-        let sweeps = model.solver_iterations;
+        // More sweeps than this seldom help stacks: they need Newton steps.
+        let faces = !by_influence && self.rests_on_faces();
+        let sweeps = if faces { model.solver_iterations.div_ceil(2) } else { model.solver_iterations };
         let mut last_energy = f64::INFINITY;
         let tolerance = SOLVED * (model.gravity.norm() * model.dt).max(1e-3);
         self.search_w.clear();
         self.search_w.resize(self.w.len(), 0.0);
         self.start_w.clone_from(&self.w);
         let mut first = 0.0;
+        // Bodies that hit each other in a heap need not come out as exact as bodies at rest: a hundredth of
+        // the first change will do, and at most 40 um/s for 4 ms steps on earth. The time is better spent on
+        // the few time steps that are far from solved.
+        let mut goal = tolerance;
         let mut last_newton = f64::INFINITY;
         let mut stuck = 0;
         // Energies of the last sweeps.
@@ -1320,7 +1328,6 @@ impl Sim {
         // Error before the last jump, until the next sweep judges it.
         let mut jumped = None;
         // Number of sweeps at which Newton steps are worth a try.
-        let faces = !by_influence && self.rests_on_faces();
         let mut due = match () {
             _ if by_influence => usize::MAX,
             _ if faces => SWEEPS - 1,
@@ -1341,6 +1348,9 @@ impl Sim {
             };
             if k == 0 {
                 first = change / tolerance;
+                if !by_influence && !faces {
+                    goal = (0.01 * change).clamp(tolerance, SMALL * tolerance);
+                }
             }
             if let Some(before) = jumped.take() {
                 // A jump supposed that no contact changes its state. Where that is far off, it may
@@ -1361,9 +1371,10 @@ impl Sim {
             // Where many contacts hold a body with speeds that differ by less than anyone can see, they shift
             // their load among each other by the same little amount in each sweep. More sweeps gain nothing.
             let before = std::mem::replace(&mut past[k % 8], energy);
-            let idle = change <= 100.0 * tolerance && energy > 0.7 * before;
+            let idle = change <= SMALL * tolerance && energy > 0.7 * before;
             // The last operation must be a sweep, which leaves every impulse in its cone.
-            if change <= tolerance || k + 1 == sweeps || stuck == 3 || idle {
+            let enough = change <= if k < past.len() { tolerance } else { goal };
+            if enough || k + 1 == sweeps || stuck == 3 || idle {
                 if last_newton.is_finite() && due != usize::MAX && change <= tolerance {
                     self.newton.failed = 0;
                 }

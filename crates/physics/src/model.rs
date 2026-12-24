@@ -262,6 +262,7 @@ pub struct Model {
     pub dt: f64,
     pub gravity: V3,
     pub integrator: Integrator,
+    /// At most so many sweeps over all contacts in a time step. Stacks of faces, and graphics chips, take half.
     pub solver_iterations: usize,
     /// Allow contacts between bodies of the same kinematic tree.
     pub self_collision: bool,
@@ -318,7 +319,7 @@ impl Model {
             dt: 0.002,
             gravity: v3(0.0, 0.0, -9.81),
             integrator: Integrator::default(),
-            solver_iterations: 50,
+            solver_iterations: 100,
             self_collision: false,
             bodies: vec![Body {
                 parent: 0,
