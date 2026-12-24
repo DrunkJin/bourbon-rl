@@ -49,23 +49,23 @@ MuJoCo strict friction       6.19e-04     7.43e-04     1.87e-03     5.99e-03
 
 stack: Ten 20 cm boxes stand for 20 s: largest distance from the exact position (m).
 time step                        1 ms         2 ms         4 ms         8 ms
-bourbon                      8.35e-09     4.14e-08     3.45e-07     7.84e-06
-bourbon rk4                  8.34e-09     4.10e-08     3.41e-07     8.75e-06
+bourbon                      8.35e-09     4.14e-08     3.45e-07     2.05e-05
+bourbon rk4                  8.34e-09     4.10e-08     3.41e-07     4.81e-06
 MuJoCo default               6.10e-03     6.10e-03     6.10e-03     6.10e-03
 MuJoCo strict friction       6.10e-03     6.10e-03     6.10e-03     6.10e-03
 
 heavy: A 100 kg box stands on a 1 kg box for 5 s: largest distance from the exact position (m).
 time step                        1 ms         2 ms         4 ms         8 ms
-bourbon                      7.17e-13     2.82e-12     1.88e-11     3.72e-07
-bourbon rk4                  7.17e-13     2.82e-12     1.82e-11     3.87e-07
+bourbon                      7.17e-13     2.82e-12     1.88e-11     3.88e-07
+bourbon rk4                  7.17e-13     2.82e-12     1.82e-11     2.59e-08
 MuJoCo default               9.91e-03     9.91e-03     9.91e-03     9.91e-03
 MuJoCo strict friction       9.91e-03     9.91e-03     9.91e-03     9.91e-03
 
 speed: steps per second of the ten-box stack, one thread
-bourbon                         96803
-bourbon rk4                     78908
-MuJoCo default                  89403
-MuJoCo strict friction          25601
+bourbon                         99548
+bourbon rk4                     78257
+MuJoCo default                  87541
+MuJoCo strict friction          25587
 ```
 
 ## 계산 방법
