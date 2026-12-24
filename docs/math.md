@@ -54,3 +54,79 @@ is below 4e-17, less than the last bit. A subtraction replaces a square root and
 Row `k` of `L` belongs to the path from the root to `k`. The path of any ancestor is the beginning
 of that same path. So with rows stored without their zeros, "row of the ancestor minus `a` times
 row `k`" needs no lookup of indices, it is `x[0..n] -= a y[0..n]`.
+
+## 5. Sweep on the speeds of the contacts, not on the velocities
+
+**Known** (the Delassus operator; any dual solver that forms `A`).
+
+A sweep needs only the speed of each contact, `u = Y w`. An impulse `λᵢ` changes all of them by
+column `i` of `A = Y Yᵀ`. For up to 48 rows, forming `A` once and sweeping on `u` costs less than
+gathering and scattering velocities: the numbers lie next to each other, and a contact whose impulse
+does not change costs three subtractions. In the end `w` follows from the sum of the impulses, once.
+
+## 6. Leap when the contacts have made up their minds
+
+**The parts are known, the rule when to use them is our own.** Newton's method on contact
+conditions goes back to Alart and Curnier (1991); mixing it with sweeps is common too.
+
+Sweeps find out quickly *what* each contact does (open, stick, or slide) and slowly *how hard* it
+pushes. Newton steps are the reverse: exact if the states are right, wild if they are not. So:
+
+1. Sweep, and write down the states as two bits per contact, all in one 128-bit number.
+2. When two sweeps in a row give the same number, solve the linear equations that belong to these
+   states: rows of `A` for what holds, and for a sliding contact the derivative of
+   `λₜ = μ λₙ z/|z|`, `z = λₜ + k (target - u)`, including its share `μ z/|z|` of the normal impulse.
+3. Sweep once more. The energy of a sweep, `Σ Aᵢᵢ Δλᵢ²`, comes for free and measures the error. If it
+   did not fall, take the impulses from before the leap back.
+
+Without the third rule one of 64 walkers flew apart. With it, all test scenes stay finite.
+
+| sweeps per step | before | after |
+|---|---|---|
+| dog with 12 joints | 17.1 | 4.3 |
+| built-in four-legged robot | 10.3 | 4.1 |
+
+The median error after one step fell from 4e-6 to 3e-10 m/s for the four-legged robot. Contact
+problems with friction can have several solutions. In about 2 % of the states of the dog on its
+wildest way, the leap ends at another one than sweeps alone.
+
+## 7. Friction needs one scale for both tangents
+
+**Known** as the condition for the projection to agree with Coulomb's law; it was a mistake of ours.
+
+Each tangent used to take its own step size `1/Aᵢᵢ` before the pair was cut to the friction cone. At
+the fixed point of such a projection, friction points against `(u₁/A₁₁, u₂/A₂₂)`, not against the
+velocity, so it depended on where the tangents happened to point. With one size for both, the
+smaller of the two, the direction is right.
+
+## 8. Large piles: hard springs, then the best mix with what was there
+
+**The method is known** (augmented Lagrangian with Newton steps and a line search). **The last step
+is our own.**
+
+A load on ten boxes passes from contact to contact, one per sweep. For many contacts we let a spring
+`k` hold each one at its target speed, on top of its present impulse, and minimize the convex energy
+of all springs over the velocities. The matrix `I + Yᵀ K Y` is factored within its envelope.
+
+With springs a million times harder than one body needs, an error of 1e-9 in a speed is an error of
+1e-3 in an impulse, and towers exploded. But friction cones are convex, so every mix
+`λ + s (λ' - λ)`, `0 ≤ s ≤ 1`, of the old and new impulses is allowed too. The energy that the
+impulses minimize is a parabola in `s`,
+
+    E(s) = E(0) + s (w·Δw - Δλ·target) + ½ s² |Δw|²
+
+so the best `s` is one division. The step can then never make the energy worse. Ten boxes on each
+other: 3.4 times faster than in 0.1.4, with an error of 1e-9 instead of 1e-3 m/s.
+
+What did not work: these steps for a heap of twenty bodies whose contacts change all the time. They
+now have a budget of sweeps, and rest for up to 32 time steps when they do not help.
+
+## 9. Four worlds at a time, with the same bits
+
+**Our own arrangement of known parts.**
+
+The part of a step that goes the same way in each world (poses, masses, their factors) is written
+once, for a type of number that is either one or four of them. Every operation on it is rounded as
+prescribed by IEEE 754, including sine and cosine, which are our own polynomials. So a world gives
+the same bits alone or in a group, and tests compare them. Contacts differ from world to world and
+are solved one world at a time.

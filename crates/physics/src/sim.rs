@@ -1144,7 +1144,13 @@ impl Sim {
         self.w.copy_from_slice(&self.free_w);
         let mut slope = 0.0;
         for (t, (v, _)) in self.touches.iter_mut().zip(&self.newton.speed) {
-            let new = Spring::new(t, *v, false).force;
+            let mut new = Spring::new(t, *v, false).force;
+            // Its friction was limited by the old normal impulse. Only within the cone of the new one
+            // is every mix of the two allowed.
+            let (size, max) = ((new[1] * new[1] + new[2] * new[2]).sqrt(), t.friction * new[0]);
+            if size > max {
+                (new[1], new[2]) = (new[1] * (max / size), new[2] * (max / size));
+            }
             t.step = std::array::from_fn(|k| new[k] - t.lambda[k]);
             slope -= t.step[0] * t.target[0] + t.step[1] * t.target[1] + t.step[2] * t.target[2];
             t.lambda = new;
