@@ -25,6 +25,8 @@ const MAX_PUSH: f64 = 1.0;
 const SOLVED: f64 = 1e-5;
 /// Passes over the contacts before Newton steps take over.
 const SWEEPS: usize = 3;
+/// Most constraints for which it pays to work out how each acts on all others.
+const MOST_INFLUENCE: usize = 48;
 /// How hard contacts push back in Newton steps, relative to what stops one body.
 const STIFF: f64 = 1e3;
 /// Contacts are created slightly before touching.
@@ -86,6 +88,12 @@ pub struct Sim {
     free_w: Vec<f64>,
     search_w: Vec<f64>,
     start_w: Vec<f64>,
+    /// How fast each constraint moves: joint limits and dry friction, then three numbers for each
+    /// contact. `influence` says how an impulse on one changes the speeds of all, one after the
+    /// other, see `count_influence`.
+    speeds: Vec<f64>,
+    influence: Vec<f64>,
+    dense_touch: Vec<[f64; 4]>,
     newton: Newton,
     /// `q` and `v` of the last `forward`, and whether anything else changed since.
     seen: (Vec<f64>, Vec<f64>),
@@ -131,6 +139,35 @@ fn madd(a: f64, b: f64, c: f64) -> f64 {
 }
 
 impl Touch {
+    /// Set the impulses that are right at this speed, as if the contact were alone. Returns what
+    /// was added to the old ones.
+    #[inline(always)]
+    fn update(&mut self, speed: [f64; 4]) -> [f64; 4] {
+        let normal = (self.lambda[0] + (self.target[0] - speed[0]) * self.inv_diag[0]).max(0.0);
+        let dn = normal - self.lambda[0];
+        // Friction: solve both tangents, then project onto the cone.
+        let mut t1 = self.lambda[1] + (self.target[1] - speed[1] - self.cross[0] * dn) * self.inv_diag[1];
+        let mut t2 = self.lambda[2] + (self.target[2] - speed[2] - self.cross[1] * dn) * self.inv_diag[2];
+        let (square, max) = (t1 * t1 + t2 * t2, self.friction * normal);
+        if square > max * max {
+            let s = max / square.sqrt();
+            t1 *= s;
+            t2 *= s;
+        }
+        self.step = [dn, t1 - self.lambda[1], t2 - self.lambda[2], 0.0];
+        self.lambda = [normal, t1, t2, 0.0];
+        self.step
+    }
+    /// Add the energy that the change `d` of the impulses moved, and note the largest change of a
+    /// speed (m/s).
+    #[inline(always)]
+    fn count(&self, d: [f64; 4], energy: &mut f64, change: &mut f64) {
+        for k in 0..3 {
+            let speed = d[k] * self.diag[k];
+            *energy += d[k] * speed;
+            *change = change.max(speed.abs());
+        }
+    }
     /// Velocity along the normal and the tangents.
     #[inline(always)]
     fn velocity(&self, packed: &[[f64; 4]], dofs: &[u32], w: &[f64]) -> [f64; 4] {
@@ -234,6 +271,9 @@ impl Sim {
             free_w: vec![0.0; nv],
             search_w: vec![0.0; nv],
             start_w: vec![0.0; nv],
+            speeds: vec![],
+            influence: vec![],
+            dense_touch: vec![],
             newton: Newton::default(),
             seen: (vec![], vec![]),
             stale: true,
@@ -773,7 +813,25 @@ impl Sim {
                 r.push(r.lambda, &self.column, &self.column_dof, &mut self.w);
             }
         }
-        self.iterate();
+        if self.count_influence() {
+            // The solver only looks at speeds of constraints. Put them where it keeps velocities.
+            std::mem::swap(&mut self.w, &mut self.speeds);
+            self.iterate(true);
+            std::mem::swap(&mut self.w, &mut self.speeds);
+            self.w.copy_from_slice(&self.free_w);
+            for t in &self.touches {
+                if t.lambda[0] != 0.0 {
+                    t.push(t.lambda, &self.packed, &self.packed_dof, &mut self.w);
+                }
+            }
+            for r in &self.limits {
+                if r.lambda != 0.0 {
+                    r.push(r.lambda, &self.column, &self.column_dof, &mut self.w);
+                }
+            }
+        } else {
+            self.iterate(false);
+        }
         for (c, t) in self.contacts.iter_mut().zip(&self.touches) {
             c.impulse = [t.lambda[0], t.lambda[1], t.lambda[2]];
         }
@@ -793,12 +851,13 @@ impl Sim {
     /// Projected Gauss-Seidel sweeps, accelerated by a nonlinear conjugate gradient step
     /// between them (Silcowitz et al. 2010). Plain sweeps need far more iterations to carry
     /// weight through tall stacks or large mass ratios.
-    fn iterate(&mut self) {
+    fn iterate(&mut self, by_influence: bool) {
         let model = self.shared_model();
         let mut last_energy = f64::INFINITY;
         let tolerance = SOLVED * (model.gravity.norm() * model.dt).max(1e-3);
-        self.search_w.fill(0.0);
-        self.start_w.copy_from_slice(&self.w);
+        self.search_w.clear();
+        self.search_w.resize(self.w.len(), 0.0);
+        self.start_w.clone_from(&self.w);
         let mut last_newton = f64::INFINITY;
         let mut helped = false;
         let mut stuck = 0;
@@ -806,7 +865,7 @@ impl Sim {
         let mut due = if self.newton.useful && self.newton.rest == 0 { SWEEPS } else { usize::MAX };
         self.newton.rest = self.newton.rest.saturating_sub(1);
         for k in 0..model.solver_iterations {
-            let (energy, change) = self.sweep();
+            let (energy, change) = if by_influence { self.sweep_influence() } else { self.sweep() };
             // Nothing will come of constraints that contradict each other, like a body stuck in a gap
             // that is too small: each sweep pushes as hard as the one before.
             stuck = if (energy - last_energy).abs() < 1e-9 * energy { stuck + 1 } else { 0 };
@@ -1011,6 +1070,114 @@ impl Sim {
         part
     }
 
+    /// For few constraints, find out how an impulse on each changes the speeds of all. Sweeps then
+    /// need no sums over coordinates to know a speed, and they add numbers that lie side by side.
+    /// Returns false if that is not worth it.
+    fn count_influence(&mut self) -> bool {
+        let first = self.limits.len();
+        let size = (first + 3 * self.touches.len()).next_multiple_of(4);
+        if self.newton.useful || size > MOST_INFLUENCE {
+            return false;
+        }
+        self.speeds.clear();
+        self.speeds.resize(size, 0.0);
+        self.influence.clear();
+        self.influence.resize(size * size, 0.0);
+        let (packed, dofs) = (&self.packed, &self.packed_dof);
+        let (column, column_dof) = (&self.column, &self.column_dof);
+        for (r, u) in self.limits.iter().zip(&mut self.speeds) {
+            *u = r.velocity(column, column_dof, &self.w);
+        }
+        for (t, u) in self.touches.iter().zip(self.speeds[first..].chunks_exact_mut(3)) {
+            u.copy_from_slice(&t.velocity(packed, dofs, &self.w)[..3]);
+        }
+        // Constraint `i` on all from itself on, and the same numbers the other way around.
+        let a = &mut self.influence;
+        let mut own = std::mem::take(&mut self.search_w);
+        own.clear();
+        own.resize(self.free_w.len(), 0.0);
+        for (i, r) in self.limits.iter().enumerate() {
+            r.push(1.0, column, column_dof, &mut own);
+            for (j, q) in self.limits.iter().enumerate().skip(i) {
+                let x = q.velocity(column, column_dof, &own);
+                (a[i * size + j], a[j * size + i]) = (x, x);
+            }
+            for (j, t) in self.touches.iter().enumerate() {
+                let x = t.velocity(packed, dofs, &own);
+                for (k, x) in x[..3].iter().enumerate() {
+                    let j = first + 3 * j + k;
+                    (a[i * size + j], a[j * size + i]) = (*x, *x);
+                }
+            }
+            for &d in &column_dof[r.at..r.at + r.len] {
+                own[d as usize] = 0.0;
+            }
+        }
+        self.search_w = own;
+        let own = &mut self.dense_touch;
+        own.clear();
+        own.resize(self.free_w.len(), [0.0; 4]);
+        for (i, t) in self.touches.iter().enumerate() {
+            let range = t.at..t.at + t.len;
+            for (p, &d) in packed[range.clone()].iter().zip(&dofs[range.clone()]) {
+                own[d as usize] = *p;
+            }
+            for (j, q) in self.touches.iter().enumerate().skip(i) {
+                let mut x = [[0.0; 4]; 3];
+                let other = q.at..q.at + q.len;
+                for (p, &d) in packed[other.clone()].iter().zip(&dofs[other]) {
+                    let own = &own[d as usize];
+                    for (x, own) in x.iter_mut().zip(own) {
+                        for k in 0..4 {
+                            x[k] = madd(*own, p[k], x[k]);
+                        }
+                    }
+                }
+                for (m, x) in x.iter().enumerate() {
+                    for (k, x) in x[..3].iter().enumerate() {
+                        let (m, k) = (first + 3 * i + m, first + 3 * j + k);
+                        (a[m * size + k], a[k * size + m]) = (*x, *x);
+                    }
+                }
+            }
+            for &d in &dofs[range] {
+                own[d as usize] = [0.0; 4];
+            }
+        }
+        true
+    }
+
+    /// `sweep` on speeds of constraints instead of velocities.
+    fn sweep_influence(&mut self) -> (f64, f64) {
+        let (mut energy, mut change) = (0.0, 0.0f64);
+        let speeds = &mut self.w[..];
+        let size = speeds.len();
+        let first = self.limits.len();
+        for (i, r) in self.limits.iter_mut().enumerate() {
+            let old = r.lambda;
+            r.lambda = r.clip(old + (r.target - speeds[i]) * r.inv_diag);
+            r.step = r.lambda - old;
+            if r.step != 0.0 {
+                axpy(r.step, &self.influence[i * size..(i + 1) * size], speeds);
+                energy += r.step * r.step * r.diag;
+                change = change.max((r.step * r.diag).abs());
+            }
+        }
+        for (i, t) in self.touches.iter_mut().enumerate() {
+            let at = first + 3 * i;
+            let d = t.update([speeds[at], speeds[at + 1], speeds[at + 2], 0.0]);
+            if d != [0.0; 4] {
+                let (a, rest) = self.influence[at * size..(at + 3) * size].split_at(size);
+                let (b, c) = rest.split_at(size);
+                for (((u, a), b), c) in speeds.iter_mut().zip(a).zip(b).zip(c) {
+                    *u = madd(*a, d[0], madd(*b, d[1], madd(*c, d[2], *u)));
+                }
+                t.count(d, &mut energy, &mut change);
+            }
+        }
+        (energy, change)
+    }
+
     /// One Gauss-Seidel pass: joint limits and dry friction, then each contact with its friction
     /// cone. Returns the energy it moved, and the largest change of a velocity (m/s).
     fn sweep(&mut self) -> (f64, f64) {
@@ -1026,27 +1193,10 @@ impl Sim {
         }
         for t in &mut self.touches {
             let speed = t.velocity(&self.packed, &self.packed_dof, &self.w);
-            let normal = (t.lambda[0] + (t.target[0] - speed[0]) * t.inv_diag[0]).max(0.0);
-            let dn = normal - t.lambda[0];
-            // Friction: solve both tangents, then project onto the cone.
-            let mut t1 = t.lambda[1] + (t.target[1] - speed[1] - t.cross[0] * dn) * t.inv_diag[1];
-            let mut t2 = t.lambda[2] + (t.target[2] - speed[2] - t.cross[1] * dn) * t.inv_diag[2];
-            let (square, max) = (t1 * t1 + t2 * t2, t.friction * normal);
-            if square > max * max {
-                let s = max / square.sqrt();
-                t1 *= s;
-                t2 *= s;
-            }
-            let d = [dn, t1 - t.lambda[1], t2 - t.lambda[2], 0.0];
-            t.lambda = [normal, t1, t2, 0.0];
-            t.step = d;
+            let d = t.update(speed);
             if d != [0.0; 4] {
                 t.push(d, &self.packed, &self.packed_dof, &mut self.w);
-                for k in 0..3 {
-                    let speed = d[k] * t.diag[k];
-                    energy += d[k] * speed;
-                    change = change.max(speed.abs());
-                }
+                t.count(d, &mut energy, &mut change);
             }
         }
         (energy, change)

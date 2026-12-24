@@ -40,15 +40,59 @@ pub trait Real:
     fn map(self, f: impl Fn(f64) -> f64) -> Self {
         Self::from_lanes(|i| f(self.lane(i)))
     }
+    /// `turns` holds k + 1.5 * 2^52. Sine and cosine of an angle from those of the angle minus k
+    /// quarter turns.
+    fn turn_back(turns: Self, sin: Self, cos: Self) -> (Self, Self);
+
+    /// Sine and cosine, wrong by one unit in the last place at most, or little more. The same bits
+    /// on every system, unlike those of system libraries.
     #[inline(always)]
     fn sin_cos(self) -> (Self, Self) {
-        let mut cos = [0.0; 8];
-        let sin = Self::from_lanes(|i| {
-            let (s, c) = self.lane(i).sin_cos();
-            cos[i] = c;
-            s
-        });
-        (sin, Self::from_lanes(|i| cos[i]))
+        const LARGE: f64 = 1e5;
+        if (self.above(Self::of(LARGE)) | Self::of(-LARGE).above(self)) != 0 {
+            // Too many turns for the short way below.
+            let mut cos = [0.0; 8];
+            let sin = Self::from_lanes(|i| {
+                let x = self.lane(i);
+                let (s, c) = if x.abs() > LARGE { x.sin_cos() } else { x.short_sin_cos() };
+                cos[i] = c;
+                s
+            });
+            return (sin, Self::from_lanes(|i| cos[i]));
+        }
+        self.short_sin_cos()
+    }
+    #[inline(always)]
+    fn short_sin_cos(self) -> (Self, Self) {
+        // Take off the nearest number of quarter turns. Pi/2 comes in parts, the first of which
+        // has so few digits that its multiples are exact.
+        const PARTS: [f64; 3] = [1.570_796_326_734_125_6, 6.077_100_506_303_966e-11, 2.022_266_248_795_950_6e-21];
+        let shift = Self::of(6_755_399_441_055_744.0);
+        let turns = self * Self::of(std::f64::consts::FRAC_2_PI) + shift;
+        let k = shift - turns;
+        let r = PARTS.iter().fold(self, |r, p| r + k * Self::of(*p));
+        // Polynomials of fdlibm for angles up to pi/4.
+        let z = r * r;
+        let poly = |c: [f64; 6]| c[1..].iter().fold(Self::of(c[0]), |s, c| s.madd(z, Self::of(*c)));
+        let s = poly([
+            1.589_690_995_211_550_1e-10,
+            -2.505_076_025_340_686_3e-8,
+            2.755_731_370_707_006_8e-6,
+            -1.984_126_982_985_795e-4,
+            8.333_333_333_322_49e-3,
+            -1.666_666_666_666_663_2e-1,
+        ]);
+        let c = poly([
+            -1.135_964_755_778_819_5e-11,
+            2.087_572_321_298_174_8e-9,
+            -2.755_731_435_139_066_3e-7,
+            2.480_158_728_947_673e-5,
+            -1.388_888_888_887_411e-3,
+            4.166_666_666_666_66e-2,
+        ]);
+        let (one, half) = (Self::of(1.0), Self::of(0.5) * z);
+        let w = one - half;
+        Self::turn_back(turns, r + r * z * s, w + ((one - w) - half + z * z * c))
     }
     /// 1 / sqrt(self), for numbers that are mostly 1 up to rounding.
     #[inline(always)]
@@ -98,6 +142,13 @@ impl Real for f64 {
     fn above(self, other: f64) -> u32 {
         (self > other) as u32
     }
+    #[inline(always)]
+    fn turn_back(turns: f64, sin: f64, cos: f64) -> (f64, f64) {
+        let k = turns.to_bits();
+        let (s, c) = if k & 1 == 0 { (sin, cos) } else { (cos, sin) };
+        let flip = |x: f64, k: u64| f64::from_bits(x.to_bits() ^ (k & 2) << 62);
+        (flip(s, k), flip(c, k.wrapping_add(1)))
+    }
 }
 
 /// Two numbers in a vector register.
@@ -132,6 +183,19 @@ mod pair {
         unsafe {
             let m = vcgtq_f64(a, b);
             (vgetq_lane_u64::<0>(m) & 1 | vgetq_lane_u64::<1>(m) & 2) as u32
+        }
+    }
+    #[inline(always)]
+    pub fn turn_back(turns: Pair, sin: Pair, cos: Pair) -> (Pair, Pair) {
+        unsafe {
+            let (k, one, two) = (vreinterpretq_u64_f64(turns), vdupq_n_u64(1), vdupq_n_u64(2));
+            let odd = vtstq_u64(k, one);
+            let (s, c) = (vbslq_f64(odd, cos, sin), vbslq_f64(odd, sin, cos));
+            let flip = |x, k| {
+                let sign = vshlq_n_u64::<62>(vandq_u64(k, two));
+                vreinterpretq_f64_u64(veorq_u64(vreinterpretq_u64_f64(x), sign))
+            };
+            (flip(s, k), flip(c, vaddq_u64(k, one)))
         }
     }
 }
@@ -169,6 +233,19 @@ mod pair {
     pub fn above(a: Pair, b: Pair) -> u32 {
         unsafe { _mm_movemask_pd(_mm_cmpgt_pd(a, b)) as u32 }
     }
+    #[inline(always)]
+    pub fn turn_back(turns: Pair, sin: Pair, cos: Pair) -> (Pair, Pair) {
+        unsafe {
+            let (k, one, two) = (_mm_castpd_si128(turns), _mm_set1_epi64x(1), _mm_set1_epi64x(2));
+            let odd = _mm_castsi128_pd(_mm_sub_epi64(_mm_setzero_si128(), _mm_and_si128(k, one)));
+            let pick = |a, b| _mm_or_pd(_mm_and_pd(odd, a), _mm_andnot_pd(odd, b));
+            let flip = |x, k| {
+                let sign = _mm_slli_epi64::<62>(_mm_and_si128(k, two));
+                _mm_xor_pd(x, _mm_castsi128_pd(sign))
+            };
+            (flip(pick(cos, sin), k), flip(pick(sin, cos), _mm_add_epi64(k, one)))
+        }
+    }
 }
 /// Two numbers, for processors without vector code here.
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -201,6 +278,11 @@ mod pair {
     #[inline(always)]
     pub fn above(a: Pair, b: Pair) -> u32 {
         (a[0] > b[0]) as u32 | ((a[1] > b[1]) as u32) << 1
+    }
+    #[inline(always)]
+    pub fn turn_back(turns: Pair, sin: Pair, cos: Pair) -> (Pair, Pair) {
+        let (a, b) = (f64::turn_back(turns[0], sin[0], cos[0]), f64::turn_back(turns[1], sin[1], cos[1]));
+        ([a.0, b.0], [a.1, b.1])
     }
 }
 
@@ -236,8 +318,9 @@ impl Default for Lanes {
     }
 }
 impl PartialEq for Lanes {
+    #[inline(always)]
     fn eq(&self, o: &Lanes) -> bool {
-        self.array() == o.array()
+        self.above(*o) | o.above(*self) == 0
     }
 }
 impl Add for Lanes {
@@ -309,5 +392,32 @@ impl Real for Lanes {
     #[inline(always)]
     fn above(self, other: Lanes) -> u32 {
         (0..PAIRS).fold(0, |m, i| m | pair::above(self.0[i], other.0[i]) << (2 * i))
+    }
+    #[inline(always)]
+    fn turn_back(turns: Lanes, sin: Lanes, cos: Lanes) -> (Lanes, Lanes) {
+        let x: [_; PAIRS] = std::array::from_fn(|i| pair::turn_back(turns.0[i], sin.0[i], cos.0[i]));
+        (Lanes(x.map(|x| x.0)), Lanes(x.map(|x| x.1)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sine_and_cosine_are_exact_and_the_same_in_all_lanes() {
+        let mut worst = 0.0f64;
+        for i in 0..400_000 {
+            let x = (i as f64 - 200_000.0) * if i % 2 == 0 { 1.234_567e-4 } else { 0.7 };
+            let ((s, c), (es, ec)) = (Real::sin_cos(x), x.sin_cos());
+            worst = worst.max((s - es).abs()).max((c - ec).abs());
+            let y = [x, -x, x + 1.0, 0.5 * x];
+            let (ls, lc) = Lanes::from_lanes(|i| y[i]).sin_cos();
+            for (k, y) in y.into_iter().enumerate() {
+                assert_eq!((ls.lane(k), lc.lane(k)), Real::sin_cos(y), "{y}");
+            }
+        }
+        assert!(worst < 2.5e-16, "{worst}");
+        assert!(Real::sin_cos(f64::NAN).0.is_nan());
     }
 }
