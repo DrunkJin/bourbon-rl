@@ -819,8 +819,11 @@ impl Sim {
             for (g, geom) in model.geoms.iter().enumerate() {
                 if model.geom_flight[g].is_none() && !matches!(geom.shape, Shape::Plane) {
                     let way = if self.glides(g) {
-                        let turn = self.glide[model.root_of(geom.body)].1;
-                        (self.base_velocity(geom.body, self.tree.geom_pose[g].p).norm() + turn.norm() * geom.shape.bounding_radius()) * model.dt
+                        // Along the arc, not straight to its end: a turn may take back what a glide does.
+                        let root = model.root_of(geom.body);
+                        let (linear, turn) = self.glide[root];
+                        let arm = (self.tree.geom_pose[g].p - self.tree.pose[root].p).norm() + geom.shape.bounding_radius();
+                        (linear.norm() + turn.norm() * arm) * model.dt
                     } else {
                         0.0
                     };
@@ -1393,12 +1396,14 @@ impl Sim {
         let mut touch = |t: f64| {
             hits.clear();
             collide(sa, &self.flown_pose(a, t), sb, &self.flown_pose(b, t), 0.0, &mut hits);
-            hits.iter().any(|h| h.gap < 0.0 && self.contacts[contacts.clone()].iter().any(|c| h.n.dot(c.n) > 0.5))
+            hits.retain(|h| h.gap < 0.0);
+            (!hits.is_empty(), hits.iter().any(|h| self.contacts[contacts.clone()].iter().any(|c| h.n.dot(c.n) > 0.5)))
         };
         // Most do so when the first contact closes, if nothing turned.
         let closed = self.contacts[contacts.clone()].iter().map(|c| c.gap / (-c.n.dot(v.velocity_at(c.p)) * model.dt));
         let first = closed.filter(|t| (0.0..=1.0).contains(t)).fold(1.0, f64::min);
-        let mut meet = touch((first + 1e-3).min(1.0));
+        let mut meet = touch((first + 1e-3).min(1.0)).1;
+        let mut looks = 0;
         // How far they come closer: straight on, and by turning.
         let mut t = 0.0;
         let ways = [a, b].map(|g| model.geom_flight[g].map_or(V3::ZERO, |(k, _)| self.tree.landed(model, k).way));
@@ -1406,12 +1411,21 @@ impl Sim {
         let turn = (way - ways[0].norm() - ways[1].norm()).max(0.0);
         while !meet {
             let (gap, along) = gap_between(sa, &self.flown_pose(a, t), sb, &self.flown_pose(b, t));
+            // Contacts have the last word.
             if gap < 0.0 {
-                meet = touch(t);
-                break;
+                let (hit, facing) = touch(t);
+                if hit {
+                    meet = facing;
+                    break;
+                }
             }
             if t >= 1.0 {
                 break;
+            }
+            // They pass each other so closely for so long that they count as touching.
+            looks += 1;
+            if looks == 256 {
+                meet = true;
             }
             // They cannot meet before they came as much closer along any direction as they are apart there.
             let closer = along.map_or(way, |n| (n.dot(ways[0] - ways[1]).max(0.0) + turn).max(1e-9));

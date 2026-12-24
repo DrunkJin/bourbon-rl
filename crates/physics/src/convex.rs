@@ -304,6 +304,20 @@ pub enum Axis {
 /// `hull_hull` along the axis with the largest gap, or along the `given` one. Returns the axis and its gap, if that is
 /// less than `margin`. Without `out` it finds nothing else.
 pub fn along_axis(a: &Solid, pa: &Pose, b: &Solid, pb: &Pose, margin: f64, given: Option<Axis>, out: Option<&mut Vec<Hit>>) -> Option<(f64, Axis)> {
+    // A face holds better, so edges have to be clearly farther apart.
+    along_best_axis(a, pa, b, pb, margin, given, out, 1e-3)
+}
+
+/// The axis with the largest gap of all, and that gap.
+pub fn widest_gap(a: &Solid, pa: &Pose, b: &Solid, pb: &Pose) -> Option<(f64, Axis)> {
+    along_best_axis(a, pa, b, pb, f64::INFINITY, None, None, 0.0)
+}
+
+/// `along_axis`, where faces count for more than edges by `rather`.
+#[allow(clippy::too_many_arguments)]
+fn along_best_axis(
+    a: &Solid, pa: &Pose, b: &Solid, pb: &Pose, margin: f64, given: Option<Axis>, out: Option<&mut Vec<Hit>>, rather: f64,
+) -> Option<(f64, Axis)> {
     // Everything in the frame of `a`.
     let r = pa.q.conj() * pb.q;
     let (m, back) = (r.matrix(), r.conj().matrix());
@@ -391,8 +405,7 @@ pub fn along_axis(a: &Solid, pa: &Pose, b: &Solid, pb: &Pose, margin: f64, given
             out.push(Hit { p: pa.apply(p), n: pa.q.rotate(n), gap, feature });
         }
     };
-    // A face holds better, so edges have to be clearly farther apart.
-    let by_edges = best.0 > gap + 1e-3;
+    let by_edges = best.0 > gap + rather;
     let axis = match best.2 {
         Some((i, k)) if by_edges => (best.0, Axis::Edges(i, k)),
         _ if of_a => (gap, Axis::FaceOfA(face)),

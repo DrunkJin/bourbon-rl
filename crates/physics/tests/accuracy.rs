@@ -718,6 +718,30 @@ fn rolling_cubes_hit_in_the_middle_of_a_step() {
     }
 }
 
+/// A cube far from the middle of a base that turns, and glides back so that the cube ends where it started: it goes
+/// along an arc, and hits on the way.
+#[test]
+fn arcs_of_moving_bases_hit() {
+    let half = v3(0.02, 0.02, 0.02);
+    for shape in [Shape::Box { half }, Shape::Hull(Arc::new(Hull::cuboid(half)))] {
+        let mut m = Model::new();
+        (m.dt, m.gravity) = (0.004, V3::ZERO);
+        let base = m.body(WORLD, V3::ZERO);
+        let arm = V3::Z * 0.6;
+        m.geom(base, Geom::new(shape.clone(), 1.0).at(arm).bounce(1.0).friction(0.0));
+        let b = m.body(WORLD, v3(0.0302, 0.0, 0.643));
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(shape.clone(), 1.0).bounce(1.0).friction(0.0));
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        let back = arm - Quat::from_rotvec(V3::X * 0.24).rotate(arm);
+        s.glide(base, back * 250.0, V3::X * 60.0);
+        s.v[0] = 5.0;
+        s.step();
+        s.step();
+        assert!(s.v[2] > 0.5, "{shape:?}: {} m/s", s.v[2]);
+    }
+}
+
 /// Nothing of a moving base is left after a reset, neither for one that steps alone nor for a team.
 #[test]
 fn a_reset_forgets_moving_bases() {

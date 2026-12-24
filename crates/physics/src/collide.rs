@@ -448,7 +448,7 @@ pub(crate) fn gap_between(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose) -> (f64, O
         return (gap, axis_of(&a.q.matrix(), &b.q.matrix(), k).map(|n| n * along.signum()));
     }
     let (x, y) = (solid(sa), solid(sb));
-    match convex::along_axis(&x, a, &y, b, f64::INFINITY, None, None) {
+    match convex::widest_gap(&x, a, &y, b) {
         Some((gap, Axis::FaceOfA(f))) => (gap, Some(a.q.rotate(x.plane(f).0))),
         Some((gap, Axis::FaceOfB(f))) => (gap, Some(-b.q.rotate(y.plane(f).0))),
         Some((gap, Axis::Edges(..))) => (gap, None),
