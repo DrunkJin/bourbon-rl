@@ -137,3 +137,26 @@ fn joints_that_repeat_each_other_are_refused() {
     m.geom(b, Geom::new(Shape::Sphere { r: 0.1 }, 1.0));
     m.finalize();
 }
+
+#[test]
+fn a_tower_comes_to_rest() {
+    // Closing gaps as small as the solver's errors would keep the boxes moving at 5e-6 m/s.
+    let mut m = Model::new();
+    m.dt = 0.004;
+    m.ground();
+    for i in 0..10 {
+        let b = m.body(WORLD, v3(0.0, 0.0, 0.1 + 0.2 * i as f64));
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Box { half: v3(0.1, 0.1, 0.1) }, 1.0));
+    }
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    for _ in 0..2000 {
+        s.step();
+    }
+    let mut fastest = 0.0f64;
+    for _ in 0..200 {
+        s.step();
+        fastest = s.v.iter().fold(fastest, |a, v| a.max(v.abs()));
+    }
+    assert!(fastest < 2e-6, "still moves at {fastest:.1e} m/s");
+}

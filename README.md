@@ -211,16 +211,16 @@ Physics steps per second on an Apple M1, 256 copies of each scene, 4 ms time ste
 
 | | bourbon, 1 thread | MuJoCo 4.2.0, 1 thread | bourbon, 8 threads | MuJoCo, 8 threads |
 |---|---|---|---|---|
-| Arm with 7 joints | **1,916,000** | 505,000 | **5,725,000** | 2,560,000 |
-| Four-legged robot on the ground | **272,000** | 139,000 | **1,092,000** | 614,000 |
-| Tower of five loose boxes | 137,000 | **147,000** | 573,000 | **681,000** |
+| Arm with 7 joints | **1,930,000** | 505,000 | **5,955,000** | 2,559,000 |
+| Four-legged robot on the ground | **270,000** | 139,000 | **1,092,000** | 625,000 |
+| Tower of five loose boxes | **174,000** | 147,000 | 685,000 | 677,000 |
 
 | | bourbon | MuJoCo |
 |---|---|---|
 | Installed size, without numpy | 7.4 MB (2.1 MB without the GPU part) | 43.5 MB |
 | Start of Python to first step, without Python and numpy | 0.02 s | 0.06 s |
 
-MuJoCo is still a little faster for the tower of five, and twice as fast for a tower of ten that stands for long.
+MuJoCo is still a little faster for a tower of ten that stands for long (90,000 against 83,000 steps).
 The robot of [hound.py](examples/hound.py), whose own parts can collide, runs 1.7 times as fast here (252,000 against
 151,000 steps on one thread, random motor commands). Measure it yourself: `PYTHONPATH=python python benchmarks/speed.py --mujoco`.
 
@@ -245,7 +245,7 @@ Physics steps per second on the same M1, 16,384 copies:
 |---|---|---|---|
 | Arm with 7 joints | 7,675,000 | **30,410,000** | 4.0x |
 | Four-legged robot on the ground | 1,342,000 | **1,458,000** | 1.1x |
-| Tower of five loose boxes | 629,000 | **897,000** | 1.4x |
+| Tower of five loose boxes | 670,000 | **897,000** | 1.3x |
 
 On a Kaggle machine with an NVIDIA Tesla T4, the robot of [hound.py](examples/hound.py) holding its start pose (version 0.1.4):
 
@@ -282,8 +282,8 @@ Error against textbook answers with a 4 ms time step:
 |---|---|---|---|
 | Distance slid down a slope | 0.2% | 1e-11% | 0.2% |
 | Creep of a box resting on a slope, 10 s | 0 mm | 0 mm | 8.9 mm |
-| Ten-box tower, drift in 20 s | 0.0003 mm | 0.0007 mm | 6.1 mm |
-| 100 kg box on a 1 kg box | 0.000002 mm | 0.000002 mm | 9.9 mm |
+| Ten-box tower, drift in 20 s | 0.0003 mm | 0.0003 mm | 6.1 mm |
+| 100 kg box on a 1 kg box | 0.00000002 mm | 0.00000002 mm | 9.9 mm |
 
 These answers assume perfectly rigid bodies, while MuJoCo softens contacts on purpose, so the
 comparison favors bourbon. Method, all results, and limits: [docs/accuracy.md](docs/accuracy.md) (Korean).

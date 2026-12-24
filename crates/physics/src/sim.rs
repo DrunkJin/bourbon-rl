@@ -24,6 +24,9 @@ const MAX_PUSH: f64 = 1.0;
 /// Contacts are solved once a pass changes no contact speed by more than this part of what gravity
 /// adds in a step.
 const SOLVED: f64 = 1e-5;
+/// Gaps that stay open, as a multiple of the distance that the largest accepted error moves a body in
+/// one time step.
+const REST_GAP: f64 = 100.0;
 /// Passes over the contacts before Newton steps take over.
 const SWEEPS: usize = 3;
 /// Most constraints for which it pays to work out how each acts on all others.
@@ -797,10 +800,13 @@ impl Sim {
         self.column_dof.extend_from_slice(&model.dry_dofs);
         let mut dry = 0;
 
+        // Gaps as small as the solver's own errors stay open. Closing them would move the bodies, and
+        // the next time step would have to solve for stopping them again, without end.
+        let rest_gap = REST_GAP * SOLVED * (model.gravity.norm() * dt).max(1e-3) * dt;
         // Positive gap: may close it exactly this step. Negative gap: push out gently.
         let target = |gap: f64| {
             if gap >= 0.0 {
-                -gap / dt
+                -(gap - rest_gap).max(0.0) / dt
             } else {
                 (ERP * (-gap - SLOP).max(0.0) / dt).min(MAX_PUSH)
             }
