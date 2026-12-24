@@ -211,18 +211,22 @@ Physics steps per second on an Apple M1, 256 copies of each scene, 4 ms time ste
 
 | | bourbon, 1 thread | MuJoCo 4.2.0, 1 thread | bourbon, 8 threads | MuJoCo, 8 threads |
 |---|---|---|---|---|
-| Arm with 7 joints | **1,924,000** | 502,000 | **5,581,000** | 2,451,000 |
-| Four-legged robot on the ground | **273,000** | 136,000 | **1,001,000** | 577,000 |
-| Tower of five loose boxes | **198,000** | 144,000 | **727,000** | 600,000 |
+| Arm with 7 joints | **2,084,000** | 506,000 | **6,041,000** | 2,571,000 |
+| Four-legged robot on the ground | **272,000** | 139,000 | **1,128,000** | 669,000 |
+| Tower of five loose boxes | **212,000** | 147,000 | **962,000** | 761,000 |
 
 | | bourbon | MuJoCo |
 |---|---|---|
-| Installed size, without numpy | 7.4 MB (2.1 MB without the GPU part) | 43.5 MB |
+| Installed size, without numpy | 7.3 MB (2.0 MB without the GPU part), 2 MB more on x86 | 43.5 MB |
 | Start of Python to first step, without Python and numpy | 0.02 s | 0.06 s |
 
 More scenes on one thread, bourbon against MuJoCo: the robot of [hound.py](examples/hound.py), whose own parts can
-collide, with random motor commands 248,000 and 151,000 steps; a tower of ten boxes at rest 97,000 and 89,000. MuJoCo
-is faster when many bodies are crammed together: 19,000 against 17,000 for 20 bodies dropped between four walls. Measure it yourself: `PYTHONPATH=python python benchmarks/speed.py --mujoco`.
+collide, with random motor commands 294,000 and 154,000 steps; a tower of ten boxes, pushed a little at the start, 77,000
+and 43,000; 20 bodies dropped between four walls 22,000 and 19,000. Measure it yourself:
+`PYTHONPATH=python python benchmarks/speed.py --mujoco`.
+
+On x86 the wheels bring two builds and load the one for AVX2 where it can run. One thread of an Intel Xeon 8573C
+steps the three scenes of the table at 2,403,000, 245,000, and 188,000, and MuJoCo at 413,000, 114,000, and 125,000.
 
 ### On the graphics chip
 
@@ -243,9 +247,9 @@ Physics steps per second on the same M1, 16,384 copies:
 
 | | 8 CPU threads | M1 GPU | |
 |---|---|---|---|
-| Arm with 7 joints | 7,675,000 | **30,410,000** | 4.0x |
-| Four-legged robot on the ground | 1,342,000 | **1,458,000** | 1.1x |
-| Tower of five loose boxes | 646,000 | **897,000** | 1.4x |
+| Arm with 7 joints | 8,075,000 | **29,384,000** | 3.6x |
+| Four-legged robot on the ground | **1,593,000** | 1,286,000 | 0.8x |
+| Tower of five loose boxes | 824,000 | **872,000** | 1.1x |
 
 On a Kaggle machine with an NVIDIA Tesla T4, the robot of [hound.py](examples/hound.py) holding its start pose (version 0.1.4):
 

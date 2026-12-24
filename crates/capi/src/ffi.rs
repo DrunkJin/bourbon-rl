@@ -104,6 +104,19 @@ pub extern "C" fn rl_abi_version() -> u32 {
     ABI_VERSION
 }
 
+/// Can this processor run a library built with `-C target-cpu=x86-64-v3` (AVX2 and what came with it)?
+#[no_mangle]
+pub extern "C" fn rl_cpu_is_v3() -> c_int {
+    #[cfg(target_arch = "x86_64")]
+    macro_rules! has {
+        ($($name:tt)*) => { ($(is_x86_feature_detected!($name))&&*) as c_int };
+    }
+    #[cfg(target_arch = "x86_64")]
+    return has!("avx" "avx2" "bmi1" "bmi2" "f16c" "fma" "lzcnt" "movbe");
+    #[cfg(not(target_arch = "x86_64"))]
+    0
+}
+
 /// Message of the last failure on this thread. Valid until the next failing call.
 #[no_mangle]
 pub extern "C" fn rl_last_error() -> *const c_char {

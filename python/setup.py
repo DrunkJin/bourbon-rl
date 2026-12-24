@@ -4,6 +4,7 @@ BOURBON_GPU=0 in the environment leaves out the library for device="gpu", which 
 """
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -21,6 +22,8 @@ except ImportError:
 ROOT = Path(__file__).resolve().parents[1]
 PARTS = ["core"] if os.environ.get("BOURBON_GPU") == "0" else ["core", "gpu"]
 NAME = {"darwin": "libbourbon_{}.dylib", "win32": "bourbon_{}.dll"}.get(sys.platform, "libbourbon_{}.so")
+# A second build for x86 processors with AVX2, which bourbon loads where it can run.
+V3 = platform.machine().lower() in ("x86_64", "amd64")
 PAGE = "https://github.com/DrunkJin/bourbon-rl"
 
 
@@ -63,15 +66,21 @@ class Build(build_py):
         super().run()
         for part in PARTS:
             subprocess.check_call(["cargo", "build", "--release", "--locked", "-p", f"bourbon-{part}"], cwd=ROOT)
+        if V3:
+            flags = "-C target-cpu=x86-64-v3" + (" -C target-feature=+crt-static" if sys.platform == "win32" else "")
+            subprocess.check_call(["cargo", "build", "--release", "--locked", "-p", "bourbon-core",
+                                   "--target-dir", "target/v3"], cwd=ROOT, env={**os.environ, "RUSTFLAGS": flags})
         target = Path(self.build_lib) / "bourbon"
         target.mkdir(parents=True, exist_ok=True)
-        for part in ("core", "gpu"):  # An earlier build may have left other parts here.
+        for part in ("core", "core_v3", "gpu"):  # An earlier build may have left other parts here.
             (target / NAME.format(part)).unlink(missing_ok=True)
         shutil.copytree(ROOT / "examples", target / "examples", dirs_exist_ok=True,
                         ignore=lambda _, names: [n for n in names if not n.endswith(".py")])
         for part in PARTS:
             name = NAME.format(part)
             shutil.copy2(ROOT / "target" / "release" / name, target / name)
+        if V3:
+            shutil.copy2(ROOT / "target" / "v3" / "release" / NAME.format("core"), target / NAME.format("core_v3"))
         for name in ("LICENSE-MIT", "LICENSE-APACHE"):
             shutil.copy2(ROOT / name, target / name)
         (target / "LICENSE-THIRD-PARTY").write_text(licenses(), encoding="utf-8")

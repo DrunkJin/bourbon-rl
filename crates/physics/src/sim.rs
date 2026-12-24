@@ -21,6 +21,10 @@ const BOUNCE_SPEED: f64 = 0.2;
 const SLOP: f64 = 5e-4;
 /// Cap on the separation speed used to correct penetration (m/s).
 const MAX_PUSH: f64 = 1.0;
+/// How bodies that sank into each other move apart is known once a sweep changes no speed by more than
+/// this part of the largest one, or moves nothing further than this (m).
+pub const PUSH_ERROR: f64 = 0.01;
+pub const PUSH_LEAST: f64 = SLOP / 100.0;
 /// Contacts are solved once a pass changes no contact speed by more than this part of what gravity
 /// adds in a step.
 const SOLVED: f64 = 1e-5;
@@ -34,7 +38,9 @@ const MOST_INFLUENCE: usize = 48;
 /// How hard contacts push back in Newton steps, relative to what stops one body.
 const STIFF: f64 = 1e6;
 /// Newton steps begin when more sweeps are left than this many times the price of one.
-const NEWTON_PAYS: f64 = 8.0;
+const NEWTON_PAYS: f64 = 3.0;
+/// The bodies are put in a better order where factors take this many times the work of the matrix.
+const ORDER_PAYS: usize = 4;
 /// Jumps that may fail before a time step goes on without.
 const REFUSALS: usize = 2;
 /// Newton steps in a row, at most.
@@ -56,6 +62,10 @@ pub struct Contact {
     pub impulse: [f64; 3],
     /// How fast the surfaces approached each other before the last step (m/s).
     pub approach: f64,
+    /// Impulse that the next step starts from.
+    start: [f64; 3],
+    /// Did it push before the last step already?
+    lasting: bool,
     feature: u32,
 }
 
@@ -64,11 +74,11 @@ impl Contact {
     #[inline(always)]
     fn impulse_for(&self, n: V3) -> [f64; 3] {
         if self.n.has_tangents_like(n) {
-            return self.impulse;
+            return self.start;
         }
         let ((a, b), (c, d)) = (self.n.tangents(), n.tangents());
-        let f = a * self.impulse[1] + b * self.impulse[2];
-        [self.impulse[0], f.dot(c), f.dot(d)]
+        let f = a * self.start[1] + b * self.start[2];
+        [self.start[0], f.dot(c), f.dot(d)]
     }
 }
 
@@ -100,12 +110,22 @@ pub struct Sim {
     touches: Vec<Touch>,
     packed: Vec<[f64; 4]>,
     packed_dof: Vec<u32>,
+    /// Work space of `arrange`.
+    blocks: Vec<Block>,
+    levels: Vec<(u32, u32)>,
+    next_level: Vec<u32>,
     /// For contacts that share bodies and normal: rows of the relative turning, and where the rows of the
     /// first contact are and its point.
     turn: Vec<[f64; 4]>,
+    /// Velocities that moved the bodies out of each other in the last step, if any did.
+    shift: Vec<f64>,
+    shifted: bool,
+    parts: Vec<Part>,
     anchor: (usize, V3),
     /// Impulses of the last step on each joint: dry friction, lower limit, upper limit.
     joint_impulse: Vec<[f64; 3]>,
+    /// Steps since the last one whose impulses had to be solved for: the errors of these are still in `v`.
+    quiet: u32,
     /// Velocities as the solver sees them, see `solve_constraints`. Then their conjugate search
     /// direction, and before the current sweep.
     w: Vec<f64>,
@@ -240,6 +260,111 @@ impl Touch {
     }
 }
 
+/// What `part` knows of one contact or joint limit.
+#[derive(Clone, Copy, Default)]
+struct Part {
+    /// Speed at which it still has to open. If negative, it may close as fast.
+    need: f64,
+    lambda: f64,
+    step: f64,
+    search: f64,
+}
+
+/// Speed at which a gap has to open. It may close completely in this step, but where bodies sank into
+/// each other they are pushed out gently.
+fn apart(gap: f64, dt: f64) -> f64 {
+    if gap >= 0.0 { -gap / dt } else { (ERP * (-gap - SLOP).max(0.0) / dt).min(MAX_PUSH) }
+}
+
+/// The rows of a contact between loose bodies, for `sweep_blocks`. Each body has six coordinates in a row,
+/// so its velocities are three pairs that go in and out of vector registers whole.
+#[derive(Clone, Copy)]
+struct Block {
+    /// By body, direction, and pair of coordinates.
+    rows: [[[[f64; 2]; 3]; 3]; 2],
+    /// First coordinate of each body.
+    at: [u32; 2],
+    /// Number of bodies that move. 0 for all other contacts, which `Touch` knows how to solve.
+    bodies: u32,
+    touch: u32,
+}
+
+impl Block {
+    fn new(touch: u32, packed: &[[f64; 4]], dofs: &[u32], tree: &[u32]) -> Block {
+        let mut b = Block { rows: [[[[0.0; 2]; 3]; 3]; 2], at: [0; 2], bodies: 0, touch };
+        // Six coordinates in a row, of one tree: then they stay in a row in any order of the trees.
+        let loose = |d: &[u32]| d.iter().zip(d[0]..).all(|(a, b)| *a == b) && tree[d[0] as usize] == tree[d[5] as usize];
+        if !matches!(dofs.len(), 6 | 12) || !dofs.chunks_exact(6).all(loose) {
+            return b;
+        }
+        for (body, (rows, dofs)) in packed.chunks_exact(6).zip(dofs.chunks_exact(6)).enumerate() {
+            b.at[body] = dofs[0];
+            b.rows[body] = std::array::from_fn(|k| std::array::from_fn(|i| [rows[2 * i][k], rows[2 * i + 1][k]]));
+            b.bodies += 1;
+        }
+        b
+    }
+
+    /// Add J^T K J to the lower triangle of the matrix of `newton_steps`, for the stiffness K of the normal
+    /// and the tangents. What it adds above the diagonal means nothing.
+    #[inline(never)]
+    fn stiffen(&self, &[kn, k11, k12, k22]: &[f64; 4], place: &[u32], n: usize, h: &mut [f64]) {
+        let bodies = self.bodies as usize;
+        let at: [usize; 2] = self.at.map(|d| place[d as usize] as usize);
+        for a in 0..bodies {
+            let r = &self.rows[a];
+            for i in 0..6 {
+                let p = [r[0][i / 2][i % 2], r[1][i / 2][i % 2], r[2][i / 2][i % 2]];
+                let y = [kn * p[0], k11 * p[1] + k12 * p[2], k12 * p[1] + k22 * p[2]];
+                let row = &mut h[(at[a] + i) * n..][..n];
+                for b in 0..bodies {
+                    if at[b] > at[a] {
+                        continue;
+                    }
+                    let (h, q): (&mut [f64; 6], _) = ((&mut row[at[b]..at[b] + 6]).try_into().unwrap(), &self.rows[b]);
+                    for j in 0..3 {
+                        for l in 0..2 {
+                            let h = &mut h[2 * j + l];
+                            *h = madd(y[0], q[0][j][l], madd(y[1], q[1][j][l], madd(y[2], q[2][j][l], *h)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Set the impulses of the contact and return what was added to them.
+    #[inline(always)]
+    fn sweep<const BODIES: usize>(&self, t: &mut Touch, w: &mut [f64]) -> [f64; 4] {
+        let add = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| [madd(a[0], b[0], c[0]), madd(a[1], b[1], c[1])];
+        let of: [[[f64; 2]; 3]; BODIES] = std::array::from_fn(|b| {
+            let w: &[f64; 6] = w[self.at[b] as usize..][..6].try_into().unwrap();
+            [[w[0], w[1]], [w[2], w[3]], [w[4], w[5]]]
+        });
+        let mut speed = [0.0; 4];
+        for (k, speed) in speed[..3].iter_mut().enumerate() {
+            let sums: [[f64; 2]; BODIES] = std::array::from_fn(|b| {
+                let (r, w) = (&self.rows[b][k], &of[b]);
+                add(r[2], w[2], add(r[1], w[1], [r[0][0] * w[0][0], r[0][1] * w[0][1]]))
+            });
+            let sum = sums[1..].iter().fold(sums[0], |s, x| [s[0] + x[0], s[1] + x[1]]);
+            *speed = sum[0] + sum[1];
+        }
+        let d = t.update(speed);
+        if d != [0.0; 4] {
+            for b in 0..BODIES {
+                let w: &mut [f64; 6] = (&mut w[self.at[b] as usize..][..6]).try_into().unwrap();
+                let r = &self.rows[b];
+                for i in 0..3 {
+                    let x = add(r[0][i], [d[0]; 2], add(r[1][i], [d[1]; 2], add(r[2][i], [d[2]; 2], of[b][i])));
+                    (w[2 * i], w[2 * i + 1]) = (x[0], x[1]);
+                }
+            }
+        }
+        d
+    }
+}
+
 /// Work space of `jump`.
 #[derive(Clone, Default)]
 struct Jump {
@@ -273,6 +398,7 @@ impl Jump {
 /// Work space of the Newton steps of the contact solver.
 #[derive(Clone, Default)]
 struct Newton {
+    order: Order,
     /// Time steps to go without, and how many the last failure cost.
     rest: u32,
     failed: u32,
@@ -308,6 +434,8 @@ struct Row {
     /// Desired velocity.
     target: f64,
     lambda: f64,
+    /// The impulse it started from.
+    first: f64,
     /// Dry friction pushes either way, up to this impulse. 0 for limits: those only push.
     bound: f64,
     step: f64,
@@ -339,10 +467,17 @@ impl Sim {
             column_dof: vec![],
             touches: vec![],
             packed: vec![],
+            blocks: Vec::new(),
+            levels: Vec::new(),
+            next_level: Vec::new(),
             packed_dof: vec![],
             turn: vec![],
+            parts: Vec::new(),
+            shift: vec![],
+            shifted: false,
             anchor: (0, V3::ZERO),
             joint_impulse: vec![[0.0; 3]; model.joints.len()],
+            quiet: 0,
             w: vec![0.0; nv],
             search_w: vec![0.0; nv],
             start_w: vec![0.0; nv],
@@ -378,6 +513,7 @@ impl Sim {
         self.tree.xfrc.fill((V3::ZERO, V3::ZERO));
         self.contacts.clear();
         self.joint_impulse.fill([0.0; 3]);
+        self.quiet = 0;
         (self.newton.rest, self.newton.failed) = (0, 0);
         for (own, b) in self.tree.local.iter_mut().zip(&model.bodies) {
             *own = b.local;
@@ -491,6 +627,8 @@ impl Sim {
             self.look_around();
             self.detect();
             if self.contacts.is_empty() && !self.near_limit() {
+                self.joint_impulse.fill([0.0; 3]);
+                self.quiet = 0;
                 self.step_rk4();
                 return;
             }
@@ -514,6 +652,7 @@ impl Sim {
             self.touches.clear();
             self.limits.clear();
             self.joint_impulse.fill([0.0; 3]);
+            self.quiet = 0;
         }
         let v = std::mem::take(&mut self.tree.v);
         match start {
@@ -537,19 +676,24 @@ impl Sim {
         self.tree.near_pairs(&self.model, |_, pair| self.near.push(pair));
     }
 
-    /// No contact or limit changed its normal speed by more than steady forces would, so the
-    /// step holds no impact.
+    /// No contact or limit changed its normal speed by more than steady forces would, and none that only
+    /// began to push would be closed too far by the mean velocity. Then the step holds no impact.
     fn is_smooth(&self, v0: &[f64], v1: &[f64]) -> bool {
-        let limit = 40.0 * self.model.dt;
-        let quiet = |lambda: f64, a: f64, b: f64| lambda == 0.0 || (a - b).abs() < limit;
+        let dt = self.model.dt;
         let (mut w0, mut w1) = (v0.to_vec(), v1.to_vec());
         self.whiten(&mut w0);
         self.whiten(&mut w1);
+        let smooth = |a: f64, b: f64, lasting: bool, gap: f64| {
+            (a - b).abs() < 40.0 * dt && (lasting || gap.max(0.0) + 0.5 * dt * (a + b) > -1e-9)
+        };
         let speed = |t: &Touch, w: &[f64]| t.velocity(&self.packed, &self.packed_dof, w)[0];
-        self.touches.iter().all(|t| quiet(t.lambda[0], speed(t, &w0), speed(t, &w1)))
+        self.touches
+            .iter()
+            .zip(&self.contacts)
+            .all(|(t, c)| t.lambda[0] == 0.0 || smooth(speed(t, &w0), speed(t, &w1), c.lasting, c.gap))
             && self.limits.iter().all(|r| {
                 let speed = |w: &[f64]| r.velocity(&self.column, &self.column_dof, w);
-                quiet(r.lambda, speed(&w0), speed(&w1))
+                r.lambda == 0.0 || smooth(speed(&w0), speed(&w1), r.bound > 0.0 || r.first > 0.0, -r.target * dt)
             })
     }
 
@@ -672,6 +816,8 @@ impl Sim {
                     bounce: ga.bounce.max(gb.bounce),
                     impulse,
                     approach: 0.0,
+                    start: impulse,
+                    lasting: false,
                     feature: h.feature,
                 });
             }
@@ -854,13 +1000,8 @@ impl Sim {
         // the next time step would have to solve for stopping them again, without end.
         let rest_gap = REST_GAP * SOLVED * (model.gravity.norm() * dt).max(1e-3) * dt;
         // Positive gap: may close it exactly this step. Negative gap: push out gently.
-        let target = |gap: f64| {
-            if gap >= 0.0 {
-                -(gap - rest_gap).max(0.0) / dt
-            } else {
-                (ERP * (-gap - SLOP).max(0.0) / dt).min(MAX_PUSH)
-            }
-        };
+        let target = |gap: f64| -(gap - rest_gap).max(0.0) / dt;
+        let mut pushed = false;
         for (joint, j) in model.joints.iter().enumerate() {
             if j.kind == JointKind::Free {
                 continue;
@@ -878,7 +1019,7 @@ impl Sim {
                 let inv_diag = inverse(diag);
                 let lambda = if bound > 0.0 { old[kind].clamp(-bound, bound) } else { old[kind] };
                 sim.limits.push(Row {
-                    at, len, sign, diag, inv_diag, target, lambda, bound, step: 0.0, search: 0.0, joint, kind, known,
+                    at, len, sign, diag, inv_diag, target, lambda, first: lambda, bound, step: 0.0, search: 0.0, joint, kind, known,
                 });
             };
             if j.friction > 0.0 {
@@ -889,6 +1030,7 @@ impl Sim {
             for (kind, gap, sign) in [(1, q - lo, 1.0), (2, hi - q, -1.0)] {
                 if self.limit_acts(j, gap, sign) {
                     row(self, kind, sign, target(gap), 0.0);
+                    pushed |= apart(gap, dt) > 0.0;
                 }
             }
         }
@@ -914,6 +1056,7 @@ impl Sim {
             let drift = self.touch((a, b), c.p, [c.n, t1, t2], c.friction, c.impulse, (same, more))[0];
             let t = &mut self.touches[i];
             t.target[0] += target(c.gap);
+            pushed |= apart(c.gap, dt) > 0.0;
             let speed = t.velocity(&self.packed, &self.packed_dof, &self.w)[0] + drift;
             self.contacts[i].approach = -speed;
             // Hits this step, and fast enough to leave again: resting contacts stay quiet.
@@ -933,32 +1076,29 @@ impl Sim {
                 r.push(r.lambda, &self.column, &self.column_dof, &mut self.w);
             }
         }
-        if self.count_influence() {
-            // The solver only looks at speeds of constraints. Put them where it keeps velocities.
-            std::mem::swap(&mut self.w, &mut self.speeds);
-            self.iterate(true);
-            std::mem::swap(&mut self.w, &mut self.speeds);
-            self.w.copy_from_slice(&self.tree.free_w);
-            for t in &self.touches {
-                if t.lambda[0] != 0.0 {
-                    t.push(t.lambda, &self.packed, &self.packed_dof, &mut self.w);
-                }
-            }
-            for r in &self.limits {
-                if r.lambda != 0.0 {
-                    r.push(r.lambda, &self.column, &self.column_dof, &mut self.w);
-                }
-            }
-        } else {
-            self.iterate(false);
+        let by_influence = self.count_influence();
+        let quiet = std::mem::take(&mut self.quiet);
+        let first = self.solve(by_influence);
+        if first <= 1.0 {
+            self.quiet = quiet.saturating_add(1);
         }
+        // Small errors may stay, and add up in the velocities until they are worth solving for. That step
+        // finds impulses that also stop what the quiet steps before it left behind. All of them had the
+        // same error, if the load is steady: so only its share of the change is one of the load, and the
+        // next step starts from there. Starting from all of it would make the same error again, the other
+        // way round, and nothing at rest would ever be left alone.
+        // Errors that were below the tolerance one step ago are at most twice that now. Anything larger is
+        // a new load.
+        let share = if first > 1.0 && first <= 2.0 { quiet } else { 0 };
+        let start = |old: f64, new: f64| if share == 0 { new } else { old + (new - old) / (share as f64 + 1.0) };
         for (c, t) in self.contacts.iter_mut().zip(&self.touches) {
-            c.impulse = [t.lambda[0], t.lambda[1], t.lambda[2]];
+            let old = std::mem::replace(&mut c.impulse, [t.lambda[0], t.lambda[1], t.lambda[2]]);
+            c.start = std::array::from_fn(|k| start(old[k], c.impulse[k]));
+            c.lasting = old[0] > 0.0;
         }
         for r in &self.limits {
-            self.joint_impulse[r.joint][r.kind] = r.lambda;
+            self.joint_impulse[r.joint][r.kind] = start(r.first, r.lambda);
         }
-
         // Back to the velocities of the coordinates. Those that nothing touched stay as they were.
         for i in 0..model.nv {
             let x = (self.w[i] - self.tree.free_w[i]) * self.tree.inv_root[i];
@@ -966,18 +1106,164 @@ impl Sim {
             self.tree.free_w[i] = x;
             self.tree.v[i] += x;
         }
+        self.shifted = false;
+        if pushed {
+            self.part();
+        }
+    }
+
+    /// Move bodies that sank into each other apart, by the smallest motion that opens each contact and
+    /// joint limit at some speed if this time step does not do so already, and closes none further than
+    /// its gap. There is no friction in it, and only positions change: as velocities it would be energy
+    /// from nowhere.
+    fn part(&mut self) {
+        let model = self.shared_model();
+        let dt = model.dt;
+        self.parts.clear();
+        let mut largest = 0.0f64;
+        for (t, c) in self.touches.iter().zip(&self.contacts) {
+            let drift = if self.gliding {
+                let body = |g: usize| model.geoms[g].body;
+                c.n.dot(self.base_velocity(body(c.geom_b), c.p) - self.base_velocity(body(c.geom_a), c.p))
+            } else {
+                0.0
+            };
+            let need = apart(c.gap, dt) - drift - t.velocity(&self.packed, &self.packed_dof, &self.w)[0];
+            largest = largest.max(need);
+            self.parts.push(Part { need, ..Part::default() });
+        }
+        for r in &self.limits {
+            let mut need = f64::NEG_INFINITY;
+            if let (1.., Some((lo, hi)), q) = (r.kind, model.joints[r.joint].limit, self.tree.q[model.joints[r.joint].qadr]) {
+                let gap = if r.kind == 1 { q - lo } else { hi - q };
+                need = apart(gap, dt) - r.velocity(&self.column, &self.column_dof, &self.w);
+            }
+            largest = largest.max(need);
+            self.parts.push(Part { need, ..Part::default() });
+        }
+        let tolerance = (PUSH_ERROR * largest).max(PUSH_LEAST / dt);
+        self.shifted = largest > tolerance;
+        if !self.shifted {
+            return;
+        }
+        // The same accelerated sweeps as in `iterate`, with one row for each contact.
+        let n = model.nv;
+        self.shift.clear();
+        self.shift.resize(n, 0.0);
+        self.search_w.clear();
+        self.search_w.resize(n, 0.0);
+        self.start_w.clear();
+        self.start_w.resize(n, 0.0);
+        let mut last_energy = f64::INFINITY;
+        let sweeps = model.solver_iterations;
+        let u = &mut self.shift;
+        for k in 0..sweeps {
+            let (mut energy, mut change) = (0.0, 0.0f64);
+            let (touching, limits) = self.parts.split_at_mut(self.touches.len());
+            for (p, r) in limits.iter_mut().zip(&self.limits) {
+                let speed = r.velocity(&self.column, &self.column_dof, u);
+                let new = (p.lambda + (p.need - speed) * r.inv_diag).max(0.0);
+                p.step = new - p.lambda;
+                p.lambda = new;
+                if p.step != 0.0 {
+                    r.push(p.step, &self.column, &self.column_dof, u);
+                    energy += p.step * p.step * r.diag;
+                    change = change.max((p.step * r.diag).abs());
+                }
+            }
+            for (p, t) in touching.iter_mut().zip(&self.touches) {
+                let range = t.at..t.at + t.len;
+                let (rows, dofs) = (&self.packed[range.clone()], &self.packed_dof[range]);
+                let speed = rows.iter().zip(dofs).fold(0.0, |s, (x, &i)| madd(x[0], u[i as usize], s));
+                let new = (p.lambda + (p.need - speed) * t.inv_diag[0]).max(0.0);
+                p.step = new - p.lambda;
+                p.lambda = new;
+                if p.step != 0.0 {
+                    for (x, &i) in rows.iter().zip(dofs) {
+                        u[i as usize] = madd(x[0], p.step, u[i as usize]);
+                    }
+                    energy += p.step * p.step * t.diag[0];
+                    change = change.max((p.step * t.diag[0]).abs());
+                }
+            }
+            if change <= tolerance || k + 1 == sweeps {
+                break;
+            }
+            let beta = energy / last_energy;
+            last_energy = energy;
+            let beta = if k > 0 && beta <= 1.0 { beta } else { 0.0 };
+            let keep = if k > 0 && beta == 0.0 { 0.0 } else { 1.0 };
+            for p in &mut self.parts {
+                let jump = beta * p.search;
+                p.lambda += jump;
+                p.search = keep * (jump + p.step);
+            }
+            for ((v, p), old) in u.iter_mut().zip(&mut self.search_w).zip(&mut self.start_w) {
+                let (step, jump) = (*v - *old, beta * *p);
+                *v += jump;
+                *p = keep * (jump + step);
+                *old = *v;
+            }
+        }
+        for i in 0..n {
+            u[i] = row(&self.tree.mass, model, i).fold(u[i] * self.tree.inv_root[i], |x, (l, j)| madd(-l, u[j], x));
+        }
+        // A loose body keeps the velocity of its center of mass, and its spin turns with it: then neither
+        // its momentum nor its energy changes.
+        for j in model.loose.iter().map(|&i| &model.joints[i]) {
+            let at = |x: &[f64], k: usize| v3(x[k], x[k + 1], x[k + 2]);
+            let (a, q) = (j.vadr, &self.tree.q[j.qadr + 3..]);
+            let (turn, w) = (at(&self.shift, a + 3), at(&self.tree.v, a + 3));
+            if turn == V3::ZERO || w == V3::ZERO {
+                continue;
+            }
+            let turn = Quat::from_rotvec(turn * dt);
+            let out = w.cross(Quat { w: q[0], v: at(q, 1) }.rotate(model.bodies[j.body].com));
+            let v = at(&self.tree.v, a) + out - turn.rotate(out);
+            self.tree.v[a..a + 3].copy_from_slice(&v.array());
+            self.tree.v[a + 3..a + 6].copy_from_slice(&turn.rotate(w).array());
+        }
+        let shift = std::mem::take(&mut self.shift);
+        self.advance(&shift, dt);
+        self.shift = shift;
+    }
+
+    /// Find the impulses, and the velocities `w` they lead to. Returns the largest change of a speed in the
+    /// first sweep, in units of the tolerance: up to 1 nothing else was done.
+    fn solve(&mut self, by_influence: bool) -> f64 {
+        if !by_influence {
+            return self.iterate(false);
+        }
+        // The solver only looks at speeds of constraints. Put them where it keeps velocities.
+        std::mem::swap(&mut self.w, &mut self.speeds);
+        let first = self.iterate(true);
+        std::mem::swap(&mut self.w, &mut self.speeds);
+        self.w.copy_from_slice(&self.tree.free_w);
+        for t in &self.touches {
+            if t.lambda[0] != 0.0 {
+                t.push(t.lambda, &self.packed, &self.packed_dof, &mut self.w);
+            }
+        }
+        for r in &self.limits {
+            if r.lambda != 0.0 {
+                r.push(r.lambda, &self.column, &self.column_dof, &mut self.w);
+            }
+        }
+        first
     }
 
     /// Projected Gauss-Seidel sweeps, accelerated by a nonlinear conjugate gradient step
     /// between them (Silcowitz et al. 2010). Plain sweeps need far more iterations to carry
     /// weight through tall stacks or large mass ratios.
-    fn iterate(&mut self, by_influence: bool) {
+    fn iterate(&mut self, by_influence: bool) -> f64 {
         let model = self.shared_model();
+        let sweeps = model.solver_iterations;
         let mut last_energy = f64::INFINITY;
         let tolerance = SOLVED * (model.gravity.norm() * model.dt).max(1e-3);
         self.search_w.clear();
         self.search_w.resize(self.w.len(), 0.0);
         self.start_w.clone_from(&self.w);
+        let mut first = 0.0;
         let mut last_newton = f64::INFINITY;
         let mut stuck = 0;
         let mut refused = 0;
@@ -988,15 +1274,25 @@ impl Sim {
         let mut due = if by_influence || self.newton.rest > 0 { usize::MAX } else { SWEEPS };
         self.newton.rest = self.newton.rest.saturating_sub(1);
         // Sweeps that Newton steps may still cost.
-        let mut budget = model.solver_iterations as f64;
-        for k in 0..model.solver_iterations {
-            let (energy, change) = if by_influence { self.sweep_influence() } else { self.sweep() };
+        let mut budget = sweeps as f64;
+        for k in 0..sweeps {
+            if k == 1 && !by_influence {
+                self.arrange();
+            }
+            let (energy, change) = match by_influence {
+                true => self.sweep_influence(),
+                false if k > 0 => self.sweep_blocks(),
+                false => self.sweep(),
+            };
+            if k == 0 {
+                first = change / tolerance;
+            }
             if let Some(before) = jumped.take() {
                 // A jump supposed that no contact changes its state. Where that is far off, it may
                 // land anywhere: go back unless the error fell.
                 if !(energy < before || change <= tolerance && energy.is_finite()) {
                     self.jump.restore(&mut self.touches, &mut self.limits, &mut self.w);
-                    if k + 1 == model.solver_iterations {
+                    if k + 1 == sweeps {
                         break;
                     }
                     self.start_w.copy_from_slice(&self.w);
@@ -1008,7 +1304,7 @@ impl Sim {
             // that is too small: each sweep pushes as hard as the one before.
             stuck = if (energy - last_energy).abs() < 1e-9 * energy { stuck + 1 } else { 0 };
             // The last operation must be a sweep, which leaves every impulse in its cone.
-            if change <= tolerance || k + 1 == model.solver_iterations || stuck == 3 {
+            if change <= tolerance || k + 1 == sweeps || stuck == 3 {
                 if last_newton.is_finite() && due != usize::MAX && change <= tolerance {
                     self.newton.failed = 0;
                 }
@@ -1084,6 +1380,7 @@ impl Sim {
                 *old = *v;
             }
         }
+        first
     }
 
     /// How many sweeps take about as long as one Newton step. Also finds the shape of its matrix.
@@ -1091,20 +1388,39 @@ impl Sim {
         let n = self.model.nv;
         let (dofs, column_dof) = (&self.packed_dof, &self.column_dof);
         let w = &mut self.newton;
-        w.first.clear();
-        w.first.extend(0..n);
         let spans = self.touches.iter().map(|t| &dofs[t.at..t.at + t.len]);
-        for dofs in spans.chain(self.limits.iter().map(|r| &column_dof[r.at..r.at + r.len])) {
-            let low = dofs.iter().copied().min().unwrap_or(0) as usize;
-            for &d in dofs {
-                let f = &mut w.first[d as usize];
-                *f = low.min(*f);
+        let all = spans.clone().chain(self.limits.iter().map(|r| &column_dof[r.at..r.at + r.len]));
+        // Work of the factorization in the present order.
+        let mut fill = |place: &[u32]| {
+            w.first.clear();
+            w.first.extend(0..n);
+            for dofs in all.clone() {
+                let low = dofs.iter().map(|&d| place[d as usize]).min().unwrap_or(0);
+                for &d in dofs {
+                    let f = &mut w.first[place[d as usize] as usize];
+                    *f = (*f).min(low as usize);
+                }
             }
-        }
+            w.first.iter().enumerate().map(|(i, f)| (i - f + 1).pow(2) / 2).sum::<usize>()
+        };
         let sweep: usize = self.touches.iter().map(|t| 12 * t.len).sum();
         let build: usize = self.touches.iter().map(|t| 2 * t.len * t.len).sum();
-        let solve: usize = w.first.iter().enumerate().map(|(i, f)| (i - f + 1).pow(2) / 2).sum();
-        (build + solve) as f64 / sweep.max(1) as f64
+        w.order.reset(&self.model);
+        let mut solve = fill(&w.order.place);
+        if solve > ORDER_PAYS * build && w.order.arrange(&self.model, spans) {
+            let other = fill(&w.order.place);
+            if other >= solve {
+                w.order.reset(&self.model);
+                fill(&w.order.place);
+            }
+            solve = solve.min(other);
+        }
+        // Measured on an M1, in nanoseconds. Contacts that wait for each other make sweeps slower. Only the
+        // ratio counts, and it has to be the same on all computers: so nothing is timed here.
+        let levels = self.levels.last().map_or(0, |l| l.0 + 1);
+        let of_sweep = 7.0 * self.touches.len() as f64 + 18.0 * levels as f64 + 5.0 * self.limits.len() as f64;
+        let of_step = 300.0 + 0.5 * sweep as f64 + 0.36 * build as f64 + 0.09 * solve as f64;
+        of_step / of_sweep.max(1.0)
     }
 
     /// Solve for all contacts together, for problems with many of them. Sweeps pass a load on from
@@ -1175,21 +1491,31 @@ impl Sim {
             w.d.clear();
             w.d.extend(self.tree.free_w.iter().zip(&w.x).map(|(f, x)| f - x));
             let (stiff, stiff_limits) = w.stiff.split_at(self.touches.len());
-            for ((t, force), [kn, k11, k12, k22]) in self.touches.iter().zip(&w.springs).zip(stiff) {
-                if *force == [0.0; 4] {
+            for (t, force) in self.touches.iter().zip(&w.springs) {
+                if *force != [0.0; 4] {
+                    t.push(*force, packed, dofs, &mut w.d);
+                }
+            }
+            let of_touches = if same { &[][..] } else { &self.blocks };
+            for b in of_touches {
+                let k = &stiff[b.touch as usize];
+                if *k == [0.0; 4] {
                     continue;
                 }
-                t.push(*force, packed, dofs, &mut w.d);
-                if same {
+                if b.bodies > 0 {
+                    b.stiffen(k, &w.order.place, n, &mut w.h);
                     continue;
                 }
+                let [kn, k11, k12, k22] = *k;
+                let t = &self.touches[b.touch as usize];
                 let (packed, dofs) = (&packed[t.at..t.at + t.len], &dofs[t.at..t.at + t.len]);
-                for (p, &gi) in packed.iter().zip(dofs) {
+                let place = |d: &u32| w.order.place[*d as usize] as usize;
+                for (p, gi) in packed.iter().zip(dofs.iter().map(place)) {
                     let y = [kn * p[0], k11 * p[1] + k12 * p[2], k12 * p[1] + k22 * p[2]];
-                    let row = &mut w.h[gi as usize * n..(gi as usize + 1) * n];
-                    for (q, &gj) in packed.iter().zip(dofs) {
+                    let row = &mut w.h[gi * n..(gi + 1) * n];
+                    for (q, gj) in packed.iter().zip(dofs.iter().map(place)) {
                         if gj <= gi {
-                            let h = &mut row[gj as usize];
+                            let h = &mut row[gj];
                             *h = madd(y[0], q[0], madd(y[1], q[1], madd(y[2], q[2], *h)));
                         }
                     }
@@ -1201,9 +1527,10 @@ impl Sim {
                     continue;
                 }
                 let (column, dofs) = (&column[r.at..r.at + r.len], &column_dof[r.at..r.at + r.len]);
-                for (i, (p, &gi)) in column.iter().zip(dofs).enumerate() {
-                    for (q, &gj) in column[..=i].iter().zip(dofs) {
-                        w.h[gi as usize * n + gj as usize] += k * p * q;
+                let place = |d: &u32| w.order.place[*d as usize] as usize;
+                for (i, (p, gi)) in column.iter().zip(dofs.iter().map(place)).enumerate() {
+                    for (q, gj) in column[..=i].iter().zip(dofs.iter().map(place)) {
+                        w.h[gi * n + gj] += k * p * q;
                     }
                 }
             }
@@ -1211,7 +1538,7 @@ impl Sim {
             if !same {
                 factor_envelope(&mut w.h, &w.first);
             }
-            solve_envelope(&w.h, &w.first, &mut w.d);
+            w.order.solve(&w.h, &w.first, &mut w.d);
 
             for (t, (_, change)) in self.touches.iter().zip(&mut w.speed) {
                 *change = t.velocity(packed, dofs, &w.d);
@@ -1559,6 +1886,19 @@ impl Sim {
     /// One Gauss-Seidel pass: joint limits and dry friction, then each contact with its friction
     /// cone. Returns the energy it moved, and the largest change of a velocity (m/s).
     fn sweep(&mut self) -> (f64, f64) {
+        let (mut energy, mut change) = self.sweep_limits();
+        for t in &mut self.touches {
+            let speed = t.velocity(&self.packed, &self.packed_dof, &self.w);
+            let d = t.update(speed);
+            if d != [0.0; 4] {
+                t.push(d, &self.packed, &self.packed_dof, &mut self.w);
+                t.count(d, &mut energy, &mut change);
+            }
+        }
+        (energy, change)
+    }
+
+    fn sweep_limits(&mut self) -> (f64, f64) {
         let (mut energy, mut change) = (0.0, 0.0f64);
         for r in &mut self.limits {
             let speed = r.velocity(&self.column, &self.column_dof, &self.w);
@@ -1569,11 +1909,48 @@ impl Sim {
             energy += r.step * r.step * r.diag;
             change = change.max((r.step * r.diag).abs());
         }
-        for t in &mut self.touches {
-            let speed = t.velocity(&self.packed, &self.packed_dof, &self.w);
-            let d = t.update(speed);
+        (energy, change)
+    }
+
+    /// Prepare the contacts for many sweeps. Mostly a sweep waits for numbers, as a contact needs the
+    /// velocities that the one before left. So contacts go by levels: each comes after all earlier ones
+    /// that share a coordinate with it. Neighbors then have nothing to do with each other and the processor
+    /// works on several, while the result is the same as in the old order.
+    fn arrange(&mut self) {
+        self.next_level.clear();
+        self.next_level.resize(self.w.len(), 0);
+        self.levels.clear();
+        for (i, t) in self.touches.iter().enumerate() {
+            let dofs = &self.packed_dof[t.at..t.at + t.len];
+            let level = dofs.iter().map(|&d| self.next_level[d as usize]).max().unwrap_or(0);
+            dofs.iter().for_each(|&d| self.next_level[d as usize] = level + 1);
+            self.levels.push((level, i as u32));
+        }
+        self.levels.sort_unstable();
+        self.blocks.clear();
+        self.blocks.extend(self.levels.iter().map(|&(_, i)| {
+            let t = &self.touches[i as usize];
+            Block::new(i, &self.packed[t.at..t.at + t.len], &self.packed_dof[t.at..t.at + t.len], &self.model.dof_tree)
+        }));
+    }
+
+    /// `sweep` over what `arrange` has prepared.
+    fn sweep_blocks(&mut self) -> (f64, f64) {
+        let (mut energy, mut change) = self.sweep_limits();
+        for b in &self.blocks {
+            let t = &mut self.touches[b.touch as usize];
+            let d = match b.bodies {
+                0 => {
+                    let d = t.update(t.velocity(&self.packed, &self.packed_dof, &self.w));
+                    if d != [0.0; 4] {
+                        t.push(d, &self.packed, &self.packed_dof, &mut self.w);
+                    }
+                    d
+                }
+                1 => b.sweep::<1>(t, &mut self.w),
+                _ => b.sweep::<2>(t, &mut self.w),
+            };
             if d != [0.0; 4] {
-                t.push(d, &self.packed, &self.packed_dof, &mut self.w);
                 t.count(d, &mut energy, &mut change);
             }
         }
@@ -1683,6 +2060,7 @@ impl Team {
                 scatter(&mut s.tree.q, &t.q, |x| x.lane(i));
                 scatter(&mut s.tree.v, &t.v, |x| x.lane(i));
                 needed[i] = s.needs_solver();
+                s.shifted = false;
             }
             if needed.contains(&true) {
                 t.prepare(model);
@@ -1702,11 +2080,15 @@ impl Team {
                     s.solve_constraints();
                 } else {
                     s.joint_impulse.fill([0.0; 3]);
+                    s.quiet = 0;
                 }
                 s.time += model.dt;
                 after(i, s);
             }
             gather(&mut t.v, sims, |s| &s.v);
+            if sims.iter().any(|s| s.shifted) {
+                gather(&mut t.q, sims, |s| &s.q);
+            }
             Tree::advance(&mut t.q, &t.v, model, model.dt);
             t.forward(model, None);
         }
@@ -1777,8 +2159,127 @@ impl Spring {
     }
 }
 
+/// The order of the coordinates in the matrix of `newton_steps`. Its factors fill each row from the first
+/// entry on, so bodies that touch should be near each other. The order they were made in says nothing about
+/// that in a heap, where this one (reverse Cuthill-McKee) takes a tenth of the work.
+#[derive(Clone, Default)]
+struct Order {
+    /// Row of each coordinate. Those of one tree stay together, in their order.
+    place: Vec<u32>,
+    /// Trees that touch: `ends[i]..ends[i + 1]` of `others` for tree `i`.
+    pairs: Vec<(u32, u32)>,
+    ends: Vec<u32>,
+    others: Vec<u32>,
+    seen: Vec<u32>,
+    queue: Vec<u32>,
+    x: Vec<f64>,
+}
+
+impl Order {
+    /// The order of the coordinates themselves.
+    fn reset(&mut self, model: &Model) {
+        self.place.clear();
+        self.place.extend(0..model.nv as u32);
+    }
+
+    /// Find a better order. `spans` holds the coordinates of each contact.
+    fn arrange<'a>(&mut self, model: &Model, spans: impl Iterator<Item = &'a [u32]>) -> bool {
+        let n = model.trees;
+        if n < 3 {
+            return false;
+        }
+        // Coordinates of the first body come first, so the ends of a span show both trees.
+        self.pairs.clear();
+        for s in spans.filter(|s| !s.is_empty()) {
+            let (a, b) = (model.dof_tree[s[0] as usize], model.dof_tree[s[s.len() - 1] as usize]);
+            if a != b && self.pairs.last() != Some(&(a, b)) {
+                self.pairs.push((a, b));
+            }
+        }
+        self.ends.clear();
+        self.ends.resize(n + 2, 0);
+        for &(a, b) in &self.pairs {
+            self.ends[a as usize + 2] += 1;
+            self.ends[b as usize + 2] += 1;
+        }
+        for i in 2..n + 2 {
+            self.ends[i] += self.ends[i - 1];
+        }
+        self.others.resize(2 * self.pairs.len(), 0);
+        for &(a, b) in &self.pairs {
+            for (a, b) in [(a, b), (b, a)] {
+                let at = &mut self.ends[a as usize + 1];
+                self.others[*at as usize] = b;
+                *at += 1;
+            }
+        }
+        let degree = |ends: &[u32], i: u32| ends[i as usize + 1] - ends[i as usize];
+        // Walks from tree to tree, nearest first. The last one found is far out: start there.
+        self.seen.clear();
+        self.seen.resize(n, 0);
+        self.queue.clear();
+        for tree in 0..n as u32 {
+            if self.seen[tree as usize] == u32::MAX {
+                continue;
+            }
+            let from = self.queue.len();
+            let mut start = tree;
+            for mark in [1, 2, u32::MAX] {
+                self.queue.truncate(from);
+                self.queue.push(start);
+                self.seen[start as usize] = mark;
+                let mut i = from;
+                while i < self.queue.len() {
+                    let t = self.queue[i] as usize;
+                    let found = self.queue.len();
+                    for &o in &self.others[self.ends[t] as usize..self.ends[t + 1] as usize] {
+                        if self.seen[o as usize] != mark {
+                            self.seen[o as usize] = mark;
+                            self.queue.push(o);
+                        }
+                    }
+                    self.queue[found..].sort_unstable_by_key(|&o| (degree(&self.ends, o), o));
+                    i += 1;
+                }
+                start = self.queue[self.queue.len() - 1];
+            }
+        }
+        // Where each tree starts, then each coordinate.
+        for (i, &t) in self.queue.iter().rev().enumerate() {
+            self.seen[t as usize] = i as u32;
+        }
+        self.ends.clear();
+        self.ends.resize(n + 1, 0);
+        for &t in &model.dof_tree {
+            self.ends[self.seen[t as usize] as usize + 1] += 1;
+        }
+        for i in 1..=n {
+            self.ends[i] += self.ends[i - 1];
+        }
+        for (place, &t) in self.place.iter_mut().zip(&model.dof_tree) {
+            let next = &mut self.ends[self.seen[t as usize] as usize];
+            *place = *next;
+            *next += 1;
+        }
+        true
+    }
+
+    /// Solve H x = b for `x`, which holds b at first, with H in this order.
+    fn solve(&mut self, h: &[f64], first: &[usize], x: &mut [f64]) {
+        self.x.resize(x.len(), 0.0);
+        for (x, &i) in x.iter().zip(&self.place) {
+            self.x[i as usize] = *x;
+        }
+        solve_envelope(h, first, &mut self.x);
+        for (x, &i) in x.iter_mut().zip(&self.place) {
+            *x = self.x[i as usize];
+        }
+    }
+}
+
 /// Factor H = L L^T in place, where only the lower triangle of H is given, by rows. Row `i` starts to be
 /// nonzero at column `first[i]`. The diagonal of L is stored as its inverse.
+#[inline(never)]
 fn factor_envelope(h: &mut [f64], first: &[usize]) {
     let n = first.len();
     for i in 0..n {
@@ -1797,6 +2298,7 @@ fn factor_envelope(h: &mut [f64], first: &[usize]) {
     }
 }
 /// Solve H x = b with the factors of `factor_envelope`. `x` holds b at first.
+#[inline(never)]
 fn solve_envelope(h: &[f64], first: &[usize], x: &mut [f64]) {
     let n = x.len();
     for i in 0..n {
@@ -1949,6 +2451,95 @@ mod tests {
         }
         assert!((s.pose[base].q.rotate(V3::X) - v3(4.5f64.cos(), 4.5f64.sin(), 0.0)).norm() < 1e-6);
         *s.q.last().unwrap()
+    }
+
+    /// What was learned from quiet steps says nothing about a load that is new.
+    #[test]
+    fn a_new_load_after_a_long_rest_is_taken_whole() {
+        let mut m = Model::new();
+        (m.dt, m.gravity, m.solver_iterations) = (0.004, V3::ZERO, 1);
+        let mut at = WORLD;
+        for i in 0..2 {
+            at = m.body(at, v3(0.0, 0.0, i as f64));
+            let mut j = Joint::slide(V3::X);
+            j.friction = 10.0;
+            m.joint(at, j);
+            m.geom(at, Geom::new(Shape::Sphere { r: 0.1 }, 1.0));
+        }
+        let m = Arc::new(m.finalize());
+        let after = |rest: usize| {
+            let mut s = Sim::new(m.clone());
+            for _ in 0..rest {
+                s.step();
+            }
+            s.qfrc.copy_from_slice(&[-2.0, -1.0]);
+            for _ in 0..3 {
+                s.step();
+            }
+            s.v.clone()
+        };
+        assert!(after(0)[0] != 0.0, "one sweep should not be enough here");
+        assert_eq!(after(0), after(500));
+    }
+
+    #[test]
+    fn six_coordinates_of_two_trees_are_no_block() {
+        // Two sliding boxes that touch, and a long chain that makes another order of the coordinates pay.
+        let mut m = Model::new();
+        (m.dt, m.gravity) = (0.004, v3(0.0, 0.0, -9.81));
+        m.ground();
+        let slide = |m: &mut Model, b| {
+            for axis in [V3::X, V3::Y, V3::Z] {
+                m.joint(b, Joint::slide(axis));
+            }
+        };
+        for i in 0..2 {
+            let b = m.body(WORLD, v3(0.0, 0.0, 0.099 + 0.199 * i as f64));
+            slide(&mut m, b);
+            m.geom(b, Geom::new(Shape::Box { half: v3(0.1, 0.1, 0.1) }, 1.0));
+        }
+        let mut at = WORLD;
+        for i in 0..60 {
+            at = m.body(at, if i == 0 { v3(5.0, 0.0, 5.0) } else { v3(0.05, 0.0, 0.0) });
+            let mut j = Joint::hinge(V3::Y);
+            j.friction = 0.01;
+            m.joint(at, j);
+            let mut g = Geom::new(Shape::Sphere { r: 0.01 }, 0.1);
+            g.friction = 0.0;
+            m.geom(at, g);
+        }
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        for _ in 0..300 {
+            s.step();
+        }
+        assert!(s.is_finite() && s.pose[2].p.z > 0.29, "{:?}", s.pose[2].p);
+    }
+
+    /// Small errors may stay for some time. But solving for them must not be the cause of the next ones.
+    #[test]
+    fn a_resting_tower_is_left_alone() {
+        for boxes in [5, 8, 10] {
+            let mut m = Model::new();
+            m.dt = 0.004;
+            m.ground();
+            for i in 0..boxes {
+                let b = m.body(WORLD, v3(0.0, 0.0, 0.1 + 0.2 * i as f64));
+                m.joint(b, Joint::free());
+                m.geom(b, Geom::new(Shape::Box { half: v3(0.1, 0.1, 0.1) }, 1.0));
+            }
+            let mut s = Sim::new(Arc::new(m.finalize()));
+            for (i, v) in s.v.iter_mut().enumerate() {
+                *v = 0.03 * (12.9898 * (i + 1) as f64).sin();
+            }
+            let mut solved = 0;
+            for i in 0..2000 {
+                s.step();
+                solved += (i >= 1000 && s.quiet == 0) as usize;
+            }
+            assert!(solved < 100, "{boxes} boxes: {solved} of 1000 steps had to be solved for");
+            let top = s.v.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+            assert!(top < 5e-5, "{boxes} boxes still move at {top} m/s");
+        }
     }
 
     #[test]
