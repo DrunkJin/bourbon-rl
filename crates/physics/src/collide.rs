@@ -367,7 +367,14 @@ fn reach(r: &M3, h: V3, n: V3) -> f64 {
 /// by more than their `way` can be the one along which they meet, for there they overlap all the time. Returns the
 /// best of the others, their distance along it, seen from the side where the second box started, and this side.
 fn meeting_axis(before: &Before, a: &Pose, ha: V3, b: &Pose, hb: V3) -> (usize, f64, bool) {
-    let (old, new) = (separations(&before.a, ha, &before.b, hb), separations(a, ha, b, hb));
+    let new = separations(a, ha, b, hb);
+    // The axes at the end, seen at the start: those of a turning box may have come to point the other way.
+    let (ra, rb) = (a.q.matrix(), b.q.matrix());
+    let (qa, qb, d) = (before.a.q.matrix(), before.b.q.matrix(), before.b.p - before.a.p);
+    let old: [(f64, f64); 15] = std::array::from_fn(|k| match axis_of(&ra, &rb, k) {
+        Some(n) => (n.dot(d), reach(&qa, ha, n) + reach(&qb, hb, n)),
+        None => (0.0, f64::INFINITY),
+    });
     let apart = |(along, reach): (f64, f64)| along.abs() - reach;
     let least = old.iter().fold(f64::NEG_INFINITY, |m, x| m.max(apart(*x))).min(0.0) - before.way;
     let best = |axes: std::ops::Range<usize>| {
@@ -393,9 +400,66 @@ fn still_apart(before: &Before, a: &Pose, ha: V3, b: &Pose, hb: V3, most: f64) -
         if along.abs() - reach(&ra, ha, n) - reach(&rb, hb, n) < -most {
             return false;
         }
+        // The same axis, not the one that turned with the boxes: that may point the other way by now.
         let (qa, qb) = sides.get_or_insert_with(|| (before.a.q.matrix(), before.b.q.matrix()));
-        axis_of(qa, qb, k).is_some_and(|n| (n.dot(old) >= 0.0) == (along >= 0.0))
+        let was = if along >= 0.0 { n.dot(old) } else { -n.dot(old) };
+        was - reach(qa, ha, n) - reach(qb, hb, n) >= -most
     })
+}
+
+/// How far a shape reaches from its origin along `n`. A plane ends there.
+fn ahead(s: &Shape, pose: &Pose, n: V3) -> f64 {
+    let n = pose.q.conj().rotate(n);
+    match s {
+        Shape::Hull(h) => h.points.iter().fold(f64::NEG_INFINITY, |m, p| m.max(p.dot(n))),
+        Shape::Box { half } => half.x * n.x.abs() + half.y * n.y.abs() + half.z * n.z.abs(),
+        Shape::Sphere { r } => *r,
+        Shape::Capsule { r, half } => r + half * n.z.abs(),
+        Shape::Plane | Shape::Terrain => 0.0,
+    }
+}
+
+/// Contacts of two shapes that met on the way and left each other again before its end. `at` tells where they are
+/// after a part of the way. Returns the part after which they met, and how deep they got into each other.
+pub fn collide_between(sa: &Shape, sb: &Shape, before: &Before, at: impl Fn(f64) -> (Pose, Pose), most: f64, out: &mut Vec<Hit>) -> Option<(f64, f64)> {
+    let from = out.len();
+    let look = |t: f64, out: &mut Vec<Hit>| {
+        out.truncate(from);
+        let (a, b) = at(t);
+        if (b.p - a.p).norm() < sa.bounding_radius() + sb.bounding_radius() {
+            collide(sa, &a, sb, &b, 0.0, out);
+        }
+        out[from..].iter().fold(0.0f64, |deep, h| deep.max(-h.gap))
+    };
+    // No step goes past the thinner halves of both.
+    let steps = (before.way / (sa.inner_radius() + sb.inner_radius())).ceil().min(64.0);
+    let mut met = None;
+    let mut deepest = 0.0f64;
+    for i in 1..steps as usize {
+        let deep = look(i as f64 / steps, out);
+        if deep > most && met.is_none() {
+            met = Some(i as f64 / steps);
+        }
+        deepest = deepest.max(deep);
+    }
+    let Some(met) = met else {
+        out.truncate(from);
+        return None;
+    };
+    let (mut lo, mut hi) = (met - 1.0 / steps, met);
+    // Where they only just touch, the normal is that of the sides that met.
+    for _ in 0..6 {
+        let t = 0.5 * (lo + hi);
+        if look(t, out) > most { hi = t } else { lo = t }
+    }
+    look(hi, out);
+    let first = out[from..].iter().min_by(|x, y| x.gap.total_cmp(&y.gap)).copied()?;
+    let was = first.n.dot(before.b.p - before.a.p) - ahead(sa, &before.a, first.n) - ahead(sb, &before.b, -first.n);
+    if was < -most {
+        out.truncate(from);
+        return None;
+    }
+    Some((hi, deepest))
 }
 
 /// Corners of two boxes or hulls that got through a face of the other one, where `n` points from the first to the
@@ -431,6 +495,9 @@ fn pierced(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, n: V3, out: &mut Vec<Hit>
 
 /// What `collide_sunk` found.
 pub enum Sunk {
+    /// They cannot have met.
+    Never,
+    /// They do not overlap at the end.
     No,
     /// By so much, with the contacts at the end of the way.
     By(f64),
@@ -443,7 +510,7 @@ pub enum Sunk {
 pub fn collide_sunk(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, before: Before, most: f64, margin: f64, out: &mut Vec<Hit>) -> Sunk {
     if let (Shape::Box { half: ha }, Shape::Box { half: hb }) = (sa, sb) {
         if still_apart(&before, a, *ha, b, *hb, most) {
-            return Sunk::No;
+            return Sunk::Never;
         }
         let old = separations(&before.a, *ha, &before.b, *hb);
         let old = old.iter().fold(f64::NEG_INFINITY, |m, x| m.max(x.0.abs() - x.1)).min(0.0);
@@ -454,15 +521,6 @@ pub fn collide_sunk(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, before: Before, 
         box_box(a, *ha, b, *hb, Some(before), margin, out);
         return Sunk::By(sunk);
     }
-    // How far a shape reaches from its origin along `n`. A plane ends there.
-    let ahead = |s: &Shape, pose: &Pose, n: V3| {
-        let n = pose.q.conj().rotate(n);
-        match s {
-            Shape::Hull(h) => h.points.iter().fold(f64::NEG_INFINITY, |m, p| m.max(p.dot(n))),
-            Shape::Box { half } => half.x * n.x.abs() + half.y * n.y.abs() + half.z * n.z.abs(),
-            _ => 0.0,
-        }
-    };
     let from = out.len();
     let nearest = |hits: &[Hit]| hits.iter().copied().min_by(|x, y| x.gap.total_cmp(&y.gap));
     let along = |n: V3| n.dot(before.b.p - before.a.p) - ahead(sa, &before.a, n) - ahead(sb, &before.b, -n);
@@ -471,7 +529,7 @@ pub fn collide_sunk(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, before: Before, 
     if let Shape::Plane = sa {
         let up = a.q.rotate(V3::Z);
         if up.dot(b.p - a.p) - ahead(sb, b, -up) >= -most {
-            return Sunk::No;
+            return Sunk::Never;
         }
         old = along(up);
         collide(sa, a, sb, b, margin, out);

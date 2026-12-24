@@ -151,6 +151,16 @@ impl Shape {
             Shape::Hull(ref h) => h.radius,
         }
     }
+
+    /// Radius of a ball around the origin that fits in.
+    pub(crate) fn inner_radius(&self) -> f64 {
+        match *self {
+            Shape::Plane | Shape::Terrain => f64::INFINITY,
+            Shape::Sphere { r } | Shape::Capsule { r, .. } => r,
+            Shape::Box { half } => half.x.min(half.y).min(half.z),
+            Shape::Hull(ref h) => h.inner,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -257,6 +267,15 @@ pub enum Integrator {
     Rk4,
 }
 
+/// Are two geoms looked at again where a step ends, if they move fast?
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Flies {
+    No,
+    /// Only if something made them faster within the step. A ball or a capsule meets a plane where it seems to.
+    WhenHit,
+    Yes,
+}
+
 /// A free body that carries no joints.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spin {
@@ -324,7 +343,7 @@ pub struct Model {
     /// Geoms that can touch something and move.
     pub(crate) live_geoms: Vec<usize>,
     /// Of each pair: do both have edges, and are they on free bodies? One may be a plane, or stand still.
-    pub(crate) pair_flies: Vec<bool>,
+    pub(crate) pair_flies: Vec<Flies>,
     /// The moving geoms of those pairs, and those that can touch a plane: which of `spins` they belong to, and the largest distance of their points
     /// from the center of mass.
     pub(crate) flying: Vec<(usize, usize, f64)>,
@@ -682,6 +701,14 @@ impl Model {
     }
 
     fn find_reach(&mut self) {
+        // Planes come first: what looks for contacts with them relies on that.
+        let flat = |g: usize| matches!(self.geoms[g].shape, Shape::Plane);
+        let mut pairs: Vec<_> = self.pairs.iter().zip(&self.pair_friction)
+            .map(|(&(a, b), &f)| if flat(b) && !flat(a) { ((b, a), f) } else { ((a, b), f) })
+            .collect();
+        pairs.sort_by_key(|p| p.0);
+        self.pairs = pairs.iter().map(|p| p.0).collect();
+        self.pair_friction = pairs.iter().map(|p| p.1).collect();
         let radius = |g: usize| self.geoms[g].shape.bounding_radius();
         self.pair_reach =
             self.pairs.iter().map(|&(a, b)| radius(a) + radius(b) + crate::sim::MARGIN).collect();
@@ -693,11 +720,15 @@ impl Model {
         let flies = |g: usize| self.geom_flight[g].is_some();
         let known = |g: usize| edged(g) && (flies(g) || self.geoms[g].body == WORLD || self.stands_still(self.geoms[g].body));
         let flat = |g: usize| matches!(self.geoms[g].shape, Shape::Plane);
-        let of = |(a, b): (usize, usize)| (known(a) || flat(a)) && (known(b) || flat(b)) && (edged(a) && flies(a) || edged(b) && flies(b));
+        let of = |(a, b): (usize, usize)| match () {
+            _ if flat(a) && flies(b) && !edged(b) => Flies::WhenHit,
+            _ if (flat(a) || known(a)) && known(b) && (flies(a) || flies(b)) => Flies::Yes,
+            _ => Flies::No,
+        };
         self.pair_flies = self.pairs.iter().map(|&pair| of(pair)).collect();
         self.flying = (0..self.geoms.len())
             .filter(|&g| {
-                let of = |(&(a, b), &x): (&(usize, usize), &bool)| (x || flat(a) || flat(b)) && (a == g || b == g);
+                let of = |(&(a, b), &x): (&(usize, usize), &Flies)| x != Flies::No && (a == g || b == g);
                 self.pairs.iter().zip(&self.pair_flies).any(of)
             })
             .filter_map(|g| {

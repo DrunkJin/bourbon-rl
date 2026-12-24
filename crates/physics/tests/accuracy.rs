@@ -295,3 +295,122 @@ fn thin_mesh_plates_stop_each_other() {
         }
     }
 }
+
+/// Bodies in a line above each other, falling without gravity: half sizes or radii (m), heights, and speeds.
+fn line(world: &[(Shape, f64)], bodies: &[(Shape, f64, f64)], bounce: f64) -> Sim {
+    let mut m = Model::new();
+    (m.dt, m.gravity) = (0.004, V3::ZERO);
+    for (shape, z) in world {
+        m.geom(WORLD, Geom::new(shape.clone(), 0.0).at(V3::Z * *z).friction(0.0));
+    }
+    for (shape, ..) in bodies {
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(shape.clone(), 1.0).friction(0.0).bounce(bounce));
+    }
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    for (i, (_, z, speed)) in bodies.iter().enumerate() {
+        s.set_free_pose(i, Pose { p: V3::Z * *z, q: Quat::IDENTITY });
+        s.v[6 * i + 2] = *speed;
+    }
+    s
+}
+
+/// A resting box that a fast one hits may reach the ground within the same step.
+#[test]
+fn a_body_that_is_hit_does_not_sink_into_the_next() {
+    let cube = Shape::Box { half: v3(0.05, 0.05, 0.05) };
+    let slab = Shape::Box { half: v3(1.0, 1.0, 0.05) };
+    for ground in [(Shape::Plane, 0.0), (slab, -0.05)] {
+        for speed in [0.0, -1.5] {
+            let mut s = line(&[ground.clone()], &[(cube.clone(), 0.063, speed), (cube.clone(), 0.163, -10.0)], 0.0);
+            for _ in 0..5 {
+                s.step();
+                assert!(s.pose[1].p.z > 0.0499 && s.pose[2].p.z - s.pose[1].p.z > 0.0999, "{:?}", s.pose);
+            }
+        }
+    }
+}
+
+/// The order in which shapes are added does not matter for how far ahead the ground is seen.
+#[test]
+fn the_ground_may_come_last() {
+    let run = |last: bool| {
+        let mut m = Model::new();
+        (m.dt, m.gravity) = (0.004, V3::ZERO);
+        let ground = Geom::new(Shape::Plane, 0.0);
+        if !last {
+            m.geom(WORLD, ground.clone());
+        }
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Sphere { r: 0.05 }, 1.0));
+        if last {
+            m.geom(WORLD, ground);
+        }
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        s.set_free_pose(0, Pose { p: V3::Z * 0.065, q: Quat::IDENTITY });
+        s.v[2] = -10.0;
+        s.step();
+        (s.pose[1].p.z, s.v[2])
+    };
+    assert_eq!(run(true), run(false));
+    assert!(run(true).0 > 0.0499);
+}
+
+/// Three balls that hit the ground and each other at once: each wants to leave the next as fast as it came, which would
+/// add up to more energy than there was. Another ball far away bounces as it should.
+#[test]
+fn bounces_in_a_chain_gain_no_energy() {
+    let ball = |i: usize, speed: f64| (Shape::Sphere { r: 0.05 }, 0.05 + 0.1 * i as f64, speed);
+    let mut s = line(&[(Shape::Plane, 0.0)], &[ball(0, -0.4), ball(1, -2.0), ball(2, -0.4), ball(9, 0.0)], 1.0);
+    s.set_free_pose(3, Pose { p: v3(1.0, 0.0, 0.05), q: Quat::IDENTITY });
+    s.v[18 + 2] = -2.0;
+    s.forward();
+    let before = s.energy();
+    s.step();
+    assert!((s.energy() / before - 1.0).abs() < 1e-6, "{} after {before}", s.energy());
+    assert!((s.v[20] - 2.0).abs() < 1e-6 && s.v[14] > 1.0, "{:?}", s.v);
+}
+
+/// Thin rods that tumble and hit each other. The momentum of a turned rod with the same angular velocity is another one:
+/// that once made the energy ten times as large in one step.
+#[test]
+fn hits_of_tumbling_rods_keep_momentum_and_gain_no_energy() {
+    let half = v3(0.15, 0.004, 0.004);
+    let mut m = Model::new();
+    (m.dt, m.gravity) = (0.004, V3::ZERO);
+    for _ in 0..2 {
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Box { half }, 1.0).friction(0.0));
+    }
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    let mut x = 88172645463325252u64;
+    let mut random = |to: f64| {
+        (x ^= x << 13, x ^= x >> 7, x ^= x << 17);
+        to * ((x >> 10) as f64 / (1u64 << 53) as f64 - 1.0)
+    };
+    let mut hits = 0;
+    for _ in 0..5000 {
+        s.reset();
+        for i in 0..2 {
+            let q = Quat { w: random(1.0), v: v3(random(1.0), random(1.0), random(1.0)) }.normalized();
+            s.set_free_pose(i, Pose { p: v3(random(0.03), random(0.03), 0.02 * i as f64), q });
+            for k in 0..3 {
+                (s.v[6 * i + k], s.v[6 * i + 3 + k]) = (random(5.0), random(60.0));
+            }
+        }
+        s.forward();
+        let (energy, (p, l)) = (s.energy(), s.momentum());
+        s.step();
+        hits += s.contacts.iter().any(|c| c.impulse[0] > 0.0) as usize;
+        // Overlaps at the start are pushed apart, which moves the centers of mass and so the momentum about the origin.
+        if s.contacts.iter().all(|c| c.gap > 0.0) {
+            let (p1, l1) = s.momentum();
+            assert!(s.energy() < 1.02 * energy, "{} after {energy}", s.energy());
+            assert!((p1 - p).norm() < 1e-9 * p.norm() && (l1 - l).norm() < 1e-9, "{l1:?} after {l:?}");
+        }
+    }
+    assert!(hits > 500, "{hits}");
+}
