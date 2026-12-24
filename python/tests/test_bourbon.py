@@ -3,12 +3,18 @@ import math
 import threading
 import time
 import urllib.request
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 import bourbon as bb
 from bourbon.train import _config
+
+
+def test_the_package_tells_its_version():
+    text = (Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    assert f'\nversion = "{bb.__version__}"\n' in text
 
 
 def pendulum(**options):
