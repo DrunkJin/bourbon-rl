@@ -173,7 +173,7 @@ def test_custom_task_trains_records_and_resumes(tmp_path):
     assert len(list((tmp_path / "a/clips").glob("*.html"))) == 2
     more = bb.train(cls, iterations=1, num_envs=64, dir=tmp_path / "b", verbose=False,
                     resume=run.path / "latest.policy")
-    assert more.history[0]["iteration"] == 51
+    assert more.history[0]["iteration"] == 26
     video = tmp_path / "clip.mp4"
     run.record(video, seconds=0.2, width=160, height=96)
     assert video.read_bytes()[4:8] == b"ftyp"

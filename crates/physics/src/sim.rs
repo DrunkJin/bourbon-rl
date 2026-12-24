@@ -30,6 +30,10 @@ const SWEEPS: usize = 3;
 const MOST_INFLUENCE: usize = 48;
 /// How hard contacts push back in Newton steps, relative to what stops one body.
 const STIFF: f64 = 1e6;
+/// Newton steps begin when more sweeps are left than this many times the price of one.
+const NEWTON_PAYS: f64 = 8.0;
+/// Jumps that may fail before a time step goes on without.
+const REFUSALS: usize = 2;
 /// Newton steps in a row, at most.
 const NEWTON_STEPS: usize = 8;
 /// Contacts are created slightly before touching.
@@ -909,6 +913,7 @@ impl Sim {
         self.start_w.clone_from(&self.w);
         let mut last_newton = f64::INFINITY;
         let mut stuck = 0;
+        let mut refused = 0;
         let mut states = !0;
         // Error before the last jump, until the next sweep judges it.
         let mut jumped = None;
@@ -928,6 +933,7 @@ impl Sim {
                         break;
                     }
                     self.start_w.copy_from_slice(&self.w);
+                    refused += 1;
                     continue;
                 }
             }
@@ -941,7 +947,7 @@ impl Sim {
                 }
                 break;
             }
-            if by_influence && energy < 0.3 * last_newton {
+            if by_influence && refused < REFUSALS && energy < 0.3 * last_newton {
                 // Newton steps, once two sweeps in a row leave all contacts in the same state.
                 let now = self.states();
                 if now == states {
@@ -959,6 +965,15 @@ impl Sim {
                     }
                 }
                 states = now;
+            }
+            if k + 1 >= due {
+                // Sweeps take off about the same part of the error each time. Newton steps only pay if
+                // many more of them would be needed.
+                let falls = -0.5 * (energy / last_energy).ln();
+                let left = (change / tolerance).ln() / falls.max(1e-3);
+                if last_newton.is_infinite() && left < NEWTON_PAYS * self.newton_price() {
+                    due = k + 2;
+                }
             }
             if k + 1 >= due {
                 // Worth its price only while each time takes most of the error away. Otherwise the
@@ -1004,21 +1019,10 @@ impl Sim {
         }
     }
 
-    /// Solve for all contacts together, for problems with many of them. Sweeps pass a load on from
-    /// contact to contact, while this sees a whole stack at once.
-    ///
-    /// As if springs held each contact to its target speed, `STIFF` times harder than needed to stop
-    /// one body, on top of the present impulses. With friction limited by the present normal
-    /// impulses, the velocities then minimize a convex function, whose second derivative jumps
-    /// where a contact opens or slides (the augmented Lagrangian). Newton steps with a line search
-    /// always go down there. The new impulses are those of the springs.
-    ///
-    /// Returns how many sweeps would have taken as long, at most little more than `budget`.
-    #[inline(never)]
-    fn newton_steps(&mut self, tolerance: f64, budget: f64) -> f64 {
+    /// How many sweeps take about as long as one Newton step. Also finds the shape of its matrix.
+    fn newton_price(&mut self) -> f64 {
         let n = self.model.nv;
-        let (packed, dofs) = (&self.packed, &self.packed_dof);
-        let (column, column_dof) = (&self.column, &self.column_dof);
+        let (dofs, column_dof) = (&self.packed_dof, &self.column_dof);
         let w = &mut self.newton;
         w.first.clear();
         w.first.extend(0..n);
@@ -1033,7 +1037,26 @@ impl Sim {
         let sweep: usize = self.touches.iter().map(|t| 12 * t.len).sum();
         let build: usize = self.touches.iter().map(|t| 2 * t.len * t.len).sum();
         let solve: usize = w.first.iter().enumerate().map(|(i, f)| (i - f + 1).pow(2) / 2).sum();
-        let price = (build + solve) as f64 / sweep.max(1) as f64;
+        (build + solve) as f64 / sweep.max(1) as f64
+    }
+
+    /// Solve for all contacts together, for problems with many of them. Sweeps pass a load on from
+    /// contact to contact, while this sees a whole stack at once.
+    ///
+    /// As if springs held each contact to its target speed, `STIFF` times harder than needed to stop
+    /// one body, on top of the present impulses. With friction limited by the present normal
+    /// impulses, the velocities then minimize a convex function, whose second derivative jumps
+    /// where a contact opens or slides (the augmented Lagrangian). Newton steps with a line search
+    /// always go down there. The new impulses are those of the springs.
+    ///
+    /// Returns how many sweeps would have taken as long, at most little more than `budget`.
+    #[inline(never)]
+    fn newton_steps(&mut self, tolerance: f64, budget: f64) -> f64 {
+        let price = self.newton_price();
+        let n = self.model.nv;
+        let (packed, dofs) = (&self.packed, &self.packed_dof);
+        let (column, column_dof) = (&self.column, &self.column_dof);
+        let w = &mut self.newton;
         let mut spent = 0.0;
         w.h.resize(n * n, 0.0);
         w.x.clone_from(&self.w);
