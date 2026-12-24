@@ -414,6 +414,8 @@ fn meeting_axis(before: &Before, a: &Pose, ha: V3, b: &Pose, hb: V3, most: f64) 
     let end = best(&all);
     // Mostly it is the same axis from the start to the end.
     let (_, k, side) = if (first.1, first.2) == (end.1, end.2) { first } else { last_apart(before, a, b, thin(ha) + thin(hb), first, |a, b| Some(best(&separations(a, ha, b, hb))).filter(|x| x.0 > -most)) };
+    // Edges that ended up parallel have no axis any more.
+    let (k, side) = if all[k].1.is_finite() { (k, side) } else { (end.1, end.2) };
     let (along, reach) = all[k];
     (k, if side { along } else { -along } - reach, side, first.0)
 }
@@ -677,9 +679,7 @@ fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, given: Option<(usize, bool)>, mar
         let n = axis_of(&ra, &rb, k).unwrap_or(V3::Z);
         // From here on, `d` only tells on which side they are.
         let along = n.dot(d) * if side { 1.0 } else { -1.0 };
-        if along < 0.0 {
-            d = n * if side { 1.0 } else { -1.0 };
-        }
+        d = n * if side { 1.0 } else { -1.0 };
         if k < 6 {
             (face, edge.0) = ((0.0, k), f64::NEG_INFINITY);
         } else {
@@ -710,6 +710,9 @@ fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, given: Option<(usize, bool)>, mar
         let denom = 1.0 - uv * uv;
         let s = (uv * v.dot(w) - u.dot(w)) / denom;
         let t = (v.dot(w) - uv * u.dot(w)) / denom;
+        // The nearest points of edges that turned on after they met may be far beyond their ends.
+        let on = |x: f64, half: f64| if given.is_some() { x.clamp(-half, half) } else { x };
+        let (s, t) = (on(s, ha.get(i)), on(t, hb.get(j)));
         let p = (pa + u * s + pb + v * t) * 0.5;
         out.push(Hit { p, n, gap, feature: 100 + (i * 3 + j) as u32 });
         return 0.0;

@@ -559,3 +559,88 @@ fn bodies_that_rush_at_each_other_stop_where_they_met() {
         }
     }
 }
+
+/// Boxes whose middles come together in the step, and long ones whose nearest edges end up parallel.
+#[test]
+fn boxes_meet_from_the_side_where_they_were() {
+    let half = v3(0.01, 0.01, 0.01);
+    for shape in [Shape::Box { half }, Shape::Hull(Arc::new(Hull::cuboid(half)))] {
+        for (from, to) in [(-0.04, 0.0), (0.04, 0.0), (-0.04, 1e-9), (0.04, -1e-9), (-0.02, 0.0)] {
+            let body = (shape.clone(), 0.0, V3::X * from, V3::X * ((to - from) / 0.004), V3::ZERO);
+            let mut s = flying(false, &[(shape.clone(), V3::ZERO)], &[body], Integrator::SemiImplicit);
+            s.step();
+            assert!((s.q[0] - 0.02f64.copysign(from)).abs() < 1e-6, "{shape:?} from {from} to {to}: {}", s.q[0]);
+        }
+    }
+    let long = Shape::Box { half: v3(0.15, 0.01, 0.01) };
+    let turn = v3(0.0, 0.2, 0.2);
+    for share in [0.98, 0.999, 1.0, 1.001] {
+        let at = v3(0.0, 0.021, 0.021);
+        let body = (long.clone(), 0.0, at, at * -250.0, turn * (-250.0 * share));
+        let mut s = flying(false, &[(long.clone(), V3::ZERO)], &[body], Integrator::SemiImplicit);
+        s.set_free_pose(0, Pose { p: at, q: Quat::from_rotvec(turn) });
+        s.forward();
+        let before = s.energy();
+        s.step();
+        let deep = 0.02 - s.q[1].abs().max(s.q[2].abs());
+        assert!(s.is_finite() && s.energy() <= before && deep < 1e-3, "{share}: {} J of {before}, {deep} m deep", s.energy());
+    }
+}
+
+/// A slider would leave its support behind, but a wall stops it: the support must hold it still.
+#[test]
+fn what_a_wall_stops_does_not_fall_through_its_support() {
+    let cube = Shape::Box { half: v3(0.005, 0.005, 0.005) };
+    let wall = Shape::Box { half: v3(0.005, 0.05, 0.05) };
+    for gap in [0.000101, 0.0005, 0.002] {
+        let body = (cube.clone(), 0.0, V3::Z * (0.01 + gap), v3(10.0, 0.0, -0.75), V3::ZERO);
+        let mut s = flying(false, &[(cube.clone(), V3::ZERO), (wall.clone(), V3::X * 0.01)], &[body], Integrator::SemiImplicit);
+        s.step();
+        assert!(s.q[0].abs() < 1e-6 && s.q[2] > 0.01 - 1e-6, "{gap}: at {:?}", &s.q[..3]);
+    }
+}
+
+/// A moving base gives no more energy than the work it does: none if it only stands near, all of a bounce if it hits.
+#[test]
+fn a_moving_base_gives_the_work_that_it_does() {
+    let ball = |x: f64, v: f64| (BALL, 1.0, V3::X * x, V3::X * v, V3::ZERO);
+    // Three balls in a row that hit each other, and a fourth ball on the base just beside the last one.
+    let run = |glide: V3, balls: &[(Shape, f64, V3, V3, V3)], at: V3| {
+        let mut m = (*flying(false, &[(BALL, V3::X * -0.1)], balls, Integrator::SemiImplicit).model).clone();
+        let base = m.body(WORLD, at);
+        m.geom(base, Geom::new(BALL, 0.0).friction(0.0).bounce(1.0));
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        for (i, b) in balls.iter().enumerate() {
+            s.v[6 * i] = b.3.x;
+        }
+        s.glide(base, glide, V3::ZERO);
+        s.forward();
+        let before = s.energy();
+        s.step();
+        (before, s)
+    };
+    for glide in [V3::ZERO, V3::X * 1.0] {
+        let (before, s) = run(glide, &[ball(0.0, -0.4), ball(0.1, -2.0), ball(0.2, -0.4)], V3::X * 0.305);
+        assert!(s.energy() < before * (1.0 + 1e-6), "{glide:?}: {} J of {before}", s.energy());
+    }
+    let (_, s) = run(V3::X * -1.0, &[ball(0.0 + 0.2, 0.0)], V3::X * 0.3);
+    assert!((s.v[0] + 2.0).abs() < 1e-6, "a ball hit at 1 m/s leaves at {}", s.v[0]);
+}
+
+/// A strong drive may take a joint to its limit within one step from rest.
+#[test]
+fn rk4_stops_at_joint_limits() {
+    let mut m = Model::new();
+    (m.dt, m.gravity, m.integrator) = (0.004, V3::ZERO, Integrator::Rk4);
+    let slider = m.body(WORLD, V3::ZERO);
+    let j = m.joint(slider, Joint::slide(V3::X).limit(-1.0, 0.002));
+    m.actuator(j, Drive::Force { gear: 1.0 }, 1000.0);
+    m.geom(slider, Geom::new(BALL, 1.0));
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    s.ctrl[0] = 1000.0;
+    for _ in 0..5 {
+        s.step();
+        assert!(s.q[0] < 0.002 + 1e-6, "{}", s.q[0]);
+    }
+    assert!(s.time > 0.019 && s.q[0] > 0.0019);
+}

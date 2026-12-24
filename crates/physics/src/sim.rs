@@ -168,6 +168,8 @@ pub struct Sim {
     bounces: Vec<(usize, f64)>,
     /// Near pairs of `Model::pair_flies` that move fast.
     fast: Vec<u32>,
+    /// Those of them whose contacts `forget_missed` dropped.
+    missed: Vec<u32>,
     /// Velocities before the solver changed them, and as it sees them.
     start: (Vec<f64>, Vec<f64>),
     /// How far each geom of a free body goes, as far as that is known now.
@@ -561,6 +563,7 @@ impl Sim {
             hits: vec![],
             bounces: vec![],
             fast: vec![],
+            missed: vec![],
             start: (vec![], vec![]),
             goes: vec![0.0; model.geoms.len()],
             found: vec![],
@@ -741,9 +744,8 @@ impl Sim {
             if let Some(v) = v {
                 self.tree.v = v;
             }
-            if alone {
+            if alone && self.step_rk4() {
                 self.joint_held.fill(Default::default());
-                self.step_rk4();
                 return;
             }
         }
@@ -839,7 +841,8 @@ impl Sim {
         })
     }
 
-    fn step_rk4(&mut self) {
+    /// Returns whether it took the step: not if that would lead a joint past its limits.
+    fn step_rk4(&mut self) -> bool {
         let dt = self.model.dt;
         let (q0, v0) = (self.tree.q.clone(), self.tree.v.clone());
         let bases = self.gliding.then(|| self.tree.local.clone());
@@ -878,12 +881,21 @@ impl Sim {
         self.advance(&dq, dt);
         if let Some(bases) = &bases {
             self.tree.local.copy_from_slice(bases);
-            self.advance_bases(dt);
         }
         self.tree.v = v0;
+        let past = |j: &Joint| j.kind != JointKind::Free && j.limit.is_some_and(|(lo, hi)| !(lo..=hi).contains(&self.tree.q[j.qadr]));
+        if self.model.joints.iter().any(past) {
+            self.tree.q.copy_from_slice(&q0);
+            self.forward();
+            return false;
+        }
+        if bases.is_some() {
+            self.advance_bases(dt);
+        }
         axpy(dt, &dv, &mut self.tree.v);
         self.time += dt;
         self.forward();
+        true
     }
 
     fn detect(&mut self) {
@@ -891,6 +903,7 @@ impl Sim {
         std::mem::swap(&mut self.contacts, &mut self.old_contacts);
         self.contacts.clear();
         self.fast.clear();
+        self.missed.clear();
         let mut old = 0; // Both lists follow the order of `pairs`.
         for &pair in &self.near {
             let ((a, b), friction) = (model.pairs[pair as usize], model.pair_friction[pair as usize]);
@@ -1237,7 +1250,7 @@ impl Sim {
             let better = sunk < self.best.sunk;
             // Small depths that hardly shrink are not worth more: they are errors of the solver.
             if look == LOOKS || sunk > 0.5 * last && sunk < 10.0 * SUNK {
-                if !better {
+                if !better && self.best.sunk.is_finite() {
                     self.take_best();
                 }
                 return;
@@ -1323,6 +1336,7 @@ impl Sim {
             self.found.clear();
             if self.find_sunk_pair(i) <= SUNK {
                 self.contacts.drain(at..at + n);
+                self.missed.push(self.fast[i]);
             }
         }
         self.found.clear();
@@ -1341,7 +1355,8 @@ impl Sim {
         let mut sunk = 0.0f64;
         let pair = self.fast[i] as usize;
         let (a, b) = model.pairs[pair];
-        if self.goes[a] + self.goes[b] < STILL {
+        // What stopped may have done so where it still touches something that it would have left behind.
+        if self.goes[a] + self.goes[b] < STILL && !self.missed.contains(&self.fast[i]) {
             return 0.0;
         }
         let (ga, gb) = (&model.geoms[a], &model.geoms[b]);
@@ -1545,8 +1560,7 @@ impl Sim {
     /// a mean of two solutions, the one with bounces and one without. Both push within the friction cones, which are
     /// convex, and none of their contacts closes further than it may, so this holds for each mean of them. The energy
     /// is a quadratic function of their shares: bounce as much as it allows. Bodies that do not touch each other
-    /// have shares of their own. What moves by itself may give energy to those it touches, so for them only the first of
-    /// the two counts. Returns the same as `solve`, or 0 if all bounces are fine.
+    /// have shares of their own. Moving bases may give as much as the work that they do. Returns the same as `solve`, or 0 if all bounces are fine.
     fn tame_bounces(&mut self) -> f64 {
         let model = self.shared_model();
         // Bodies that hang together, by the least number of their trees.
@@ -1584,16 +1598,21 @@ impl Sim {
             sum
         };
         let (free, full) = (energy(&self.tree.free_w), energy(&self.w));
-        // What moves by itself may give energy to those it touches.
-        let mut driven = vec![false; model.trees];
-        if self.gliding {
-            for (t, c) in self.touches.iter().zip(&self.contacts) {
-                if t.len > 0 && (self.glides(c.geom_a) || self.glides(c.geom_b)) {
-                    driven[of(self.packed_dof[t.at] as usize)] = true;
+        // Moving bases do work on those they push, and only as much as that may be added.
+        let work = |sim: &Sim| {
+            let mut sum = vec![0.0; model.trees];
+            if sim.gliding {
+                for (t, c) in sim.touches.iter().zip(&sim.contacts).filter(|(t, _)| t.len > 0) {
+                    let [a, b] = [c.geom_a, c.geom_b].map(|g| sim.base_velocity(model.geoms[g].body, c.p));
+                    let ((t1, t2), l) = (c.n.tangents(), t.lambda);
+                    sum[of(sim.packed_dof[t.at] as usize)] += 2.0 * (c.n * l[0] + t1 * l[1] + t2 * l[2]).dot(a - b);
                 }
             }
-        }
-        let mut bad: Vec<bool> = (0..model.trees).map(|g| !driven[g] && !(full[g] <= free[g] * (1.0 + 1e-6))).collect();
+            sum
+        };
+        let given = work(self);
+        let more = |g: usize| full[g] - free[g] - given[g] > 1e-6 * (free[g] + given[g].abs());
+        let mut bad: Vec<bool> = (0..model.trees).map(|g| more(g) || full[g].is_nan()).collect();
         let mut unsolved = vec![false; model.trees];
         for &(i, plain) in &self.bounces {
             let t = &self.touches[i];
@@ -1630,8 +1649,9 @@ impl Sim {
             (r.lambda, r.step, r.search) = (r.held.start[0], 0.0, 0.0);
         }
         let first = self.solve_from_last();
-        // The largest share s with |w0 + s d|^2 no larger than before, or than without bounces.
+        // The largest share s with |w0 + s d|^2 no larger than before and what bases gave, or than without bounces.
         let none = energy(&self.w);
+        let least = work(self);
         let (mut cross, mut square) = (vec![0.0; model.trees], vec![0.0; model.trees]);
         for (d, ((w0, w1), b)) in self.w.iter().zip(&bouncing.0).zip(&before).enumerate() {
             cross[of(d)] += (w0 + b) * (w1 - w0);
@@ -1642,8 +1662,9 @@ impl Sim {
                 if !bad[g] || unsolved[g] {
                     return if bad[g] { 0.0 } else { 1.0 };
                 }
-                let room = (free[g] - none[g]).max(0.0);
-                let s = (room + cross[g] * cross[g] / square[g]).sqrt() / square[g].sqrt() - cross[g] / square[g];
+                let room = (free[g] + least[g] - none[g]).max(0.0);
+                let cross = cross[g] - 0.5 * (given[g] - least[g]);
+                let s = (room + cross * cross / square[g]).sqrt() / square[g].sqrt() - cross / square[g];
                 if s.is_finite() { s.clamp(0.0, 1.0) } else { 0.0 }
             })
             .collect();
