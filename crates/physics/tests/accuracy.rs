@@ -656,3 +656,47 @@ fn no_bounce_comes_a_step_late() {
         assert!((s.v[2] - 2.0).abs() < 1e-6, "{gap}: leaves at {}", s.v[2]);
     }
 }
+
+/// A hit is the same for those who move along: against a still plate, and against one that moves by itself.
+#[test]
+fn hits_on_moving_bases_are_like_those_on_still_ones() {
+    let half = v3(0.1, 0.06, 0.002);
+    for shape in [Shape::Box { half }, Shape::Hull(Arc::new(Hull::cuboid(half)))] {
+        let run = |at: V3, turn: V3, v: V3, w: V3, along: V3| {
+            let mut m = Model::new();
+            (m.dt, m.gravity) = (0.004, V3::ZERO);
+            let base = m.body(WORLD, V3::ZERO);
+            m.geom(base, Geom::new(shape.clone(), 0.0).friction(0.4).bounce(0.3));
+            let b = m.body(WORLD, V3::Z);
+            m.joint(b, Joint::free());
+            m.geom(b, Geom::new(shape.clone(), 1.0).friction(0.4).bounce(0.3));
+            let mut s = Sim::new(Arc::new(m.finalize()));
+            s.set_free_pose(0, Pose { p: at, q: Quat::from_rotvec(turn) });
+            let v = v + along;
+            s.v.copy_from_slice(&[v.x, v.y, v.z, w.x, w.y, w.z]);
+            s.glide(base, along, V3::ZERO);
+            let mut hit = false;
+            for _ in 0..4 {
+                s.step();
+                hit |= !s.contacts.is_empty();
+            }
+            (v3(s.q[0], s.q[1], s.q[2]) - s.pose[base].p, hit)
+        };
+        let mut seed = 5u64;
+        let mut random = |size: f64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 11) as f64 / 2f64.powi(52) - 1.0) * size
+        };
+        let mut other = 0;
+        for _ in 0..200 {
+            let at = v3(random(half.x), random(half.y), 0.029 + random(0.015));
+            let turn = v3(random(0.3), random(0.3), random(1.0));
+            let (v, w) = (v3(random(4.0), random(4.0), random(5.0) - 7.0), v3(random(40.0), random(40.0), random(40.0)));
+            let (still, moving) = (run(at, turn, v, w, V3::ZERO), run(at, turn, v, w, v3(random(5.0), random(5.0), random(5.0))));
+            assert_eq!(still.1, moving.1);
+            other += ((still.0 - moving.0).norm() > 1e-6) as usize;
+        }
+        // Hits at the edge between two solutions may take either.
+        assert!(other <= 10, "{shape:?}: {other} of 200 differ");
+    }
+}

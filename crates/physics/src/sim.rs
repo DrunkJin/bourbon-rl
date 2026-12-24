@@ -170,6 +170,8 @@ pub struct Sim {
     fast: Vec<u32>,
     /// Those of them whose contacts `forget_missed` dropped.
     missed: Vec<u32>,
+    /// Do geoms of moving bases have a `way` from the last step?
+    carried: bool,
     /// Velocities before the solver changed them, and as it sees them.
     start: (Vec<f64>, Vec<f64>),
     /// How far each geom of a free body goes, as far as that is known now.
@@ -564,6 +566,7 @@ impl Sim {
             bounces: vec![],
             fast: vec![],
             missed: vec![],
+            carried: false,
             start: (vec![], vec![]),
             goes: vec![0.0; model.geoms.len()],
             found: vec![],
@@ -682,6 +685,30 @@ impl Sim {
         linear + (Quat::from_rotvec(angular * dt).rotate(r) - r) * (1.0 / dt)
     }
 
+    /// Velocities of a geom of a moving base.
+    fn base_twist(&self, geom: usize) -> Sv {
+        let body = self.model.geoms[geom].body;
+        if !self.gliding || body == WORLD {
+            return Sv::default();
+        }
+        let root = self.model.root_of(body);
+        let (linear, angular) = self.glide[root];
+        Sv { a: angular, l: linear - angular.cross(self.tree.pose[root].p) }
+    }
+
+    /// Pose of a geom of the world or a moving base after the part `t` of the step.
+    fn carried_pose(&self, geom: usize, t: f64) -> Pose {
+        let (body, at) = (self.model.geoms[geom].body, self.tree.geom_pose[geom]);
+        if !self.gliding || body == WORLD {
+            return at;
+        }
+        let root = self.model.root_of(body);
+        let (linear, angular) = self.glide[root];
+        let (from, dt) = (self.tree.pose[root].p, self.model.dt * t);
+        let turn = Quat::from_rotvec(angular * dt);
+        Pose { p: from + linear * dt + turn.rotate(at.p - from), q: turn * at.q }
+    }
+
     /// Carry moving bases along for `dt`.
     fn advance_bases(&mut self, dt: f64) {
         if self.gliding {
@@ -784,6 +811,21 @@ impl Sim {
 
     /// Find the pairs that `detect` has to look at.
     fn look_around(&mut self) {
+        if self.gliding || self.carried {
+            self.carried = self.gliding;
+            let model = self.shared_model();
+            for (g, geom) in model.geoms.iter().enumerate() {
+                if model.geom_flight[g].is_none() && !matches!(geom.shape, Shape::Plane) {
+                    let way = if self.glides(g) {
+                        let turn = self.glide[model.root_of(geom.body)].1;
+                        (self.base_velocity(geom.body, self.tree.geom_pose[g].p).norm() + turn.norm() * geom.shape.bounding_radius()) * model.dt
+                    } else {
+                        0.0
+                    };
+                    (self.tree.way[g], self.goes[g]) = (way, way);
+                }
+            }
+        }
         self.near.clear();
         self.tree.near_pairs(&self.model, |_, pair| self.near.push(pair));
     }
@@ -929,7 +971,7 @@ impl Sim {
                 _ => apart = collide(&ga.shape, pa, &gb.shape, pb, MARGIN, &mut self.hits),
             }
             let way = self.tree.way[a] + self.tree.way[b];
-            if way >= STILL.max(apart) && model.pair_flies[pair as usize] == Flies::Yes && still {
+            if way >= STILL.max(apart) && model.pair_flies[pair as usize] == Flies::Yes {
                 self.fast.push(pair);
             }
             if self.hits.is_empty() {
@@ -1187,9 +1229,6 @@ impl Sim {
                 }
                 let (pa, pb) = (self.geom_at_start(a), self.geom_at_start(b));
                 let reach = self.tree.way[a] + self.tree.way[b] + model.pair_reach[i];
-                if self.glides(a) || self.glides(b) {
-                    continue;
-                }
                 let near = match model.geoms[a].shape {
                     Shape::Plane => pa.q.rotate(V3::Z).dot(pb.p - pa.p) < model.geoms[b].shape.bounding_radius() + way,
                     _ => (pb.p - pa.p).norm() < reach,
@@ -1323,7 +1362,7 @@ impl Sim {
             if n == 0 || matches!(model.geoms[a].shape, Shape::Plane) || self.contacts[at..at + n].iter().any(|c| c.gap <= SUNK) {
                 continue;
             }
-            let v = [a, b].map(|g| model.geom_flight[g].map_or(Sv::default(), |(k, _)| {
+            let v = [a, b].map(|g| model.geom_flight[g].map_or_else(|| self.base_twist(g), |(k, _)| {
                 let j = &model.joints[model.spins[k].joint];
                 let (q, v) = (&self.tree.q[j.qadr..], &self.tree.v[j.vadr..]);
                 let (from, w) = (v3(q[0], q[1], q[2]), v3(v[3], v[4], v[5]));
@@ -1348,7 +1387,7 @@ impl Sim {
         let model = self.shared_model();
         let [a, b] = [c.geom_a, c.geom_b].map(|g| match model.geom_flight[g] {
             Some((k, local)) if self.landed[k].0 == self.look => self.landed[k].1.pose * local,
-            _ => self.tree.geom_pose[g],
+            _ => self.carried_pose(g, 1.0),
         });
         self.hits.clear();
         collide(&model.geoms[c.geom_a].shape, &a, &model.geoms[c.geom_b].shape, &b, 0.0, &mut self.hits);
@@ -1363,6 +1402,13 @@ impl Sim {
     }
 
     fn find_sunk_pair(&mut self, i: usize) -> f64 {
+        let mut hits = std::mem::take(&mut self.hits);
+        let sunk = self.find_sunk_hits(i, &mut hits);
+        self.hits = hits;
+        sunk
+    }
+
+    fn find_sunk_hits(&mut self, i: usize, hits: &mut Vec<Hit>) -> f64 {
         let model = self.shared_model();
         let look = self.look;
         let mut sunk = 0.0f64;
@@ -1382,12 +1428,12 @@ impl Sim {
                 }
                 Landed { pose: to.1.pose * local, ..to.1 }
             }
-            None => Landed { pose: self.tree.geom_pose[g], ..Landed::default() },
+            None => Landed { pose: self.carried_pose(g, 1.0), v: self.base_twist(g), ..Landed::default() },
         });
         let tree = &self.tree;
         // Where a geom is after a part of the way. Its center of mass goes straight on.
         let between = |i: usize, t: f64| {
-            let Some((k, local)) = model.geom_flight[[a, b][i]] else { return start[i] };
+            let Some((k, local)) = model.geom_flight[[a, b][i]] else { return self.carried_pose([a, b][i], t) };
             let q = tree.turned(model, k, t);
             Pose { p: end[i].from + end[i].way * t - q.rotate(model.spins[k].com), q } * local
         };
@@ -1397,8 +1443,8 @@ impl Sim {
         let radii = ga.shape.bounding_radius() + gb.shape.bounding_radius();
         let far = (end[1].pose.p - end[0].pose.p).norm() > radii;
         let before = Before { a: start[0], b: start[1], way };
-        self.hits.clear();
-        let found = if far { Sunk::No } else { collide_sunk(&ga.shape, &end[0].pose, &gb.shape, &end[1].pose, before, SUNK, MARGIN, &mut self.hits) };
+        hits.clear();
+        let found = if far { Sunk::No } else { collide_sunk(&ga.shape, &end[0].pose, &gb.shape, &end[1].pose, before, SUNK, MARGIN, hits) };
         // The part of the way after which the contacts are what was found.
         let part = match found {
             // What turns far may reach further in between than at both ends.
@@ -1416,7 +1462,7 @@ impl Sim {
                 if way <= ga.shape.inner_radius() + gb.shape.inner_radius() {
                     return 0.0;
                 }
-                let Some((t, deep)) = collide_between(&ga.shape, &gb.shape, &before, |t| (between(0, t), between(1, t)), SUNK, &mut self.hits) else {
+                let Some((t, deep)) = collide_between(&ga.shape, &gb.shape, &before, |t| (between(0, t), between(1, t)), SUNK, hits) else {
                     return 0.0;
                 };
                 sunk = sunk.max(deep);
@@ -1427,11 +1473,15 @@ impl Sim {
             (Some(_), Some(_)) => (end[0].way + end[1].way) * 0.5,
             _ => end[0].way + end[1].way,
         };
-        for h in &self.hits {
+        for h in hits {
             // Seen from where the bodies are now. The gap is what it would have to be now, so that the velocities
             // that lead there leave what was found there.
             let p = h.p - back * part;
-            let gap = h.gap - h.n.dot(end[1].v.velocity_at(p) - end[0].v.velocity_at(p)) * (model.dt * part);
+            let v = |i: usize| match model.geom_flight[[a, b][i]] {
+                Some(_) => end[i].v.velocity_at(p),
+                None => self.base_velocity(model.geoms[[a, b][i]].body, p),
+            };
+            let gap = h.gap - h.n.dot(v(1) - v(0)) * (model.dt * part);
             self.found.push(Contact {
                 geom_a: a,
                 geom_b: b,
