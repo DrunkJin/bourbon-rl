@@ -644,3 +644,15 @@ fn rk4_stops_at_joint_limits() {
     }
     assert!(s.time > 0.019 && s.q[0] > 0.0019);
 }
+
+/// Boxes that would end the step only just in each other bounce in this step, not in the next one.
+#[test]
+fn no_bounce_comes_a_step_late() {
+    let cube = Shape::Box { half: v3(0.05, 0.05, 0.05) };
+    for gap in [0.0078, 0.00791, 0.00795, 0.007999] {
+        let body = (cube.clone(), 1.0, V3::Z * (0.1 + gap), V3::Z * -2.0, V3::ZERO);
+        let mut s = flying(false, &[(cube.clone(), V3::ZERO)], &[body], Integrator::SemiImplicit);
+        s.step();
+        assert!((s.v[2] - 2.0).abs() < 1e-6, "{gap}: leaves at {}", s.v[2]);
+    }
+}

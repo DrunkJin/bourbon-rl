@@ -1334,12 +1334,25 @@ impl Sim {
                 continue;
             }
             self.found.clear();
-            if self.find_sunk_pair(i) <= SUNK {
+            if self.find_sunk_pair(i) <= SUNK && !self.just_meet(&self.contacts[at].clone()) {
                 self.contacts.drain(at..at + n);
                 self.missed.push(self.fast[i]);
             }
         }
         self.found.clear();
+    }
+
+    /// Do the bodies of this contact just touch at the end of the step, on the sides that face each other now? What
+    /// `find_sunk_pair` found is less than it looks for then.
+    fn just_meet(&mut self, c: &Contact) -> bool {
+        let model = self.shared_model();
+        let [a, b] = [c.geom_a, c.geom_b].map(|g| match model.geom_flight[g] {
+            Some((k, local)) if self.landed[k].0 == self.look => self.landed[k].1.pose * local,
+            _ => self.tree.geom_pose[g],
+        });
+        self.hits.clear();
+        collide(&model.geoms[c.geom_a].shape, &a, &model.geoms[c.geom_b].shape, &b, 0.0, &mut self.hits);
+        self.hits.iter().any(|h| h.gap < 0.0 && h.n.dot(c.n) > 0.5)
     }
 
     /// Find contacts where fast bodies sink into each other within the step. Returns how far they do at most.

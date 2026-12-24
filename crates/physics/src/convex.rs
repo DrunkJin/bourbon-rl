@@ -2,7 +2,7 @@
 //! `crates/capi/src/gpu/hull.wgsl` does the same on the GPU.
 
 use crate::collide::Hit;
-use crate::hull::{Edge, Hull, MAX_CORNERS};
+use crate::hull::{Hull, MAX_CORNERS};
 use crate::math::*;
 use std::sync::LazyLock;
 
