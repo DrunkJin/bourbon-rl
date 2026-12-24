@@ -271,3 +271,27 @@ fn a_plate_in_a_slot_gains_no_energy() {
         assert!(s.energy() < 1.02 * before, "{} after {before}", s.energy());
     }
 }
+
+/// Thin plates made of meshes stop each other, also at an angle.
+#[test]
+fn thin_mesh_plates_stop_each_other() {
+    let shape = Shape::Hull(Arc::new(Hull::cuboid(v3(0.1, 0.1, 0.001))));
+    for speed in [2.0, 8.0, 16.0, 30.0] {
+        for k in 0..40 {
+            let mut m = Model::new();
+            (m.dt, m.gravity) = (0.004, V3::ZERO);
+            m.geom(WORLD, Geom::new(shape.clone(), 1.0));
+            let b = m.body(WORLD, V3::ZERO);
+            m.joint(b, Joint::free());
+            m.geom(b, Geom::new(shape.clone(), 1.0));
+            let mut s = Sim::new(Arc::new(m.finalize()));
+            let p = v3(0.0, 0.0, 0.05 + 0.003 * k as f64);
+            s.set_free_pose(0, Pose { p, q: Quat::axis_angle(V3::X, 0.2) });
+            s.v[2] = -speed;
+            for _ in 0..50 {
+                s.step();
+                assert!(s.pose[1].p.z > -0.002, "{speed} m/s, start {k}: {}", s.pose[1].p.z);
+            }
+        }
+    }
+}

@@ -398,6 +398,37 @@ fn still_apart(before: &Before, a: &Pose, ha: V3, b: &Pose, hb: V3, most: f64) -
     })
 }
 
+/// Corners of two boxes or hulls that got through a face of the other one, where `n` points from the first to the
+/// second one as they were before. Returns the least gap.
+fn pierced(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, n: V3, out: &mut Vec<Hit>) -> f64 {
+    let corners = |s: &Shape| match s {
+        Shape::Hull(h) => h.points.clone(),
+        Shape::Box { half } => (0..8).map(|i| corner(*half, i)).collect(),
+        _ => vec![],
+    };
+    // They did get through, so a corner a little beside the face came past its edge.
+    let slack = 0.05 * sa.bounding_radius().min(sb.bounding_radius());
+    let inside = |s: &Shape, p: V3| match s {
+        Shape::Hull(h) => h.planes.iter().all(|(n, d)| n.dot(p) <= d + slack),
+        Shape::Box { half } => (0..3).all(|k| p.get(k).abs() <= half.get(k) + slack),
+        _ => false,
+    };
+    let mut least = f64::INFINITY;
+    for (face, at, other, to, up, name) in [(sa, a, sb, b, n, 0), (sb, b, sa, a, -n, 1)] {
+        let top = corners(face).iter().fold(f64::NEG_INFINITY, |m, p| m.max(up.dot(at.apply(*p))));
+        for (i, p) in corners(other).iter().enumerate() {
+            let p = to.apply(*p);
+            let gap = up.dot(p) - top;
+            // Where the corner went in.
+            if gap < 0.0 && inside(face, at.q.conj().rotate(p - up * gap - at.p)) {
+                least = least.min(gap);
+                out.push(Hit { p: p - up * (0.5 * gap), n, gap, feature: 0x80000 + 2 * i as u32 + name });
+            }
+        }
+    }
+    least
+}
+
 /// What `collide_sunk` found.
 pub enum Sunk {
     No,
@@ -434,11 +465,15 @@ pub fn collide_sunk(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, before: Before, 
     };
     let from = out.len();
     let nearest = |hits: &[Hit]| hits.iter().copied().min_by(|x, y| x.gap.total_cmp(&y.gap));
+    let along = |n: V3| n.dot(before.b.p - before.a.p) - ahead(sa, &before.a, n) - ahead(sb, &before.b, -n);
+    // The gap before.
+    let old;
     if let Shape::Plane = sa {
         let up = a.q.rotate(V3::Z);
         if up.dot(b.p - a.p) - ahead(sb, b, -up) >= -most {
             return Sunk::No;
         }
+        old = along(up);
         collide(sa, a, sb, b, margin, out);
     } else {
         collide(sa, a, sb, b, margin.max(before.way), out);
@@ -447,21 +482,26 @@ pub fn collide_sunk(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, before: Before, 
             out.truncate(from);
             return Sunk::No;
         }
-        let mut old = vec![];
-        collide(sa, &before.a, sb, &before.b, margin.max(before.way), &mut old);
+        let mut hits = vec![];
+        collide(sa, &before.a, sb, &before.b, margin.max(before.way), &mut hits);
+        let first = nearest(&hits);
         // Apart, or least deep, on the other side.
-        if nearest(&old).is_some_and(|old| old.gap > -most && old.n.dot(now.n) < -0.5) {
+        if let Some(first) = first.filter(|old| old.gap > -most && old.n.dot(now.n) < -0.5) {
             out.truncate(from);
-            out.append(&mut old);
+            let least = pierced(sa, a, sb, b, first.n, out);
+            if least < -most {
+                return Sunk::By(-least);
+            }
+            out.truncate(from);
+            out.append(&mut hits);
             return Sunk::Through;
         }
+        old = first.map_or(0.0, |x| x.gap);
     }
     let Some(now) = nearest(&out[from..]) else { return Sunk::No };
-    let n = now.n;
-    // How far they were apart along the same normal.
-    let old = n.dot(before.b.p - before.a.p) - ahead(sa, &before.a, n) - ahead(sb, &before.b, -n);
     let sunk = old.min(0.0) - now.gap;
-    if old < -before.way || sunk <= most {
+    // Along a normal along which they overlapped by more than their way before, they cannot have met.
+    if along(now.n) < -before.way || sunk <= most {
         out.truncate(from);
         return Sunk::No;
     }
