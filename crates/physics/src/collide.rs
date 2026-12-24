@@ -432,7 +432,7 @@ pub fn collide_between(sa: &Shape, sb: &Shape, before: &Before, at: impl Fn(f64)
         out[from..].iter().fold(0.0f64, |deep, h| deep.max(-h.gap))
     };
     // No step goes past the thinner halves of both.
-    let steps = (before.way / (sa.inner_radius() + sb.inner_radius())).ceil().min(64.0);
+    let steps = (before.way / (sa.inner_radius() + sb.inner_radius())).ceil().min(1000.0);
     let mut met = None;
     let mut deepest = 0.0f64;
     for i in 1..steps as usize {

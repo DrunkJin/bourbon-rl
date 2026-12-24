@@ -414,3 +414,106 @@ fn hits_of_tumbling_rods_keep_momentum_and_gain_no_energy() {
     }
     assert!(hits > 500, "{hits}");
 }
+
+/// Free bodies without weight at a time step of 4 ms: shape, bounce, position, velocity, and angular velocity.
+fn flying(ground: bool, still: &[(Shape, V3)], bodies: &[(Shape, f64, V3, V3, V3)], integrator: Integrator) -> Sim {
+    let mut m = Model::new();
+    (m.dt, m.gravity, m.integrator) = (0.004, V3::ZERO, integrator);
+    if ground {
+        m.ground();
+    }
+    for (shape, at) in still {
+        m.geom(WORLD, Geom::new(shape.clone(), 0.0).at(*at).friction(0.0));
+    }
+    for (shape, bounce, at, ..) in bodies {
+        let b = m.body(WORLD, *at);
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(shape.clone(), 1.0).friction(0.0).bounce(*bounce));
+    }
+    // Nothing touches this one. It moves only if told to.
+    m.body(WORLD, V3::X * 50.0);
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    for (i, &(.., v, w)) in bodies.iter().enumerate() {
+        s.v[6 * i..6 * i + 6].copy_from_slice(&[v.x, v.y, v.z, w.x, w.y, w.z]);
+    }
+    s
+}
+
+const BALL: Shape = Shape::Sphere { r: 0.05 };
+const PLATE: Shape = Shape::Box { half: V3 { x: 0.1, y: 0.1, z: 0.002 } };
+
+/// Bodies that start only now to be fast, with either integrator, or while something else moves by itself.
+#[test]
+fn fast_bodies_do_not_need_company_to_be_seen() {
+    for integrator in [Integrator::SemiImplicit, Integrator::Rk4] {
+        for glide in [false, true] {
+            for (shape, half) in [(BALL, 0.05), (PLATE, 0.002)] {
+                for speed in [10.0, 160.0] {
+                    let body = (shape.clone(), 0.0, V3::Z * (half + 0.013), V3::Z * -speed, V3::ZERO);
+                    let mut s = if let Shape::Sphere { .. } = shape {
+                        flying(true, &[], &[body], integrator)
+                    } else {
+                        let mut body = body;
+                        body.2.z += half;
+                        flying(false, &[(PLATE, V3::ZERO)], &[body], integrator)
+                    };
+                    if glide {
+                        s.glide(2, V3::X * 0.01, V3::ZERO);
+                    }
+                    s.step();
+                    let least = if let Shape::Sphere { .. } = shape { half } else { 2.0 * half };
+                    assert!(s.pose[1].p.z > least - 1e-4, "{integrator:?} {glide} {shape:?} {speed}: {}", s.pose[1].p.z);
+                }
+            }
+        }
+    }
+}
+
+/// A ball that rises from the ground at 8 m/s is hit from above, and falls as fast as it rose.
+#[test]
+fn a_body_that_turns_back_meets_the_ground() {
+    let ball = |z: f64, v: f64| (BALL, 1.0, V3::Z * z, V3::Z * v, V3::ZERO);
+    for up in [7.9, 8.0, 10.0] {
+        let mut s = flying(true, &[], &[ball(0.065, up), ball(0.165, -8.0)], Integrator::SemiImplicit);
+        s.step();
+        assert!(s.pose[1].p.z > 0.05 - 1e-4, "{up}: {}", s.pose[1].p.z);
+    }
+}
+
+/// What moves by itself gives energy only to those that it touches.
+#[test]
+fn a_base_that_moves_far_away_gives_no_energy() {
+    let ball = |i: usize, v: f64| (BALL, 1.0, V3::Z * (0.05 + 0.1 * i as f64), V3::Z * v, V3::ZERO);
+    let mut s = flying(true, &[], &[ball(0, -0.4), ball(1, -2.0), ball(2, -0.4)], Integrator::SemiImplicit);
+    s.forward();
+    let before = s.energy();
+    s.glide(4, V3::X * 0.01, V3::ZERO);
+    s.step();
+    assert!((s.energy() / before - 1.0).abs() < 1e-6, "{} after {before}", s.energy());
+}
+
+/// Two bodies pass beside each other: one has left before the other comes down to it.
+#[test]
+fn bodies_that_pass_beside_each_other_do_not_touch() {
+    let half = v3(0.05, 0.05, 0.005);
+    let body = (Shape::Box { half }, 0.0, v3(0.099, 0.0, 0.019), v3(5.0, 0.0, -5.0), V3::ZERO);
+    let mut s = flying(false, &[(Shape::Box { half }, V3::ZERO)], &[body], Integrator::SemiImplicit);
+    s.step();
+    assert_eq!(&s.v[..6], &[5.0, 0.0, -5.0, 0.0, 0.0, 0.0]);
+}
+
+/// Copies that step together see the same contacts as one that steps alone, also when they fly fast.
+#[test]
+fn fast_bodies_step_the_same_together() {
+    let edge = Shape::Hull(Arc::new(Hull::cuboid(v3(0.05, 0.05, 0.002))));
+    let ball = flying(true, &[], &[(BALL, 0.7, V3::Z * 0.085, v3(5.0, 0.0, -5.0), v3(0.0, -300.0, 0.0))], Integrator::SemiImplicit);
+    let plate = flying(false, &[(edge.clone(), V3::ZERO)], &[(edge, 0.0, v3(0.04, 0.0, 0.05), v3(6.0, 0.0, -8.0), V3::ZERO)], Integrator::SemiImplicit);
+    for mut alone in [ball, plate] {
+        let mut together = vec![alone.clone(); WIDTH];
+        (0..3).for_each(|_| alone.step());
+        Team::new(&alone.model).step(&mut together, 3, |_, _| {});
+        for s in &together {
+            assert_eq!((&s.q[..], &s.v[..]), (&alone.q[..], &alone.v[..]));
+        }
+    }
+}

@@ -92,6 +92,16 @@ impl Tree {
     }
 }
 
+impl Tree {
+    /// Orientation of that body after a part `t` of the step.
+    pub(crate) fn turned(&self, model: &Model, k: usize, t: f64) -> Quat {
+        let (f, spin) = (&self.flights[k], &model.spins[k]);
+        let j = &model.joints[spin.joint];
+        let (q, v) = (&self.q[j.qadr + 3..j.qadr + 7], &self.v[j.vadr + 3..j.vadr + 6]);
+        spin.fly(Quat { w: q[0], v: v3(q[1], q[2], q[3]) }, f.kick + v3(v[0], v[1], v[2]) - f.w, model.dt * t).0
+    }
+}
+
 /// See `Tree::landed`.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Landed {

@@ -344,6 +344,8 @@ pub struct Model {
     pub(crate) live_geoms: Vec<usize>,
     /// Of each pair: do both have edges, and are they on free bodies? One may be a plane, or stand still.
     pub(crate) pair_flies: Vec<Flies>,
+    /// Those that say `Flies::WhenHit`.
+    pub(crate) pairs_when_hit: Vec<u32>,
     /// The moving geoms of those pairs, and those that can touch a plane: which of `spins` they belong to, and the largest distance of their points
     /// from the center of mass.
     pub(crate) flying: Vec<(usize, usize, f64)>,
@@ -401,6 +403,7 @@ impl Model {
             pair_reach: vec![],
             live_geoms: vec![],
             pair_flies: vec![],
+            pairs_when_hit: vec![],
             flying: vec![],
             nq: 0,
             nv: 0,
@@ -726,6 +729,7 @@ impl Model {
             _ => Flies::No,
         };
         self.pair_flies = self.pairs.iter().map(|&pair| of(pair)).collect();
+        self.pairs_when_hit = (0..self.pairs.len()).filter(|&i| self.pair_flies[i] == Flies::WhenHit).map(|i| i as u32).collect();
         self.flying = (0..self.geoms.len())
             .filter(|&g| {
                 let of = |(&(a, b), &x): (&(usize, usize), &Flies)| x != Flies::No && (a == g || b == g);
