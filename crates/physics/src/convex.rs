@@ -33,7 +33,7 @@ impl<'a> Solid<'a> {
     fn points(&self) -> &[V3] {
         if self.half.is_some() { &self.box_points } else { &self.hull.points }
     }
-    fn plane(&self, f: usize) -> (V3, f64) {
+    pub fn plane(&self, f: usize) -> (V3, f64) {
         let (n, d) = self.hull.planes[f];
         (n, self.half.map_or(d, |h| n.x.abs() * h.x + n.y.abs() * h.y + n.z.abs() * h.z))
     }

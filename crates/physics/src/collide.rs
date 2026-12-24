@@ -1,7 +1,7 @@
 //! Narrow-phase collision between primitives.
 //! Every contact normal points from geom A to geom B; `gap` < 0 means penetration.
 
-use crate::convex::{self, Solid};
+use crate::convex::{self, Axis, Solid};
 use crate::math::*;
 use crate::model::Shape;
 
@@ -439,8 +439,25 @@ fn still_apart(before: &Before, a: &Pose, ha: V3, b: &Pose, hb: V3, most: f64) -
     })
 }
 
+/// How far two boxes or hulls are apart at least, negative if they overlap, and along which direction from the first to
+/// the second one, where that is known.
+pub(crate) fn gap_between(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose) -> (f64, Option<V3>) {
+    if let (Shape::Box { half: ha }, Shape::Box { half: hb }) = (sa, sb) {
+        let gaps = separations(a, *ha, b, *hb).map(|(along, both)| (along.abs() - both, along));
+        let (k, &(gap, along)) = gaps.iter().enumerate().max_by(|x, y| x.1.0.total_cmp(&y.1.0)).unwrap();
+        return (gap, axis_of(&a.q.matrix(), &b.q.matrix(), k).map(|n| n * along.signum()));
+    }
+    let (x, y) = (solid(sa), solid(sb));
+    match convex::along_axis(&x, a, &y, b, f64::INFINITY, None, None) {
+        Some((gap, Axis::FaceOfA(f))) => (gap, Some(a.q.rotate(x.plane(f).0))),
+        Some((gap, Axis::FaceOfB(f))) => (gap, Some(-b.q.rotate(y.plane(f).0))),
+        Some((gap, Axis::Edges(..))) => (gap, None),
+        None => (f64::INFINITY, None),
+    }
+}
+
 /// How far a shape reaches from its origin along `n`. A plane ends there.
-pub(crate) fn ahead(s: &Shape, pose: &Pose, n: V3) -> f64 {
+fn ahead(s: &Shape, pose: &Pose, n: V3) -> f64 {
     let n = pose.q.conj().rotate(n);
     match s {
         Shape::Hull(h) => h.points.iter().fold(f64::NEG_INFINITY, |m, p| m.max(p.dot(n))),

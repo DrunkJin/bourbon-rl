@@ -691,6 +691,33 @@ fn rolling_cubes_hit_edges() {
     }
 }
 
+/// A cube that rolls fast past the edge of another one, and meets it only in the middle of the step.
+#[test]
+fn rolling_cubes_hit_in_the_middle_of_a_step() {
+    let half = v3(0.05, 0.05, 0.05);
+    for shape in [Shape::Box { half }, Shape::Hull(Arc::new(Hull::cuboid(half)))] {
+        // Beside the middle by so much, and past the edge after this part of the step.
+        for (side, out) in [(0.004, 0.37), (0.058, 0.58), (0.004, 0.61)] {
+            let at = v3(0.1 - 0.02 * out, -side, 0.104);
+            let mut s = flying(false, &[(shape.clone(), V3::ZERO)], &[(shape.clone(), 1.0, at, v3(5.0, 0.0, -3.0), V3::X * 60.0)], Integrator::SemiImplicit);
+            s.step();
+            s.step();
+            assert!(s.v[2] > -2.0, "{shape:?}: {side} m beside, out after {out}, {} m/s", s.v[2]);
+        }
+        // It rolls over the face of a wide box, and only its lowest edge reaches into that.
+        let table = Shape::Box { half: v3(0.2, 0.4, 0.05) };
+        let (peak, deep) = (0.55, 5e-5);
+        let mut s = flying(false, &[(table, V3::ZERO)], &[(shape.clone(), 1.0, V3::Z * (0.05 + 0.05 * 2f64.sqrt() - deep), V3::ZERO, V3::X * 60.0)], Integrator::SemiImplicit);
+        let q = Quat::from_rotvec(V3::X * (std::f64::consts::FRAC_PI_4 - 0.24 * peak));
+        s.set_free_pose(0, Pose { p: s.pose[1].p, q });
+        s.v[3] = 60.0;
+        s.forward();
+        s.step();
+        s.step();
+        assert!(s.v[2] > 0.1, "{shape:?}: {} m/s", s.v[2]);
+    }
+}
+
 /// Nothing of a moving base is left after a reset, neither for one that steps alone nor for a team.
 #[test]
 fn a_reset_forgets_moving_bases() {

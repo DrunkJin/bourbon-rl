@@ -7,7 +7,7 @@
 use std::borrow::BorrowMut;
 use std::sync::Arc;
 
-use crate::collide::{ahead, collide, collide_between, collide_sunk, Before, Hit, Sunk};
+use crate::collide::{collide, collide_between, collide_sunk, gap_between, Before, Hit, Sunk};
 use crate::math::*;
 use crate::model::*;
 use crate::lanes::{Lanes, Real, WIDTH};
@@ -1383,38 +1383,40 @@ impl Sim {
         self.found.clear();
     }
 
-    /// Do two bodies touch, on the sides that face each other now, at some moment between the closing of one of these contacts
-    /// and the end of the step? That may be less, or shorter, than what `find_sunk_pair` looks for. `v` is how the second one moves,
-    /// seen from the first one.
+    /// Do the bodies of these contacts touch within the step on the sides that face each other now? That may be less, or
+    /// shorter, than what `find_sunk_pair` looks for. `v` is how the second one moves, seen from the first one.
     fn just_meet(&mut self, contacts: std::ops::Range<usize>, v: Sv) -> bool {
         let model = self.shared_model();
+        let (a, b) = (self.contacts[contacts.start].geom_a, self.contacts[contacts.start].geom_b);
+        let (sa, sb) = (&model.geoms[a].shape, &model.geoms[b].shape);
         let mut hits = std::mem::take(&mut self.hits);
-        let meet = contacts.into_iter().any(|i| {
-            let c = &self.contacts[i];
-            let (sa, sb) = (&model.geoms[c.geom_a].shape, &model.geoms[c.geom_b].shape);
-            let poses = |t: f64| (self.flown_pose(c.geom_a, t), self.flown_pose(c.geom_b, t));
-            // They cannot overlap before they do so along the normal. Turning bodies get there earlier or later than
-            // the contact says.
-            let apart = |t: f64| {
-                let (a, b) = poses(t);
-                c.n.dot(b.p - a.p) - ahead(sa, &a, c.n) - ahead(sb, &b, -c.n)
-            };
-            let mut closed = c.gap / (-c.n.dot(v.velocity_at(c.p)) * model.dt);
-            if !matches!((sa, sb), (Shape::Terrain, _) | (_, Shape::Terrain)) && apart(1.0) < 0.0 {
-                let (mut lo, mut hi) = (0.0, 1.0);
-                for _ in 0..14 {
-                    let t = 0.5 * (lo + hi);
-                    if apart(t) < 0.0 { hi = t } else { lo = t }
-                }
-                closed = hi;
+        let mut touch = |t: f64| {
+            hits.clear();
+            collide(sa, &self.flown_pose(a, t), sb, &self.flown_pose(b, t), 0.0, &mut hits);
+            hits.iter().any(|h| h.gap < 0.0 && self.contacts[contacts.clone()].iter().any(|c| h.n.dot(c.n) > 0.5))
+        };
+        // Most do so when the first contact closes, if nothing turned.
+        let closed = self.contacts[contacts.clone()].iter().map(|c| c.gap / (-c.n.dot(v.velocity_at(c.p)) * model.dt));
+        let first = closed.filter(|t| (0.0..=1.0).contains(t)).fold(1.0, f64::min);
+        let mut meet = touch((first + 1e-3).min(1.0));
+        // How far they come closer: straight on, and by turning.
+        let mut t = 0.0;
+        let ways = [a, b].map(|g| model.geom_flight[g].map_or(V3::ZERO, |(k, _)| self.tree.landed(model, k).way));
+        let way = self.tree.way[a] + self.tree.way[b];
+        let turn = (way - ways[0].norm() - ways[1].norm()).max(0.0);
+        while !meet {
+            let (gap, along) = gap_between(sa, &self.flown_pose(a, t), sb, &self.flown_pose(b, t));
+            if gap < 0.0 {
+                meet = touch(t);
+                break;
             }
-            (0..=4).map(|k| closed + 2e-4 + (1.0 - closed - 2e-4) * 0.25 * k as f64).filter(|t| (0.0..=1.0).contains(t)).any(|t| {
-                let (a, b) = poses(t);
-                hits.clear();
-                collide(sa, &a, sb, &b, 0.0, &mut hits);
-                hits.iter().any(|h| h.gap < 0.0 && h.n.dot(c.n) > 0.5)
-            })
-        });
+            if t >= 1.0 {
+                break;
+            }
+            // They cannot meet before they came as much closer along any direction as they are apart there.
+            let closer = along.map_or(way, |n| (n.dot(ways[0] - ways[1]).max(0.0) + turn).max(1e-9));
+            t = (t + (gap / closer).max(1.0 / 2048.0)).min(1.0);
+        }
         self.hits = hits;
         meet
     }
