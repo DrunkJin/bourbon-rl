@@ -46,7 +46,163 @@ pub struct Tree<T = f64> {
     pub(crate) dry_column: Vec<T>,
     pub(crate) dry_influence: Vec<T>,
     pub(crate) bias: Vec<T>,
+    /// How far any point of a geom with edges goes in this step, at most.
+    pub(crate) way: Vec<T>,
+    /// One for each of `Model::spins`.
+    pub(crate) flights: Vec<Flight<T>>,
 }
+
+/// Where a free body is at the end of a time step if nothing touches it: its center of mass, rotation, and the
+/// velocities of both.
+#[derive(Clone, Copy)]
+pub(crate) struct Flight<T = f64> {
+    pub com: V3<T>,
+    pub q: Quat<T>,
+    pub speed: V3<T>,
+    pub w: V3<T>,
+    /// Angular velocity after the forces of the step, before the body turns by itself.
+    pub kick: V3<T>,
+    /// From the origin of the body to its center of mass when the step begins.
+    pub arm: V3<T>,
+}
+
+impl<T: Real> Flight<T> {
+    pub(crate) fn lane(&self, i: usize) -> Flight {
+        let at = |x: V3<T>| x.lane(i);
+        Flight { com: at(self.com), q: self.q.lane(i), speed: at(self.speed), w: at(self.w), kick: at(self.kick), arm: at(self.arm) }
+    }
+}
+
+/// A tumbling body may turn faster in the middle of a step than at both ends of it. By 1 % at most in 300,000 random
+/// steps of flat and long bodies.
+pub(crate) const SPIN_SPARE: f64 = 1.03;
+
+impl Tree {
+    /// Where the first body of `model.spins[k]` comes to at the end of the step with the present velocities, its
+    /// velocity, and how far the center of mass goes.
+    pub(crate) fn landed(&self, model: &Model, k: usize) -> Landed {
+        let (f, spin) = (&self.flights[k], &model.spins[k]);
+        let j = &model.joints[spin.joint];
+        let (from, v) = (&self.q[j.qadr..j.qadr + 3], &self.v[j.vadr..j.vadr + 6]);
+        let (from, u, w) = (v3(from[0], from[1], from[2]), v3(v[0], v[1], v[2]), v3(v[3], v[4], v[5]));
+        let pose = Quat { w: self.q[j.qadr + 3], v: v3(self.q[j.qadr + 4], self.q[j.qadr + 5], self.q[j.qadr + 6]) };
+        let (q, _) = spin.fly(pose, f.kick + w - f.w, model.dt);
+        let com = f.com + (u + w.cross(f.arm) - f.speed) * model.dt;
+        Landed { pose: Pose { p: com - q.rotate(spin.com), q }, v: Sv { a: w, l: u - w.cross(from) }, from: from + f.arm, way: com - from - f.arm }
+    }
+}
+
+impl Tree {
+    /// Orientation of that body after a part `t` of the step.
+    pub(crate) fn turned(&self, model: &Model, k: usize, t: f64) -> Quat {
+        let (f, spin) = (&self.flights[k], &model.spins[k]);
+        let j = &model.joints[spin.joint];
+        let (q, v) = (&self.q[j.qadr + 3..j.qadr + 7], &self.v[j.vadr + 3..j.vadr + 6]);
+        spin.fly(Quat { w: q[0], v: v3(q[1], q[2], q[3]) }, f.kick + v3(v[0], v[1], v[2]) - f.w, model.dt * t).0
+    }
+}
+
+/// See `Tree::landed`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Landed {
+    pub pose: Pose,
+    pub v: Sv,
+    /// Where the center of mass was, and how far it goes.
+    pub from: V3,
+    pub way: V3,
+}
+
+/// tan(z) / z * dt / 2 for z^2 = `y`, up to z = 1.2: a body that turns by dt w has the quaternion (1, w times that).
+#[inline(always)]
+fn half_turn<T: Real>(y: T, dt: f64) -> T {
+    let over = T::of(10395.0) - y * (T::of(4725.0) - y * (T::of(210.0) - y));
+    T::of(0.5 * dt) * (T::of(10395.0) - y * (T::of(1260.0) - y * T::of(21.0))) * over.recip()
+}
+
+impl Spin {
+    /// Rotation and angular velocity of a free body after it turned by itself for `dt`.
+    #[inline(always)]
+    fn fly<T: Real>(&self, pose: Quat<T>, w: V3<T>, dt: f64) -> (Quat<T>, V3<T>) {
+        let old = pose * self.axes.all();
+        let (turn, after) = self.turn(old.conj().rotate(w), dt);
+        let new = old * turn;
+        (new * self.axes.conj().all(), if self.rates == V3::ZERO { w } else { new.rotate(after) })
+    }
+
+    /// Turn by itself for `dt`, from the angular velocity `w` about the principal axes. Returns the turn, and the
+    /// velocity after it.
+    ///
+    /// Euler's equations are solved by the midpoint rule, x = w + h/2 (I x) x x / I, which keeps energy and
+    /// momentum of the spin to the last bits: for x = (w + w') / 2 it says I w' - I w = h (I x) x x, whose products
+    /// with x and with I x are zero. The turn that goes with it has the quaternion (1, h x / 2). Any h will do, so
+    /// take the one with which a body that spins about one axis turns by exactly dt w.
+    #[inline(always)]
+    fn turn<T: Real>(&self, w: V3<T>, dt: f64) -> (Quat<T>, V3<T>) {
+        let (mut turn, mut after, failed) = self.midpoint(w, dt);
+        if failed != 0 {
+            let mut alone = [(Quat::IDENTITY, V3::ZERO); 8];
+            for i in (0..T::N).filter(|i| failed >> i & 1 != 0) {
+                alone[i] = self.many_turns(w.lane(i), dt);
+            }
+            let pick = |old: T, f: &dyn Fn(&(Quat, V3)) -> f64| T::from_lanes(|i| if failed >> i & 1 != 0 { f(&alone[i]) } else { old.lane(i) });
+            turn = Quat { w: pick(turn.w, &|x| x.0.w), v: v3(pick(turn.v.x, &|x| x.0.v.x), pick(turn.v.y, &|x| x.0.v.y), pick(turn.v.z, &|x| x.0.v.z)) };
+            after = v3(pick(after.x, &|x| x.1.x), pick(after.y, &|x| x.1.y), pick(after.z, &|x| x.1.z));
+        }
+        (turn, after)
+    }
+
+    /// The same in one go. Also returns in which worlds that is not good enough.
+    #[inline(always)]
+    fn midpoint<T: Real>(&self, w: V3<T>, dt: f64) -> (Quat<T>, V3<T>, u32) {
+        let (one, square) = (T::of(1.0), w.dot(w));
+        let (y, round) = (square * T::of(0.25 * dt * dt), self.rates == V3::ZERO);
+        // The matrix below can only be singular from tan(z) = 1 on.
+        let mut failed = y.above(T::of(if round { 1.44 } else { 0.36 }));
+        let half = half_turn(y.clamp(T::of(0.0), T::of(1.44)), dt);
+        let mut x = w;
+        if !round {
+            let a = self.rates.all() * half;
+            x = w + v3(a.x * w.y * w.z, a.y * w.z * w.x, a.z * w.x * w.y);
+            let mut d = V3::default();
+            for _ in 0..3 {
+                let f = v3(w.x + a.x * x.y * x.z - x.x, w.y + a.y * x.z * x.x - x.y, w.z + a.z * x.x * x.y - x.z);
+                // Newton's method: rows of the matrix are (1, -p.z, -p.y), (-q.z, 1, -q.x), (-r.y, -r.x, 1).
+                let (p, q, r) = (x * a.x, x * a.y, x * a.z);
+                let c = v3(one - q.x * r.x, q.z + q.x * r.y, q.z * r.x + r.y);
+                let inv = (c.x - p.z * c.y - p.y * c.z).recip();
+                d = v3(
+                    f.x * c.x + f.y * (p.z + p.y * r.x) + f.z * (p.y + p.z * q.x),
+                    f.x * c.y + f.y * (one - p.y * r.y) + f.z * (q.x + p.y * q.z),
+                    f.x * c.z + f.y * (r.x + p.z * r.y) + f.z * (one - p.z * q.z),
+                ) * inv;
+                x += d;
+            }
+            // The error is squared in each step, and the right root is not far away.
+            let far = x - w;
+            failed |= d.dot(d).above(square * T::of(1e-15)) | far.dot(far).above(square * T::of(0.25));
+        }
+        (Quat { w: one, v: x * half }.unit(), x + x - w, failed)
+    }
+
+    /// In many small steps, for what spins too fast for one.
+    #[cold]
+    fn many_turns(&self, w: V3, dt: f64) -> (Quat, V3) {
+        'more: for parts in [2, 4, 8, 16, 32, 64] {
+            let (mut turn, mut at) = (Quat::IDENTITY, w);
+            for _ in 0..parts {
+                let (next, after, failed) = self.midpoint(at, dt / parts as f64);
+                if failed != 0 {
+                    continue 'more;
+                }
+                (turn, at) = (turn * next, after);
+            }
+            return (turn.normalized(), at);
+        }
+        // Thousands of turns in a second. Keep the energy at least.
+        (Quat::from_rotvec(w * dt), w)
+    }
+}
+
 
 /// Entries of row `d` of L left of the diagonal, and their coordinates.
 #[inline(always)]
@@ -98,6 +254,11 @@ impl<T: Real> Tree<T> {
             dry_column: vec![zero; model.dry_dofs.len()],
             dry_influence: vec![zero; model.dry.len().pow(2)],
             bias: vec![zero; nv],
+            way: vec![zero; model.geoms.len()],
+            flights: {
+                let (o, q) = (V3::ZERO.all(), Quat::IDENTITY.all());
+                vec![Flight { com: o, q, speed: o, w: o, kick: o, arm: o }; model.spins.len()]
+            },
         }
     }
 
@@ -186,14 +347,19 @@ impl<T: Real> Tree<T> {
         }
     }
 
-    /// Bias forces (Coriolis, gravity, external wrenches): M qdd + bias = tau.
-    pub(crate) fn compute_bias(&mut self, model: &Model) {
+    /// Bias forces (Coriolis, gravity, external wrenches): M qdd + bias = tau. With `flies`, those that `fly`
+    /// takes care of are left out.
+    pub(crate) fn compute_bias(&mut self, model: &Model, flies: bool) {
         let zero = V3::ZERO.all::<T>();
         let gravity = Sv { a: zero, l: (-model.gravity).all() };
         for b in 1..model.bodies.len() {
             let i = &self.inertia[b];
             let v = self.body_v[b];
-            let mut f = i.apply(self.body_a[b] + gravity) + v.cross_force(i.apply(v));
+            let mut f = if flies && model.spinning[b] {
+                i.apply(gravity)
+            } else {
+                i.apply(self.body_a[b] + gravity) + v.cross_force(i.apply(v))
+            };
             let (force, torque) = self.xfrc[b];
             if (force, torque) != (zero, zero) {
                 let com = self.pose[b].apply(model.bodies[b].com.all());
@@ -307,7 +473,7 @@ impl<T: Real> Tree<T> {
 
     /// Velocities after a step without contacts. Leaves the factored mass matrix.
     pub(crate) fn predict(&mut self, model: &Model) {
-        self.compute_bias(model);
+        self.compute_bias(model, true);
         self.compute_mass(model);
         // Applied forces. Damping and springs are implicit, so stiff gains stay stable.
         let dt = model.dt;
@@ -334,6 +500,7 @@ impl<T: Real> Tree<T> {
             *v += *d;
         }
         self.bias = dv;
+        self.fly(model);
     }
 
     /// All that the contact solver needs whatever touches. Expects the factored mass matrix.
@@ -374,26 +541,92 @@ impl<T: Real> Tree<T> {
 
     /// Move `q` along velocity `v` for `dt`.
     pub(crate) fn advance(q: &mut [T], v: &[T], model: &Model, dt: f64) {
-        for j in &model.joints {
-            let (qa, va) = (j.qadr, j.vadr);
-            if j.kind == JointKind::Free {
-                for k in 0..3 {
-                    q[qa + k] += T::of(dt) * v[va + k];
-                }
-                let mut new = [Quat::IDENTITY; 8];
-                for (i, new) in new[..T::N].iter_mut().enumerate() {
-                    let w = v3(v[va + 3], v[va + 4], v[va + 5]).lane(i);
-                    let q = &q[qa + 3..qa + 7];
-                    let old = Quat { w: q[0], v: v3(q[1], q[2], q[3]) }.lane(i);
-                    *new = (Quat::from_rotvec(w * dt) * old).normalized();
-                }
-                q[qa + 3] = T::from_lanes(|i| new[i].w);
-                q[qa + 4] = T::from_lanes(|i| new[i].v.x);
-                q[qa + 5] = T::from_lanes(|i| new[i].v.y);
-                q[qa + 6] = T::from_lanes(|i| new[i].v.z);
-            } else {
-                q[qa] += T::of(dt) * v[va];
+        model.joints.iter().for_each(|j| Tree::advance_joint(q, v, j, dt));
+    }
+
+    #[inline(always)]
+    fn advance_joint(q: &mut [T], v: &[T], j: &Joint, dt: f64) {
+        let (qa, va) = (j.qadr, j.vadr);
+        if j.kind != JointKind::Free {
+            q[qa] += T::of(dt) * v[va];
+            return;
+        }
+        for k in 0..3 {
+            q[qa + k] += T::of(dt) * v[va + k];
+        }
+        let mut new = [Quat::IDENTITY; 8];
+        for (i, new) in new[..T::N].iter_mut().enumerate() {
+            let w = v3(v[va + 3], v[va + 4], v[va + 5]).lane(i);
+            let q = &q[qa + 3..qa + 7];
+            let old = Quat { w: q[0], v: v3(q[1], q[2], q[3]) }.lane(i);
+            *new = (Quat::from_rotvec(w * dt) * old).normalized();
+        }
+        q[qa + 3] = T::from_lanes(|i| new[i].w);
+        q[qa + 4] = T::from_lanes(|i| new[i].v.x);
+        q[qa + 5] = T::from_lanes(|i| new[i].v.y);
+        q[qa + 6] = T::from_lanes(|i| new[i].v.z);
+    }
+
+    /// Let free bodies turn by themselves for a time step. Afterwards `v` holds their velocities at its end, and
+    /// `flights` where they are then. Contacts start from there, and `land` adds what they change.
+    fn fly(&mut self, model: &Model) {
+        let dt = T::of(model.dt);
+        for (spin, flight) in model.spins.iter().zip(&mut self.flights) {
+            let j = &model.joints[spin.joint];
+            let (q, v) = (&self.q[j.qadr..j.qadr + 7], &mut self.v[j.vadr..j.vadr + 6]);
+            let kick = v3(v[3], v[4], v[5]);
+            let pose = Quat { w: q[3], v: v3(q[4], q[5], q[6]) }.normalized();
+            let (new, w) = spin.fly(pose, kick, model.dt);
+            // The center of mass moves straight on.
+            let arm = pose.rotate(spin.com.all());
+            let speed = v3(v[0], v[1], v[2]) + kick.cross(arm);
+            let at = v3(q[0], q[1], q[2]) + arm + speed * dt;
+            *flight = Flight { com: at, q: new, speed, w, kick, arm };
+            let u = speed - w.cross(arm);
+            v.copy_from_slice(&[u.x, u.y, u.z, w.x, w.y, w.z]);
+        }
+        for &(g, k, radius) in &model.flying {
+            let Flight { speed, w, kick, .. } = &self.flights[k];
+            let spin = w.dot(*w).clamp(kick.dot(*kick), T::of(f64::INFINITY)).root();
+            self.way[g] = (speed.dot(*speed).root() + spin * T::of(SPIN_SPARE * radius)) * dt;
+        }
+    }
+
+    /// Move `q` along `v` to the end of the time step. With the velocities before it, along their mean, which is
+    /// second-order accurate where forces hardly change.
+    pub(crate) fn land(&mut self, model: &Model, start: Option<&[T]>) {
+        let (dt, half) = (model.dt, T::of(0.5));
+        let mean: Option<Vec<T>> = start.map(|v0| v0.iter().zip(&self.v).map(|(a, b)| half * (*a + *b)).collect());
+        let along = mean.as_deref().unwrap_or(&self.v);
+        for j in model.joints.iter().filter(|j| !(j.kind == JointKind::Free && model.spinning[j.body])) {
+            Tree::advance_joint(&mut self.q, along, j, dt);
+        }
+        for (spin, f) in model.spins.iter().zip(&self.flights) {
+            let j = &model.joints[spin.joint];
+            let (q, v) = (&mut self.q[j.qadr..j.qadr + 7], &mut self.v[j.vadr..j.vadr + 6]);
+            let w = v3(v[3], v[4], v[5]);
+            let speed = v3(v[0], v[1], v[2]) + w.cross(f.arm);
+            let (mut shift, mut turn) = (speed - f.speed, w - f.w);
+            if let Some(v0) = start {
+                let v0 = &v0[j.vadr..j.vadr + 6];
+                let w0 = v3(v0[3], v0[4], v0[5]);
+                shift = (shift - (f.speed - v3(v0[0], v0[1], v0[2]) - w0.cross(f.arm))) * half;
+                turn = (turn - (f.kick - w0)) * half;
             }
+            // Impulses change the angular momentum at the start of the step. From there the body turns by itself: to add
+            // the change of the velocity to the one at the end would change the momentum of the turned body, and for a
+            // thin rod the energy many times.
+            let pose = Quat { w: q[3], v: v3(q[4], q[5], q[6]) }.unit();
+            let (new, w) = if start.is_some() {
+                (spin.fly(pose, f.kick + turn, dt).0, spin.fly(pose, f.kick + (w - f.w), dt).1)
+            } else {
+                spin.fly(pose, f.kick + turn, dt)
+            };
+            let com = f.com + shift * T::of(dt);
+            let arm = new.rotate(spin.com.all());
+            let (p, u) = (com - arm, speed - w.cross(arm));
+            q.copy_from_slice(&[p.x, p.y, p.z, new.w, new.v.x, new.v.y, new.v.z]);
+            v.copy_from_slice(&[u.x, u.y, u.z, w.x, w.y, w.z]);
         }
     }
 
@@ -403,13 +636,15 @@ impl<T: Real> Tree<T> {
         for (k, (&(a, b), &reach)) in model.pairs.iter().zip(&model.pair_reach).enumerate() {
             let (pa, pb) = (&self.geom_pose[a], &self.geom_pose[b]);
             let d = pb.p - pa.p;
-            let mut far = d.dot(d).above(T::of(reach));
+            let way = if model.pair_flies[k] == Flies::Yes { self.way[a] + self.way[b] } else { T::of(0.0) };
+            let reach = T::of(reach) + way;
+            let mut far = d.dot(d).above(reach * reach);
             if far == all {
                 continue;
             }
             if let Shape::Plane = model.geoms[a].shape {
                 let r = model.geoms[b].shape.bounding_radius();
-                far |= d.dot(pa.q.rotate(V3::Z.all())).above(T::of(r + MARGIN));
+                far |= d.dot(pa.q.rotate(V3::Z.all())).above(T::of(r + MARGIN) + self.way[b]);
             }
             for i in (0..T::N).filter(|i| far >> i & 1 == 0) {
                 found(i, k as u32);

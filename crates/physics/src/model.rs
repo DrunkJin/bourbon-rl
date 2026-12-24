@@ -151,6 +151,16 @@ impl Shape {
             Shape::Hull(ref h) => h.radius,
         }
     }
+
+    /// Radius of a ball around the origin that fits in.
+    pub(crate) fn inner_radius(&self) -> f64 {
+        match *self {
+            Shape::Plane | Shape::Terrain => f64::INFINITY,
+            Shape::Sphere { r } | Shape::Capsule { r, .. } => r,
+            Shape::Box { half } => half.x.min(half.y).min(half.z),
+            Shape::Hull(ref h) => h.inner,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -257,11 +267,34 @@ pub enum Integrator {
     Rk4,
 }
 
+/// Are two geoms looked at again where a step ends, if they move fast?
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Flies {
+    No,
+    /// Only if something made them faster within the step. A ball or a capsule meets a plane where it seems to.
+    WhenHit,
+    Yes,
+}
+
+/// A free body that carries no joints.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spin {
+    pub joint: usize,
+    pub com: V3,
+    /// Principal axes of its inertia.
+    pub axes: Quat,
+    /// Change of each speed per product of the other two (Euler's equations): (I2 - I3) / I1, and so on. Zero
+    /// where all moments are equal.
+    pub rates: V3,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub dt: f64,
     pub gravity: V3,
     pub integrator: Integrator,
+    /// At most so many sweeps over all contacts in a time step. Heaps, where most bodies do not rest on whole
+    /// faces, may take twice as many on the CPU: there sweeps are cheap, and a few steps need them.
     pub solver_iterations: usize,
     /// Allow contacts between bodies of the same kinematic tree.
     pub self_collision: bool,
@@ -288,6 +321,13 @@ pub struct Model {
     pub(crate) trees: usize,
     /// Free joints of bodies that carry no other joint.
     pub loose: Vec<usize>,
+    /// Centers of mass of those bodies, with all parts that are fixed to them.
+    pub loose_com: Vec<V3>,
+    /// How those bodies turn by themselves, and which bodies are parts of them.
+    pub spins: Vec<Spin>,
+    pub spinning: Vec<bool>,
+    /// For the geoms of these bodies: which of `spins`, and the pose in its first body.
+    pub(crate) geom_flight: Vec<Option<(usize, Pose)>>,
     /// Coordinates of the joints with dry friction, which always take part in the solver. Then where
     /// the row of each starts if they are stored one after the other, and the coordinates there. At
     /// last how many ancestors, or they themselves, each two of them have in common.
@@ -302,6 +342,13 @@ pub struct Model {
     pub(crate) pair_reach: Vec<f64>,
     /// Geoms that can touch something and move.
     pub(crate) live_geoms: Vec<usize>,
+    /// Of each pair: do both have edges, and are they on free bodies? One may be a plane, or stand still.
+    pub(crate) pair_flies: Vec<Flies>,
+    /// Those that say `Flies::WhenHit`.
+    pub(crate) pairs_when_hit: Vec<u32>,
+    /// The moving geoms of those pairs, and those that can touch a plane: which of `spins` they belong to, and the largest distance of their points
+    /// from the center of mass.
+    pub(crate) flying: Vec<(usize, usize, f64)>,
     pub nq: usize,
     pub nv: usize,
 }
@@ -342,6 +389,10 @@ impl Model {
             dof_tree: vec![],
             trees: 0,
             loose: vec![],
+            loose_com: vec![],
+            spins: vec![],
+            spinning: vec![],
+            geom_flight: vec![],
             row_dofs: vec![],
             dry: vec![],
             dry_at: vec![],
@@ -351,6 +402,9 @@ impl Model {
             pair_friction: vec![],
             pair_reach: vec![],
             live_geoms: vec![],
+            pair_flies: vec![],
+            pairs_when_hit: vec![],
+            flying: vec![],
             nq: 0,
             nv: 0,
         }
@@ -519,6 +573,15 @@ impl Model {
         self.loose = (0..self.joints.len())
             .filter(|&i| self.joints[i].kind == JointKind::Free && !self.dof_parent.contains(&Some(self.joints[i].vadr + 5)))
             .collect();
+        self.spinning = vec![false; self.bodies.len()];
+        self.geom_flight = vec![None; self.geoms.len()];
+        let mut flown = 0;
+        self.loose_com.clear();
+        self.spins = self.loose.clone().into_iter().filter_map(|i| {
+            let spin = self.find_spin(i, flown);
+            flown += spin.is_some() as usize;
+            spin
+        }).collect();
         let rubs = |j: &&Joint| j.kind != JointKind::Free && j.friction > 0.0;
         self.dry = self.joints.iter().filter(rubs).map(|j| j.vadr).collect();
         (self.dry_at, self.dry_dofs) = (vec![0], vec![]);
@@ -607,14 +670,76 @@ impl Model {
         self
     }
 
+    fn find_spin(&mut self, joint: usize, place: usize) -> Option<Spin> {
+        let j = self.joints[joint];
+        let mut parts = vec![(j.body, Pose::default())];
+        let mut at = 0;
+        while let Some(&(b, pose)) = parts.get(at) {
+            let below = (b + 1..self.bodies.len()).filter(|&c| self.bodies[c].parent == b);
+            parts.extend(below.map(|c| (c, pose * self.bodies[c].local)));
+            at += 1;
+        }
+        let mass: f64 = parts.iter().map(|(b, _)| self.bodies[*b].mass).sum();
+        let com = parts.iter().fold(V3::ZERO, |s, (b, p)| s + p.apply(self.bodies[*b].com) * self.bodies[*b].mass) * (1.0 / mass);
+        self.loose_com.push(com);
+        let inertia = parts.iter().fold(M3::default(), |s, (b, p)| {
+            let b = &self.bodies[*b];
+            s + b.inertia.rotated(p.q.matrix()) + M3::point_inertia(b.mass, p.apply(b.com) - com)
+        });
+        let (axes, m) = inertia.principal();
+        let (least, most) = (m.x.min(m.y).min(m.z), m.x.max(m.y).max(m.z));
+        if !(j.armature == 0.0 && least > 1e-9 * most && com.dot(com).is_finite()) {
+            return None;
+        }
+        for (b, pose) in &parts {
+            self.spinning[*b] = true;
+            for (g, to) in self.geoms.iter().zip(&mut self.geom_flight).filter(|(g, _)| g.body == *b) {
+                *to = Some((place, *pose * g.local));
+            }
+        }
+        let rates = v3((m.y - m.z) / m.x, (m.z - m.x) / m.y, (m.x - m.y) / m.z);
+        // All speeds stay as they are where all moments are equal.
+        let round = most - least <= 1e-14 * most;
+        Some(Spin { joint, com, axes, rates: if round { V3::ZERO } else { rates } })
+    }
+
     fn find_reach(&mut self) {
+        // Planes come first: what looks for contacts with them relies on that.
+        let flat = |g: usize| matches!(self.geoms[g].shape, Shape::Plane);
+        let mut pairs: Vec<_> = self.pairs.iter().zip(&self.pair_friction)
+            .map(|(&(a, b), &f)| if flat(b) && !flat(a) { ((b, a), f) } else { ((a, b), f) })
+            .collect();
+        pairs.sort_by_key(|p| p.0);
+        self.pairs = pairs.iter().map(|p| p.0).collect();
+        self.pair_friction = pairs.iter().map(|p| p.1).collect();
         let radius = |g: usize| self.geoms[g].shape.bounding_radius();
         self.pair_reach =
-            self.pairs.iter().map(|&(a, b)| (radius(a) + radius(b) + crate::sim::MARGIN).powi(2)).collect();
+            self.pairs.iter().map(|&(a, b)| radius(a) + radius(b) + crate::sim::MARGIN).collect();
         let mut live: Vec<usize> = self.pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
         live.retain(|&g| self.geoms[g].body != WORLD);
         live.sort_unstable();
         live.dedup();
+        let edged = |g: usize| matches!(self.geoms[g].shape, Shape::Box { .. } | Shape::Hull(_));
+        let flies = |g: usize| self.geom_flight[g].is_some();
+        let known = |g: usize| edged(g) && (flies(g) || self.geoms[g].body == WORLD || self.stands_still(self.geoms[g].body));
+        let flat = |g: usize| matches!(self.geoms[g].shape, Shape::Plane);
+        let of = |(a, b): (usize, usize)| match () {
+            _ if flat(a) && flies(b) && !edged(b) => Flies::WhenHit,
+            _ if (flat(a) || known(a)) && known(b) && (flies(a) || flies(b)) => Flies::Yes,
+            _ => Flies::No,
+        };
+        self.pair_flies = self.pairs.iter().map(|&pair| of(pair)).collect();
+        self.pairs_when_hit = (0..self.pairs.len()).filter(|&i| self.pair_flies[i] == Flies::WhenHit).map(|i| i as u32).collect();
+        self.flying = (0..self.geoms.len())
+            .filter(|&g| {
+                let of = |(&(a, b), &x): (&(usize, usize), &Flies)| x != Flies::No && (a == g || b == g);
+                self.pairs.iter().zip(&self.pair_flies).any(of)
+            })
+            .filter_map(|g| {
+                let (k, pose) = self.geom_flight[g]?;
+                Some((g, k, (pose.p - self.spins[k].com).norm() + radius(g)))
+            })
+            .collect();
         self.live_geoms = live;
     }
 }

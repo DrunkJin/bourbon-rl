@@ -158,3 +158,654 @@ fn separate_objects_do_not_depend_on_joint_order() {
         assert!((p - q).norm() < 1e-6, "{p:?} vs {q:?}");
     }
 }
+
+/// A spinning body without forces keeps its energy and its momentum, and its center of mass moves straight on.
+#[test]
+fn a_free_body_keeps_what_it_has() {
+    for (offset, spin) in [(V3::ZERO, v3(3.0, 2.0, 5.0)), (v3(0.3, 0.0, 0.1), v3(30.0, -20.0, 50.0))] {
+        let mut m = Model::new();
+        (m.dt, m.gravity) = (0.004, V3::ZERO);
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        let mut plank = Geom::new(Shape::Box { half: v3(0.025, 0.05, 0.2) }, 1.0);
+        plank.local = Pose { p: offset, q: Quat::axis_angle(V3::Y, 0.4) };
+        m.geom(b, plank);
+        // A welded part belongs to it.
+        let part = m.body(b, v3(0.1, 0.1, 0.0));
+        m.geom(part, Geom::new(Shape::Sphere { r: 0.05 }, 0.5));
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        // Slowly on, since sums about the origin lose digits far away.
+        let v = v3(0.01, 0.005, -0.0025) - spin.cross(s.model.spins[0].com);
+        s.v[..3].copy_from_slice(&v.array());
+        s.v[3..].copy_from_slice(&spin.array());
+        s.forward();
+        let (energy, (p, l)) = (s.energy(), s.momentum());
+        for _ in 0..15_000 {
+            s.step();
+        }
+        let (p1, l1) = s.momentum();
+        assert!((s.energy() / energy - 1.0).abs() < 1e-10, "{} after {energy}", s.energy());
+        assert!((p1 - p).norm() < 1e-10 && (l1 - l).norm() < 1e-10 * l.norm(), "{l1:?} after {l:?}");
+    }
+}
+
+/// Thin bodies, and spins far beyond what a time step resolves.
+#[test]
+fn no_spin_gains_energy() {
+    let mut worst = 0.0f64;
+    for moments in [v3(1.0, 2.0, 2.9), v3(1.0, 100.0, 100.999), v3(1.0, 1e6, 1e6 + 0.999), v3(1.0, 1.0, 1.0), v3(2.0, 1.0, 1.0)] {
+        for (i, speed) in [0.1, 10.0, 200.0, 299.0, 399.75, 500.0, 3000.0, 1e5, 1e8].into_iter().enumerate() {
+            for k in 0..40 {
+                let a = 0.001 * (1.7f64).powi(k % 20) / (1.7f64).powi(6);
+                let axis = v3(a, 1.0, if k < 20 { 0.0 } else { a * 3.0 }).unit_or(V3::X);
+                let mut m = Model::new();
+                (m.dt, m.gravity) = (0.004, V3::ZERO);
+                let b = m.body(WORLD, V3::ZERO);
+                m.joint(b, Joint::free());
+                m.set_mass(b, 1.0, V3::ZERO, M3::diag(moments));
+                let mut s = Sim::new(Arc::new(m.finalize()));
+                s.v[3..].copy_from_slice(&(axis * speed).array());
+                s.forward();
+                let (energy, l) = (s.energy(), s.momentum().1);
+                for _ in 0..5 {
+                    s.step();
+                }
+                let change = (s.energy() / energy - 1.0).abs();
+                worst = worst.max(change);
+                assert!(change < 1e-9, "{moments:?} {speed} {i} {k}: {change}");
+                // Up to some 10,000 rad/s the momentum stays as well.
+                assert!(speed > 1e4 || (s.momentum().1 - l).norm() < 1e-9 * l.norm(), "{moments:?} {speed} {k}");
+            }
+        }
+    }
+    println!("largest change of energy {worst:.1e}");
+}
+
+/// Two states with the same rotation, one of them with a quaternion of another length.
+#[test]
+fn the_length_of_a_quaternion_does_not_matter() {
+    let end = |scale: f64| {
+        let mut m = Model::new();
+        (m.dt, m.gravity) = (0.004, V3::ZERO);
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        m.set_mass(b, 1.0, V3::ZERO, M3::diag(v3(1.0, 2.0, 2.5)));
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        s.q[3..].copy_from_slice(&[0.8 * scale, 0.6 * scale, 0.0, 0.0]);
+        s.v[3..].copy_from_slice(&[1.0, 2.0, 3.0]);
+        s.step();
+        s.v.clone()
+    };
+    assert!(worst(&end(1.0), &end(2.0)) < 1e-14);
+}
+
+/// A springy plate in a narrow slot has no room to bounce as fast as it should. It must not gain energy from that.
+#[test]
+fn a_plate_in_a_slot_gains_no_energy() {
+    let half = v3(0.15, 0.06, 0.01);
+    let mut m = Model::new();
+    (m.dt, m.gravity) = (0.004, V3::ZERO);
+    for z in [-0.05, 0.079] {
+        m.geom(WORLD, Geom::new(Shape::Box { half: v3(1.0, 1.0, 0.05) }, 0.0).at(V3::Z * z).friction(0.0));
+    }
+    let b = m.body(WORLD, V3::ZERO);
+    m.joint(b, Joint::free());
+    m.geom(b, Geom::new(Shape::Box { half }, 1.0).friction(0.0).bounce(1.0));
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    let mut x = 88172645463325252u64;
+    let mut random = |to: f64| {
+        (x ^= x << 13, x ^= x >> 7, x ^= x << 17);
+        to * ((x >> 10) as f64 / (1u64 << 53) as f64 - 1.0)
+    };
+    for _ in 0..2000 {
+        s.reset();
+        let q = Quat::from_rotvec(v3(random(0.02), random(0.02), 0.0));
+        let up = q.matrix().c.map(|x| x.z.abs());
+        let z = up[0] * half.x + up[1] * half.y + up[2] * half.z + 0.0002;
+        s.set_free_pose(0, Pose { p: V3::Z * z, q });
+        let spin = v3(random(1.0), random(1.0), random(1.0)).unit_or(V3::X) * 10.0;
+        s.v.copy_from_slice(&[0.0, 0.0, -1.5, spin.x, spin.y, spin.z]);
+        s.forward();
+        let before = s.energy();
+        s.step();
+        assert!(s.energy() < 1.02 * before, "{} after {before}", s.energy());
+    }
+}
+
+/// Thin plates made of meshes stop each other, also at an angle.
+#[test]
+fn thin_mesh_plates_stop_each_other() {
+    let shape = Shape::Hull(Arc::new(Hull::cuboid(v3(0.1, 0.1, 0.001))));
+    for speed in [2.0, 8.0, 16.0, 30.0] {
+        for k in 0..40 {
+            let mut m = Model::new();
+            (m.dt, m.gravity) = (0.004, V3::ZERO);
+            m.geom(WORLD, Geom::new(shape.clone(), 1.0));
+            let b = m.body(WORLD, V3::ZERO);
+            m.joint(b, Joint::free());
+            m.geom(b, Geom::new(shape.clone(), 1.0));
+            let mut s = Sim::new(Arc::new(m.finalize()));
+            let p = v3(0.0, 0.0, 0.05 + 0.003 * k as f64);
+            s.set_free_pose(0, Pose { p, q: Quat::axis_angle(V3::X, 0.2) });
+            s.v[2] = -speed;
+            for _ in 0..50 {
+                s.step();
+                assert!(s.pose[1].p.z > -0.002, "{speed} m/s, start {k}: {}", s.pose[1].p.z);
+            }
+        }
+    }
+}
+
+/// Bodies in a line above each other, falling without gravity: half sizes or radii (m), heights, and speeds.
+fn line(world: &[(Shape, f64)], bodies: &[(Shape, f64, f64)], bounce: f64) -> Sim {
+    let mut m = Model::new();
+    (m.dt, m.gravity) = (0.004, V3::ZERO);
+    for (shape, z) in world {
+        m.geom(WORLD, Geom::new(shape.clone(), 0.0).at(V3::Z * *z).friction(0.0));
+    }
+    for (shape, ..) in bodies {
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(shape.clone(), 1.0).friction(0.0).bounce(bounce));
+    }
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    for (i, (_, z, speed)) in bodies.iter().enumerate() {
+        s.set_free_pose(i, Pose { p: V3::Z * *z, q: Quat::IDENTITY });
+        s.v[6 * i + 2] = *speed;
+    }
+    s
+}
+
+/// A resting box that a fast one hits may reach the ground within the same step.
+#[test]
+fn a_body_that_is_hit_does_not_sink_into_the_next() {
+    let cube = Shape::Box { half: v3(0.05, 0.05, 0.05) };
+    let slab = Shape::Box { half: v3(1.0, 1.0, 0.05) };
+    for ground in [(Shape::Plane, 0.0), (slab, -0.05)] {
+        for speed in [0.0, -1.5] {
+            let mut s = line(&[ground.clone()], &[(cube.clone(), 0.063, speed), (cube.clone(), 0.163, -10.0)], 0.0);
+            for _ in 0..5 {
+                s.step();
+                assert!(s.pose[1].p.z > 0.0499 && s.pose[2].p.z - s.pose[1].p.z > 0.0999, "{:?}", s.pose);
+            }
+        }
+    }
+}
+
+/// The order in which shapes are added does not matter for how far ahead the ground is seen.
+#[test]
+fn the_ground_may_come_last() {
+    let run = |last: bool| {
+        let mut m = Model::new();
+        (m.dt, m.gravity) = (0.004, V3::ZERO);
+        let ground = Geom::new(Shape::Plane, 0.0);
+        if !last {
+            m.geom(WORLD, ground.clone());
+        }
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Sphere { r: 0.05 }, 1.0));
+        if last {
+            m.geom(WORLD, ground);
+        }
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        s.set_free_pose(0, Pose { p: V3::Z * 0.065, q: Quat::IDENTITY });
+        s.v[2] = -10.0;
+        s.step();
+        (s.pose[1].p.z, s.v[2])
+    };
+    assert_eq!(run(true), run(false));
+    assert!(run(true).0 > 0.0499);
+}
+
+/// Three balls that hit the ground and each other at once: each wants to leave the next as fast as it came, which would
+/// add up to more energy than there was. Another ball far away bounces as it should.
+#[test]
+fn bounces_in_a_chain_gain_no_energy() {
+    let ball = |i: usize, speed: f64| (Shape::Sphere { r: 0.05 }, 0.05 + 0.1 * i as f64, speed);
+    let mut s = line(&[(Shape::Plane, 0.0)], &[ball(0, -0.4), ball(1, -2.0), ball(2, -0.4), ball(9, 0.0)], 1.0);
+    s.set_free_pose(3, Pose { p: v3(1.0, 0.0, 0.05), q: Quat::IDENTITY });
+    s.v[18 + 2] = -2.0;
+    s.forward();
+    let before = s.energy();
+    s.step();
+    assert!((s.energy() / before - 1.0).abs() < 1e-6, "{} after {before}", s.energy());
+    assert!((s.v[20] - 2.0).abs() < 1e-6 && s.v[14] > 1.0, "{:?}", s.v);
+}
+
+/// Thin rods that tumble and hit each other. The momentum of a turned rod with the same angular velocity is another one:
+/// that can make the energy many times as large in one step.
+#[test]
+fn hits_of_tumbling_rods_keep_momentum_and_gain_no_energy() {
+    let half = v3(0.15, 0.004, 0.004);
+    let mut m = Model::new();
+    (m.dt, m.gravity) = (0.004, V3::ZERO);
+    for _ in 0..2 {
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Box { half }, 1.0).friction(0.0));
+    }
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    let mut x = 88172645463325252u64;
+    let mut random = |to: f64| {
+        (x ^= x << 13, x ^= x >> 7, x ^= x << 17);
+        to * ((x >> 10) as f64 / (1u64 << 53) as f64 - 1.0)
+    };
+    let mut hits = 0;
+    for _ in 0..5000 {
+        s.reset();
+        for i in 0..2 {
+            let q = Quat { w: random(1.0), v: v3(random(1.0), random(1.0), random(1.0)) }.normalized();
+            s.set_free_pose(i, Pose { p: v3(random(0.03), random(0.03), 0.02 * i as f64), q });
+            for k in 0..3 {
+                (s.v[6 * i + k], s.v[6 * i + 3 + k]) = (random(5.0), random(60.0));
+            }
+        }
+        s.forward();
+        let (energy, (p, l)) = (s.energy(), s.momentum());
+        s.step();
+        hits += s.contacts.iter().any(|c| c.impulse[0] > 0.0) as usize;
+        // Overlaps at the start are pushed apart, which moves the centers of mass and so the momentum about the origin.
+        if s.contacts.iter().all(|c| c.gap > 0.0) {
+            let (p1, l1) = s.momentum();
+            assert!(s.energy() < 1.02 * energy, "{} after {energy}", s.energy());
+            assert!((p1 - p).norm() < 1e-9 * p.norm() && (l1 - l).norm() < 1e-9, "{l1:?} after {l:?}");
+        }
+    }
+    assert!(hits > 500, "{hits}");
+}
+
+/// Free bodies without weight at a time step of 4 ms: shape, bounce, position, velocity, and angular velocity.
+fn flying(ground: bool, still: &[(Shape, V3)], bodies: &[(Shape, f64, V3, V3, V3)], integrator: Integrator) -> Sim {
+    let mut m = Model::new();
+    (m.dt, m.gravity, m.integrator) = (0.004, V3::ZERO, integrator);
+    if ground {
+        m.ground();
+    }
+    for (shape, at) in still {
+        m.geom(WORLD, Geom::new(shape.clone(), 0.0).at(*at).friction(0.0));
+    }
+    for (shape, bounce, at, ..) in bodies {
+        let b = m.body(WORLD, *at);
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(shape.clone(), 1.0).friction(0.0).bounce(*bounce));
+    }
+    // Nothing touches this one. It moves only if told to.
+    m.body(WORLD, V3::X * 50.0);
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    for (i, &(.., v, w)) in bodies.iter().enumerate() {
+        s.v[6 * i..6 * i + 6].copy_from_slice(&[v.x, v.y, v.z, w.x, w.y, w.z]);
+    }
+    s
+}
+
+const BALL: Shape = Shape::Sphere { r: 0.05 };
+const PLATE: Shape = Shape::Box { half: V3 { x: 0.1, y: 0.1, z: 0.002 } };
+
+/// Bodies that start only now to be fast, with either integrator, or while something else moves by itself.
+#[test]
+fn fast_bodies_do_not_need_company_to_be_seen() {
+    for integrator in [Integrator::SemiImplicit, Integrator::Rk4] {
+        for glide in [false, true] {
+            for (shape, half) in [(BALL, 0.05), (PLATE, 0.002)] {
+                for speed in [10.0, 160.0] {
+                    let body = (shape.clone(), 0.0, V3::Z * (half + 0.013), V3::Z * -speed, V3::ZERO);
+                    let mut s = if let Shape::Sphere { .. } = shape {
+                        flying(true, &[], &[body], integrator)
+                    } else {
+                        let mut body = body;
+                        body.2.z += half;
+                        flying(false, &[(PLATE, V3::ZERO)], &[body], integrator)
+                    };
+                    if glide {
+                        s.glide(2, V3::X * 0.01, V3::ZERO);
+                    }
+                    s.step();
+                    let least = if let Shape::Sphere { .. } = shape { half } else { 2.0 * half };
+                    assert!(s.pose[1].p.z > least - 1e-4, "{integrator:?} {glide} {shape:?} {speed}: {}", s.pose[1].p.z);
+                }
+            }
+        }
+    }
+}
+
+/// A ball that rises from the ground at 8 m/s is hit from above, and falls as fast as it rose.
+#[test]
+fn a_body_that_turns_back_meets_the_ground() {
+    let ball = |z: f64, v: f64| (BALL, 1.0, V3::Z * z, V3::Z * v, V3::ZERO);
+    for up in [7.9, 8.0, 10.0] {
+        let mut s = flying(true, &[], &[ball(0.065, up), ball(0.165, -8.0)], Integrator::SemiImplicit);
+        s.step();
+        assert!(s.pose[1].p.z > 0.05 - 1e-4, "{up}: {}", s.pose[1].p.z);
+    }
+}
+
+/// What moves by itself gives energy only to those that it touches.
+#[test]
+fn a_base_that_moves_far_away_gives_no_energy() {
+    let ball = |i: usize, v: f64| (BALL, 1.0, V3::Z * (0.05 + 0.1 * i as f64), V3::Z * v, V3::ZERO);
+    let mut s = flying(true, &[], &[ball(0, -0.4), ball(1, -2.0), ball(2, -0.4)], Integrator::SemiImplicit);
+    s.forward();
+    let before = s.energy();
+    s.glide(4, V3::X * 0.01, V3::ZERO);
+    s.step();
+    assert!((s.energy() / before - 1.0).abs() < 1e-6, "{} after {before}", s.energy());
+}
+
+/// Two bodies pass beside each other: one has left before the other comes down to it.
+#[test]
+fn bodies_that_pass_beside_each_other_do_not_touch() {
+    let half = v3(0.05, 0.05, 0.005);
+    let body = (Shape::Box { half }, 0.0, v3(0.099, 0.0, 0.019), v3(5.0, 0.0, -5.0), V3::ZERO);
+    let mut s = flying(false, &[(Shape::Box { half }, V3::ZERO)], &[body], Integrator::SemiImplicit);
+    s.step();
+    assert_eq!(&s.v[..6], &[5.0, 0.0, -5.0, 0.0, 0.0, 0.0]);
+}
+
+/// Copies that step together see the same contacts as one that steps alone, also when they fly fast.
+#[test]
+fn fast_bodies_step_the_same_together() {
+    let edge = Shape::Hull(Arc::new(Hull::cuboid(v3(0.05, 0.05, 0.002))));
+    let ball = flying(true, &[], &[(BALL, 0.7, V3::Z * 0.085, v3(5.0, 0.0, -5.0), v3(0.0, -300.0, 0.0))], Integrator::SemiImplicit);
+    let plate = flying(false, &[(edge.clone(), V3::ZERO)], &[(edge, 0.0, v3(0.04, 0.0, 0.05), v3(6.0, 0.0, -8.0), V3::ZERO)], Integrator::SemiImplicit);
+    for mut alone in [ball, plate] {
+        let mut together = vec![alone.clone(); WIDTH];
+        (0..3).for_each(|_| alone.step());
+        Team::new(&alone.model).step(&mut together, 3, |_, _| {});
+        for s in &together {
+            assert_eq!((&s.q[..], &s.v[..]), (&alone.q[..], &alone.v[..]));
+        }
+    }
+}
+
+/// How deep two equal boxes are in each other (m).
+fn depth(a: Pose, b: Pose, half: V3) -> f64 {
+    let (u, v, d) = (a.q.matrix().c, b.q.matrix().c, b.p - a.p);
+    let reach = |axes: [V3; 3], n: V3| (0..3).map(|k| axes[k].dot(n).abs() * half.get(k)).sum::<f64>();
+    let axes = u.into_iter().chain(v).chain(u.into_iter().flat_map(|x| v.map(|y| x.cross(y)))).filter(|n| n.norm() > 1e-6);
+    axes.map(|n| (reach(u, n) + reach(v, n) - d.dot(n).abs()) / n.norm()).fold(f64::INFINITY, f64::min)
+}
+
+/// Bodies that rush at each other and turn meet along the last direction that parted them, not along the one in which they
+/// overlap least when the step is over.
+#[test]
+fn bodies_that_rush_at_each_other_stop_where_they_met() {
+    for half in [v3(0.07, 0.05, 0.025), v3(0.1, 0.06, 0.002)] {
+        for shape in [Shape::Box { half }, Shape::Hull(Arc::new(Hull::cuboid(half)))] {
+            let body = (shape.clone(), 0.0, V3::ZERO, V3::ZERO, V3::ZERO);
+            let mut s = flying(false, &[], &[body.clone(), body], Integrator::SemiImplicit);
+            let mut seed = 7u64;
+            let mut random = |size: f64| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((seed >> 11) as f64 / 2f64.powi(52) - 1.0) * size
+            };
+            let mut deep = 0;
+            for _ in 0..1000 {
+                s.reset();
+                let mut z = 0.0;
+                for (i, side) in [1.0, -1.0].into_iter().enumerate() {
+                    let q = Quat::from_rotvec(v3(random(0.2), random(0.2), random(1.0)));
+                    let c = q.matrix().c;
+                    let up = c[0].z.abs() * half.x + c[1].z.abs() * half.y + c[2].z.abs() * half.z;
+                    s.set_free_pose(i, Pose { p: v3(random(0.8 * half.x), random(0.8 * half.y), z + up), q });
+                    z += 2.0 * up + 0.0002;
+                    let v = [random(6.0), random(6.0), side * (7.0 + random(5.0)), random(60.0), random(60.0), random(60.0)];
+                    s.v[6 * i..6 * i + 6].copy_from_slice(&v);
+                }
+                s.step();
+                deep += (depth(s.pose[1], s.pose[2], half) > 0.01) as usize;
+            }
+            assert!(deep <= 10, "{shape:?}: {deep} of 1000 are more than 10 mm deep");
+        }
+    }
+}
+
+/// Boxes whose middles come together in the step, and long ones whose nearest edges end up parallel.
+#[test]
+fn boxes_meet_from_the_side_where_they_were() {
+    let half = v3(0.01, 0.01, 0.01);
+    for shape in [Shape::Box { half }, Shape::Hull(Arc::new(Hull::cuboid(half)))] {
+        for (from, to) in [(-0.04, 0.0), (0.04, 0.0), (-0.04, 1e-9), (0.04, -1e-9), (-0.02, 0.0)] {
+            let body = (shape.clone(), 0.0, V3::X * from, V3::X * ((to - from) / 0.004), V3::ZERO);
+            let mut s = flying(false, &[(shape.clone(), V3::ZERO)], &[body], Integrator::SemiImplicit);
+            s.step();
+            assert!((s.q[0] - 0.02f64.copysign(from)).abs() < 1e-6, "{shape:?} from {from} to {to}: {}", s.q[0]);
+        }
+    }
+    let long = Shape::Box { half: v3(0.15, 0.01, 0.01) };
+    let turn = v3(0.0, 0.2, 0.2);
+    for share in [0.98, 0.999, 1.0, 1.001] {
+        let at = v3(0.0, 0.021, 0.021);
+        let body = (long.clone(), 0.0, at, at * -250.0, turn * (-250.0 * share));
+        let mut s = flying(false, &[(long.clone(), V3::ZERO)], &[body], Integrator::SemiImplicit);
+        s.set_free_pose(0, Pose { p: at, q: Quat::from_rotvec(turn) });
+        s.forward();
+        let before = s.energy();
+        s.step();
+        let deep = 0.02 - s.q[1].abs().max(s.q[2].abs());
+        assert!(s.is_finite() && s.energy() <= before && deep < 1e-3, "{share}: {} J of {before}, {deep} m deep", s.energy());
+    }
+}
+
+/// A slider would leave its support behind, but a wall stops it: the support must hold it still.
+#[test]
+fn what_a_wall_stops_does_not_fall_through_its_support() {
+    let cube = Shape::Box { half: v3(0.005, 0.005, 0.005) };
+    let wall = Shape::Box { half: v3(0.005, 0.05, 0.05) };
+    for gap in [0.000101, 0.0005, 0.002] {
+        let body = (cube.clone(), 0.0, V3::Z * (0.01 + gap), v3(10.0, 0.0, -0.75), V3::ZERO);
+        let mut s = flying(false, &[(cube.clone(), V3::ZERO), (wall.clone(), V3::X * 0.01)], &[body], Integrator::SemiImplicit);
+        s.step();
+        assert!(s.q[0].abs() < 1e-6 && s.q[2] > 0.01 - 1e-6, "{gap}: at {:?}", &s.q[..3]);
+    }
+}
+
+/// A moving base gives no more energy than the work it does: none if it only stands near, all of a bounce if it hits.
+#[test]
+fn a_moving_base_gives_the_work_that_it_does() {
+    let ball = |x: f64, v: f64| (BALL, 1.0, V3::X * x, V3::X * v, V3::ZERO);
+    // Three balls in a row that hit each other, and a fourth ball on the base just beside the last one.
+    let run = |glide: V3, balls: &[(Shape, f64, V3, V3, V3)], at: V3| {
+        let mut m = (*flying(false, &[(BALL, V3::X * -0.1)], balls, Integrator::SemiImplicit).model).clone();
+        let base = m.body(WORLD, at);
+        m.geom(base, Geom::new(BALL, 0.0).friction(0.0).bounce(1.0));
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        for (i, b) in balls.iter().enumerate() {
+            s.v[6 * i] = b.3.x;
+        }
+        s.glide(base, glide, V3::ZERO);
+        s.forward();
+        let before = s.energy();
+        s.step();
+        (before, s)
+    };
+    for glide in [V3::ZERO, V3::X * 1.0] {
+        let (before, s) = run(glide, &[ball(0.0, -0.4), ball(0.1, -2.0), ball(0.2, -0.4)], V3::X * 0.305);
+        assert!(s.energy() < before * (1.0 + 1e-6), "{glide:?}: {} J of {before}", s.energy());
+    }
+    let (_, s) = run(V3::X * -1.0, &[ball(0.0 + 0.2, 0.0)], V3::X * 0.3);
+    assert!((s.v[0] + 2.0).abs() < 1e-6, "a ball hit at 1 m/s leaves at {}", s.v[0]);
+}
+
+/// A strong drive may take a joint to its limit within one step from rest.
+#[test]
+fn rk4_stops_at_joint_limits() {
+    let mut m = Model::new();
+    (m.dt, m.gravity, m.integrator) = (0.004, V3::ZERO, Integrator::Rk4);
+    let slider = m.body(WORLD, V3::ZERO);
+    let j = m.joint(slider, Joint::slide(V3::X).limit(-1.0, 0.002));
+    m.actuator(j, Drive::Force { gear: 1.0 }, 1000.0);
+    m.geom(slider, Geom::new(BALL, 1.0));
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    s.ctrl[0] = 1000.0;
+    for _ in 0..5 {
+        s.step();
+        assert!(s.q[0] < 0.002 + 1e-6, "{}", s.q[0]);
+    }
+    assert!(s.time > 0.019 && s.q[0] > 0.0019);
+}
+
+/// Boxes that would end the step only just in each other bounce in this step, not in the next one.
+#[test]
+fn no_bounce_comes_a_step_late() {
+    let cube = Shape::Box { half: v3(0.05, 0.05, 0.05) };
+    for gap in [0.0078, 0.00791, 0.00795, 0.007999] {
+        let body = (cube.clone(), 1.0, V3::Z * (0.1 + gap), V3::Z * -2.0, V3::ZERO);
+        let mut s = flying(false, &[(cube.clone(), V3::ZERO)], &[body], Integrator::SemiImplicit);
+        s.step();
+        assert!((s.v[2] - 2.0).abs() < 1e-6, "{gap}: leaves at {}", s.v[2]);
+    }
+}
+
+/// A cube that comes down on the edge of another one just before it would have left it, and one that just misses it.
+#[test]
+fn hits_at_an_edge_count_and_misses_do_not() {
+    let half = v3(0.05, 0.05, 0.05);
+    for shape in [Shape::Box { half }, Shape::Hull(Arc::new(Hull::cuboid(half)))] {
+        // It comes down to the other one after this part of the step, and leaves it that much later.
+        for (down, later) in [(0.99375, 0.0042), (0.5, 0.002), (0.9, 0.05), (0.99375, -0.0042), (0.5, -0.05)] {
+            let v = v3(5.0, 0.0, -2.0);
+            let at = v3(0.1 - v.x * 0.004 * (down + later), 0.0, 0.1 - v.z * 0.004 * down);
+            let mut s = flying(false, &[(shape.clone(), V3::ZERO)], &[(shape.clone(), 1.0, at, v, V3::ZERO)], Integrator::SemiImplicit);
+            s.step();
+            assert_eq!(s.v[2] > -1.0, later > 0.0, "{shape:?}: down after {down}, out {later} later, {} m/s", s.v[2]);
+        }
+    }
+}
+
+/// The same for a cube that rolls, whose lowest edge comes down later than it does at first.
+#[test]
+fn rolling_cubes_hit_edges() {
+    let half = v3(0.05, 0.05, 0.05);
+    let turn: f64 = 0.04;
+    for shape in [Shape::Box { half }, Shape::Hull(Arc::new(Hull::cuboid(half)))] {
+        for (i, j) in (3..=20).flat_map(|i| (2..i).map(move |j| (i, j))) {
+            let (down, out) = (1.0 - i as f64 * 0.001, 1.0 - (i - j) as f64 * 0.001);
+            let reach = 0.05 * ((turn * down).cos() + (turn * down).sin());
+            let at = v3(0.09, 0.0, 0.05 + reach + 0.004 * down);
+            let mut s = flying(false, &[(shape.clone(), V3::ZERO)], &[(shape.clone(), 1.0, at, v3(2.5 / out, 0.0, -1.0), V3::X * (turn / 0.004))], Integrator::SemiImplicit);
+            s.step();
+            s.step();
+            assert!(s.v[2] > -0.99, "{shape:?}: down after {down}, out after {out}, {} m/s", s.v[2]);
+        }
+    }
+}
+
+/// A cube that rolls fast past the edge of another one, and meets it only in the middle of the step.
+#[test]
+fn rolling_cubes_hit_in_the_middle_of_a_step() {
+    let half = v3(0.05, 0.05, 0.05);
+    for shape in [Shape::Box { half }, Shape::Hull(Arc::new(Hull::cuboid(half)))] {
+        // Beside the middle by so much, and past the edge after this part of the step.
+        for (side, out) in [(0.004, 0.37), (0.058, 0.58), (0.004, 0.61)] {
+            let at = v3(0.1 - 0.02 * out, -side, 0.104);
+            let mut s = flying(false, &[(shape.clone(), V3::ZERO)], &[(shape.clone(), 1.0, at, v3(5.0, 0.0, -3.0), V3::X * 60.0)], Integrator::SemiImplicit);
+            s.step();
+            s.step();
+            assert!(s.v[2] > -2.0, "{shape:?}: {side} m beside, out after {out}, {} m/s", s.v[2]);
+        }
+        // It rolls over the face of a wide box, and only its lowest edge reaches into that.
+        let table = Shape::Box { half: v3(0.2, 0.4, 0.05) };
+        let (peak, deep) = (0.55, 5e-5);
+        let mut s = flying(false, &[(table, V3::ZERO)], &[(shape.clone(), 1.0, V3::Z * (0.05 + 0.05 * 2f64.sqrt() - deep), V3::ZERO, V3::X * 60.0)], Integrator::SemiImplicit);
+        let q = Quat::from_rotvec(V3::X * (std::f64::consts::FRAC_PI_4 - 0.24 * peak));
+        s.set_free_pose(0, Pose { p: s.pose[1].p, q });
+        s.v[3] = 60.0;
+        s.forward();
+        s.step();
+        s.step();
+        assert!(s.v[2] > 0.1, "{shape:?}: {} m/s", s.v[2]);
+    }
+}
+
+/// A cube far from the middle of a base that turns, and glides back so that the cube ends where it started: it goes
+/// along an arc, and hits on the way.
+#[test]
+fn arcs_of_moving_bases_hit() {
+    let half = v3(0.02, 0.02, 0.02);
+    for shape in [Shape::Box { half }, Shape::Hull(Arc::new(Hull::cuboid(half)))] {
+        let mut m = Model::new();
+        (m.dt, m.gravity) = (0.004, V3::ZERO);
+        let base = m.body(WORLD, V3::ZERO);
+        let arm = V3::Z * 0.6;
+        m.geom(base, Geom::new(shape.clone(), 1.0).at(arm).bounce(1.0).friction(0.0));
+        let b = m.body(WORLD, v3(0.0302, 0.0, 0.643));
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(shape.clone(), 1.0).bounce(1.0).friction(0.0));
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        let back = arm - Quat::from_rotvec(V3::X * 0.24).rotate(arm);
+        s.glide(base, back * 250.0, V3::X * 60.0);
+        s.v[0] = 5.0;
+        s.step();
+        s.step();
+        assert!(s.v[2] > 0.5, "{shape:?}: {} m/s", s.v[2]);
+    }
+}
+
+/// Nothing of a moving base is left after a reset, neither for one that steps alone nor for a team.
+#[test]
+fn a_reset_forgets_moving_bases() {
+    let mut m = Model::new();
+    let base = m.body(WORLD, V3::Z * 0.1);
+    let slider = m.body(base, V3::Z * 0.01);
+    m.joint(slider, Joint::slide(V3::Z));
+    m.geom(slider, Geom::new(Shape::Box { half: v3(0.1, 0.1, 0.1) }, 1.0));
+    m.ground();
+    let fresh = Sim::new(Arc::new(m.finalize()));
+    let mut used = fresh.clone();
+    used.glide(base, V3::X * 10.0, V3::ZERO);
+    used.step();
+    used.reset();
+    let mut together = vec![used.clone(); WIDTH];
+    let mut alone = fresh;
+    (0..3).for_each(|_| alone.step());
+    (0..3).for_each(|_| used.step());
+    Team::new(&alone.model).step(&mut together, 3, |_, _| {});
+    for s in together.iter().chain([&used]) {
+        assert_eq!((&s.q[..], &s.v[..]), (&alone.q[..], &alone.v[..]));
+    }
+}
+
+/// A hit is the same for those who move along: against a still plate, and against one that moves by itself.
+#[test]
+fn hits_on_moving_bases_are_like_those_on_still_ones() {
+    let half = v3(0.1, 0.06, 0.002);
+    for shape in [Shape::Box { half }, Shape::Hull(Arc::new(Hull::cuboid(half)))] {
+        let run = |at: V3, turn: V3, v: V3, w: V3, along: V3| {
+            let mut m = Model::new();
+            (m.dt, m.gravity) = (0.004, V3::ZERO);
+            let base = m.body(WORLD, V3::ZERO);
+            m.geom(base, Geom::new(shape.clone(), 0.0).friction(0.4).bounce(0.3));
+            let b = m.body(WORLD, V3::Z);
+            m.joint(b, Joint::free());
+            m.geom(b, Geom::new(shape.clone(), 1.0).friction(0.4).bounce(0.3));
+            let mut s = Sim::new(Arc::new(m.finalize()));
+            s.set_free_pose(0, Pose { p: at, q: Quat::from_rotvec(turn) });
+            let v = v + along;
+            s.v.copy_from_slice(&[v.x, v.y, v.z, w.x, w.y, w.z]);
+            s.glide(base, along, V3::ZERO);
+            let mut hit = false;
+            for _ in 0..4 {
+                s.step();
+                hit |= !s.contacts.is_empty();
+            }
+            (v3(s.q[0], s.q[1], s.q[2]) - s.pose[base].p, hit)
+        };
+        let mut seed = 5u64;
+        let mut random = |size: f64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 11) as f64 / 2f64.powi(52) - 1.0) * size
+        };
+        let mut other = 0;
+        for _ in 0..200 {
+            let at = v3(random(half.x), random(half.y), 0.029 + random(0.015));
+            let turn = v3(random(0.3), random(0.3), random(1.0));
+            let (v, w) = (v3(random(4.0), random(4.0), random(5.0) - 7.0), v3(random(40.0), random(40.0), random(40.0)));
+            let (still, moving) = (run(at, turn, v, w, V3::ZERO), run(at, turn, v, w, v3(random(5.0), random(5.0), random(5.0))));
+            assert_eq!(still.1, moving.1);
+            other += ((still.0 - moving.0).norm() > 1e-6) as usize;
+        }
+        // Hits at the edge between two solutions may take either.
+        assert!(other <= 10, "{shape:?}: {other} of 200 differ");
+    }
+}

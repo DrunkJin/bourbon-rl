@@ -24,15 +24,19 @@ class Ours:
         for i, (kind, size, mass, z) in enumerate(bodies):
             b = w.body(f"b{i}", at=(0, 0, z), free=True)
             if kind == "box":
-                b.box((size,) * 3, mass=mass, friction=mu)
+                b.box(np.broadcast_to(size, 3).tolist(), mass=mass, friction=mu)
             else:
                 b.sphere(size, mass=mass, friction=mu)
         self.sim, self.n = bb.Sim(w, threads=1), len(bodies)
 
-    def push(self, vx):
+    def push(self, vx, spin=(0, 0, 0)):
         v = self.sim.read("v")
-        v[0, 0] = vx
+        v[0] = (vx, 0, 0, *spin)
         self.sim.write([1], self.sim.read("q"), v)
+
+    def spin(self):
+        """Rotation, and angular velocity in the axes of the world."""
+        return self.sim.read("quaternion")[0, 1], self.sim.read("angular")[0, 1]
 
     def run(self, steps):
         self.sim.step(substeps=steps)
@@ -44,13 +48,20 @@ class Ours:
         return self.sim.read("linear")[0, 1:]
 
 
+def matrix(q):
+    w, x, y, z = q
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
 class MuJoCo:
     def __init__(self, bodies, gravity, mu, dt, **options):
         import mujoco
         self.mj = mujoco
         inner = ""
         for kind, size, mass, z in bodies:
-            s = f"{size / 2} {size / 2} {size / 2}" if kind == "box" else f"{size}"
+            s = " ".join(str(x / 2) for x in np.broadcast_to(size, 3)) if kind == "box" else f"{size}"
             inner += (f'<body pos="0 0 {z}"><freejoint/><geom type="{kind}" size="{s}" '
                       f'mass="{mass}" friction="{mu} 0 0" condim="3"/></body>')
         extra = " ".join(f'{k}="{v}"' for k, v in options.items())
@@ -60,8 +71,11 @@ class MuJoCo:
             f'friction="{mu} 0 0" condim="3"/>{inner}</worldbody></mujoco>')
         self.d = mujoco.MjData(self.m)
 
-    def push(self, vx):
-        self.d.qvel[0] = vx
+    def push(self, vx, spin=(0, 0, 0)):
+        self.d.qvel[:6] = (vx, 0, 0, *spin)
+
+    def spin(self):
+        return self.d.qpos[3:7].copy(), matrix(self.d.qpos[3:7]) @ self.d.qvel[3:6]
 
     def run(self, steps):
         self.mj.mj_step(self.m, self.d, steps)
@@ -119,7 +133,22 @@ def heavy(make, dt):
     return np.linalg.norm(e.position() - [[0, 0, .1], [0, 0, .3]], axis=1).max()
 
 
-SCENES = (slide, stick, roll, skid, stack, heavy)
+def tumble(make, dt):
+    """A 5 x 10 x 40 cm box spins 10 s in weightless space, first at 6 rad/s: relative change of its energy."""
+    size = np.array([.05, .1, .4])
+    e = make([("box", size, 1, 9)], (0, 0, 0), .8, dt)
+    inertia = (size @ size - size ** 2) / 12
+
+    def energy():
+        q, w = e.spin()
+        return inertia @ (matrix(q).T @ w) ** 2 / 2
+    e.push(0, (3, 2, 5))
+    start = energy()
+    e.run(round(10 / dt))
+    return abs(energy() / start - 1)
+
+
+SCENES = (slide, stick, roll, skid, stack, heavy, tumble)
 
 
 def speed(make, dt=.002):

@@ -65,6 +65,43 @@ def test_free_motion_agrees():
     assert s[1].device == "gpu"
 
 
+def test_free_bodies_tumble_the_same():
+    w = bb.World(dt=.004, gravity=(0, 0, 0), ground=False)
+    w.body("plank", at=(0, 0, 0), free=True).box((.05, .1, .4), mass=1)
+    w.body("hammer", at=(5, 0, 0), free=True).box((.05, .1, .4), mass=1, at=(.2, 0, .1), rotation=bb.euler(.3, .5, 0))
+    sims = [bb.Sim(w, 4, device=d) for d in ("cpu", "gpu")]
+    for s in sims:
+        v = s.read("v")
+        v[:, 3:6] = v[:, 9:12] = (3, 2, 5)
+        s.write(np.ones(4, bool), s.read("q"), v)
+        s.step(substeps=500)
+    for field in ("q", "v"):
+        a, b = (s.read(field) for s in sims)
+        assert np.abs(a - b).max() < 1e-3
+
+
+def test_hits_of_turning_bodies_keep_momentum():
+    # A plate that turns falls on the ground with one corner. From there it turns by itself with its new momentum.
+    w = bb.World(dt=.004, gravity=(0, 0, 0), solver_iterations=2500)  # Solve every impact fully.
+    w.body("plate", at=(0, 0, .1), free=True).box((.3, .1, .02), mass=1)
+    sims = both(w)
+    rng = np.random.default_rng(3)
+    q, v = sims[0].read("q"), sims[0].read("v")
+    turn = rng.normal(size=(COPIES, 4))
+    turn /= np.linalg.norm(turn, axis=1, keepdims=True)
+    x, y, z, r = turn[:, 1], turn[:, 2], turn[:, 3], turn[:, 0]
+    up = np.stack([2 * (x * z - r * y), 2 * (y * z + r * x), 1 - 2 * (x * x + y * y)], 1)
+    q[:, 2] = np.abs(up) @ (.15, .05, .01) + .001
+    q[:, 3:7] = turn
+    v[:, 2], v[:, 3:6] = -.6, rng.uniform(-6, 6, (COPIES, 3))
+    for s in sims:
+        s.write(np.ones(COPIES, bool), q, v)
+        s.step()
+    a, b = (s.read("v") for s in sims)
+    assert np.abs(a - v).max() > .5  # They did hit it.
+    assert np.abs(a - b).max() < 2e-4
+
+
 def legged(**options):
     w = bb.World(dt=.004, solver_iterations=2500, **options)  # Solve every impact fully.
     base = w.body("base", at=(0, 0, .43), free=True).box((.4, .2, .1), mass=5)

@@ -2,7 +2,7 @@
 //! `crates/capi/src/gpu/hull.wgsl` does the same on the GPU.
 
 use crate::collide::Hit;
-use crate::hull::{Edge, Hull, MAX_CORNERS};
+use crate::hull::{Hull, MAX_CORNERS};
 use crate::math::*;
 use std::sync::LazyLock;
 
@@ -33,7 +33,7 @@ impl<'a> Solid<'a> {
     fn points(&self) -> &[V3] {
         if self.half.is_some() { &self.box_points } else { &self.hull.points }
     }
-    fn plane(&self, f: usize) -> (V3, f64) {
+    pub fn plane(&self, f: usize) -> (V3, f64) {
         let (n, d) = self.hull.planes[f];
         (n, self.half.map_or(d, |h| n.x.abs() * h.x + n.y.abs() * h.y + n.z.abs() * h.z))
     }
@@ -269,6 +269,11 @@ fn face_axis(a: &Solid, b: &[V3], to: V3, inner: f64, margin: f64) -> Option<(f6
     (best.0 < margin).then_some(best)
 }
 
+/// The point that is farthest along `n`.
+fn last_along(points: &[V3], n: V3) -> V3 {
+    points.iter().copied().max_by(|a, b| n.dot(*a).total_cmp(&n.dot(*b))).unwrap_or(V3::ZERO)
+}
+
 /// Can this edge give a gap above `least`? `to` and `inner` are as in `face_axis`.
 fn worth(at: V3, na: V3, nb: V3, to: V3, inner: f64, least: f64) -> bool {
     let x = to - at;
@@ -285,6 +290,34 @@ fn worth(at: V3, na: V3, nb: V3, to: V3, inner: f64, least: f64) -> bool {
 
 /// Two hulls, or a hull and a box; the normal points from `a` to `b`.
 pub fn hull_hull(a: &Solid, pa: &Pose, b: &Solid, pb: &Pose, margin: f64, out: &mut Vec<Hit>) {
+    along_axis(a, pa, b, pb, margin, None, Some(out));
+}
+
+/// What parts two solids: a face of the first or of the second one, or an edge of each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Axis {
+    FaceOfA(usize),
+    FaceOfB(usize),
+    Edges(usize, usize),
+}
+
+/// `hull_hull` along the axis with the largest gap, or along the `given` one. Returns the axis and its gap, if that is
+/// less than `margin`. Without `out` it finds nothing else.
+pub fn along_axis(a: &Solid, pa: &Pose, b: &Solid, pb: &Pose, margin: f64, given: Option<Axis>, out: Option<&mut Vec<Hit>>) -> Option<(f64, Axis)> {
+    // A face holds better, so edges have to be clearly farther apart.
+    along_best_axis(a, pa, b, pb, margin, given, out, 1e-3)
+}
+
+/// The axis with the largest gap of all, and that gap.
+pub fn widest_gap(a: &Solid, pa: &Pose, b: &Solid, pb: &Pose) -> Option<(f64, Axis)> {
+    along_best_axis(a, pa, b, pb, f64::INFINITY, None, None, 0.0)
+}
+
+/// `along_axis`, where faces count for more than edges by `rather`.
+#[allow(clippy::too_many_arguments)]
+fn along_best_axis(
+    a: &Solid, pa: &Pose, b: &Solid, pb: &Pose, margin: f64, given: Option<Axis>, out: Option<&mut Vec<Hit>>, rather: f64,
+) -> Option<(f64, Axis)> {
     // Everything in the frame of `a`.
     let r = pa.q.conj() * pb.q;
     let (m, back) = (r.matrix(), r.conj().matrix());
@@ -296,28 +329,56 @@ pub fn hull_hull(a: &Solid, pa: &Pose, b: &Solid, pb: &Pose, margin: f64, out: &
     }
     let bp = &*bp;
     let ap = a.points();
-    let Some(fa) = face_axis(a, bp, to, b.inner(), margin) else { return };
     let mut moved = [V3::ZERO; MAX_CORNERS];
     let from = &mut moved[..ap.len()];
     for (x, p) in from.iter_mut().zip(ap) {
         *x = back * (*p - to);
     }
-    let Some(fb) = face_axis(b, from, back * -to, a.inner(), margin) else { return };
+    let (fa, fb) = match given {
+        None => (face_axis(a, bp, to, b.inner(), margin)?, face_axis(b, &*from, back * -to, a.inner(), margin)?),
+        Some(Axis::FaceOfA(f)) => ((0.0, f), (f64::MIN, 0)),
+        Some(Axis::FaceOfB(f)) => ((f64::MIN, 0), (0.0, f)),
+        Some(Axis::Edges(..)) => ((f64::MIN, 0), (f64::MIN, 0)),
+    };
     let of_a = fb.0 <= fa.0 + 1e-6;
     let (gap, face) = if of_a { fa } else { fb };
 
     // Pairs of edges. Only two whose normals cross on the sphere of directions can touch.
     let mut best = (f64::MIN, V3::ZERO, None);
+    let cross = |i: usize, k: usize| {
+        let (e, o) = (&a.hull.edges[i], &b.hull.edges[k]);
+        let (u, v) = (ap[e.b] - ap[e.a], bp[o.b] - bp[o.a]);
+        let x = u.cross(v);
+        let len = x.norm();
+        if len < 1e-3 * u.norm() * v.norm() {
+            return None;
+        }
+        let n = x * (if x.dot(a.hull.planes[e.left].0 + a.hull.planes[e.right].0) < 0.0 { -1.0 } else { 1.0 } / len);
+        Some((n.dot(bp[o.a] - ap[e.a]), n, Some((i, k))))
+    };
+    if let Some(Axis::Edges(i, k)) = given {
+        best = cross(i, k)?;
+        // These edges may not be the outermost ones any more: then a face beside them is.
+        let n = best.1;
+        if n.dot(last_along(bp, -n) - last_along(ap, n)) < best.0 - 1e-6 {
+            let (e, o) = (&a.hull.edges[i], &b.hull.edges[k]);
+            let gap_a = |f: usize| (bp.iter().map(|p| a.plane(f).0.dot(*p)).fold(f64::MAX, f64::min) - a.plane(f).1, Axis::FaceOfA(f));
+            let gap_b = |f: usize| (from.iter().map(|p| b.plane(f).0.dot(*p)).fold(f64::MAX, f64::min) - b.plane(f).1, Axis::FaceOfB(f));
+            let near = [gap_a(e.left), gap_a(e.right), gap_b(o.left), gap_b(o.right)];
+            let (_, face) = near.into_iter().max_by(|x, y| x.0.total_cmp(&y.0))?;
+            return along_axis(a, pa, b, pb, margin, Some(face), out);
+        }
+    }
     let mut others = [(V3::ZERO, V3::ZERO, V3::ZERO, 0usize); 3 * MAX_CORNERS];
     let mut count = 0;
-    for (k, e) in b.hull.edges.iter().enumerate() {
+    for (k, e) in b.hull.edges.iter().enumerate().filter(|_| given.is_none()) {
         let (c, d) = (m * -b.hull.planes[e.left].0, m * -b.hull.planes[e.right].0);
         if worth(bp[e.a], -c, -d, V3::ZERO, a.inner(), gap) {
             others[count] = (c, d, d.cross(c), k);
             count += 1;
         }
     }
-    for (i, e) in a.hull.edges.iter().enumerate() {
+    for (i, e) in a.hull.edges.iter().enumerate().filter(|_| given.is_none()) {
         let (na, nb) = (a.hull.planes[e.left].0, a.hull.planes[e.right].0);
         if !worth(ap[e.a], na, nb, to, b.inner(), gap) {
             continue;
@@ -328,17 +389,9 @@ pub fn hull_hull(a: &Solid, pa: &Pose, b: &Solid, pb: &Pose, margin: f64, out: &
             if !(cba * dba < 0.0 && adc * bdc < 0.0 && cba * bdc > 0.0) {
                 continue;
             }
-            let o: &Edge = &b.hull.edges[k];
-            let (u, v) = (ap[e.b] - ap[e.a], bp[o.b] - bp[o.a]);
-            let x = u.cross(v);
-            let len = x.norm();
-            if len < 1e-3 * u.norm() * v.norm() {
-                continue;
-            }
-            let n = x * (if x.dot(na + nb) < 0.0 { -1.0 } else { 1.0 } / len);
-            let gap = n.dot(bp[o.a] - ap[e.a]);
-            if gap > best.0 {
-                best = (gap, n, Some((i, k)));
+            let Some(found) = cross(i, k) else { continue };
+            if found.0 > best.0 {
+                best = found;
             }
         }
     }
@@ -352,9 +405,17 @@ pub fn hull_hull(a: &Solid, pa: &Pose, b: &Solid, pb: &Pose, margin: f64, out: &
             out.push(Hit { p: pa.apply(p), n: pa.q.rotate(n), gap, feature });
         }
     };
-    // A face holds better, so edges have to be clearly farther apart.
-    if best.0 > gap + 1e-3 {
-        return edges_touch(out);
+    let by_edges = best.0 > gap + rather;
+    let axis = match best.2 {
+        Some((i, k)) if by_edges => (best.0, Axis::Edges(i, k)),
+        _ if of_a => (gap, Axis::FaceOfA(face)),
+        _ => (gap, Axis::FaceOfB(face)),
+    };
+    let axis = (axis.0 < margin).then_some(axis);
+    let Some(out) = out else { return axis };
+    if by_edges {
+        edges_touch(out);
+        return axis;
     }
 
     // Cut the facing side of the other solid to the shape of this face, in the frame of its owner.
@@ -418,7 +479,9 @@ pub fn hull_hull(a: &Solid, pa: &Pose, b: &Solid, pb: &Pose, margin: f64, out: &
     }
     if found == 0 {
         // The solids pass each other beside the face, so only edges can touch.
-        return edges_touch(out);
+        edges_touch(out);
+        return axis;
     }
     keep(&spots[..found], out);
+    axis
 }

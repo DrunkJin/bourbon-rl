@@ -211,19 +211,26 @@ Physics steps per second on an Apple M1, 256 copies of each scene, 4 ms time ste
 
 | | bourbon, 1 thread | MuJoCo 4.2.0, 1 thread | bourbon, 8 threads | MuJoCo, 8 threads |
 |---|---|---|---|---|
-| Arm with 7 joints | **2,084,000** | 506,000 | **6,041,000** | 2,571,000 |
-| Four-legged robot on the ground | **272,000** | 139,000 | **1,128,000** | 669,000 |
-| Tower of five loose boxes | **212,000** | 147,000 | **962,000** | 761,000 |
+| Arm with 7 joints | **2,042,000** | 505,000 | **6,078,000** | 2,552,000 |
+| Four-legged robot on the ground | **280,000** | 139,000 | **1,158,000** | 652,000 |
+| Tower of five loose boxes | **205,000** | 147,000 | **869,000** | 709,000 |
 
 | | bourbon | MuJoCo |
 |---|---|---|
 | Installed size, without numpy | 7.3 MB (2.0 MB without the GPU part), 2 MB more on x86 | 43.5 MB |
 | Start of Python to first step, without Python and numpy | 0.02 s | 0.06 s |
 
-More scenes on one thread, bourbon against MuJoCo: the robot of [hound.py](examples/hound.py), whose own parts can
-collide, with random motor commands 294,000 and 154,000 steps; a tower of ten boxes, pushed a little at the start, 77,000
-and 43,000; 20 bodies dropped between four walls 22,000 and 19,000. Measure it yourself:
-`PYTHONPATH=python python benchmarks/speed.py --mujoco`.
+More scenes on one thread, 16 copies: how many times as fast bourbon is. The piles are 12 random models each, with masses
+from 0.2 to 5 kg; in brackets the 95 % interval over models.
+
+| | MuJoCo, elliptic cones | MuJoCo, pyramids (its default) |
+|---|---|---|
+| Robot of [hound.py](examples/hound.py), whose own parts can collide, random commands | 2.2x | 1.9x |
+| 3 to 10 boxes on top of each other | 1.30x (1.24 to 1.37) | 1.42x (1.35 to 1.49) |
+| 8 boxes, balls, and capsules on the floor | 1.01x (0.95 to 1.07) | 1.01x (0.96 to 1.08) |
+| 16 of them between four walls | 0.99x (0.96 to 1.03) | 0.91x (0.89 to 0.94) |
+
+Measure it yourself: `PYTHONPATH=python python benchmarks/speed.py --mujoco` and `benchmarks/piles.py`.
 
 On x86 the wheels bring two builds and load the one for AVX2 where it can run. One thread of an Intel Xeon 8573C
 steps the three scenes of the table at 2,403,000, 245,000, and 188,000, and MuJoCo at 413,000, 114,000, and 125,000.
@@ -247,9 +254,9 @@ Physics steps per second on the same M1, 16,384 copies:
 
 | | 8 CPU threads | M1 GPU | |
 |---|---|---|---|
-| Arm with 7 joints | 8,075,000 | **29,384,000** | 3.6x |
-| Four-legged robot on the ground | **1,593,000** | 1,286,000 | 0.8x |
-| Tower of five loose boxes | 824,000 | **872,000** | 1.1x |
+| Arm with 7 joints | 7,869,000 | **30,531,000** | 3.9x |
+| Four-legged robot on the ground | 1,572,000 | **2,332,000** | 1.5x |
+| Tower of five loose boxes | 799,000 | **1,225,000** | 1.5x |
 
 On a Kaggle machine with an NVIDIA Tesla T4, the robot of [hound.py](examples/hound.py) holding its start pose (version 0.1.4):
 
@@ -269,6 +276,8 @@ Seconds per training iteration of [hound.py](examples/hound.py) on the M1 (128 x
 - With few environments, keep the physics on the CPU: `bb.train(bb.make(Walk, 1024), device="gpu")`.
 - Your task code (`observe`, `reward`, ...) stays on the CPU.
 - Numbers have single precision, and hard impacts are solved with fewer passes than on the CPU.
+  Fast boxes and meshes can still pass through thin things there, and bounces in several places at once
+  can gain energy. The CPU checks for both.
   Learning takes the same steps as on the CPU. Rounding can
   still move a policy by some percent: PPO cuts off samples at a sharp edge, and one may fall on the other side.
 - It runs `@bourbon.task` classes with everything they can do, except `integrator="rk4"`. Built-in tasks
@@ -286,8 +295,9 @@ Error against textbook answers with a 4 ms time step:
 |---|---|---|---|
 | Distance slid down a slope | 0.2% | 1e-11% | 0.2% |
 | Creep of a box resting on a slope, 10 s | 0 mm | 0 mm | 8.9 mm |
-| Ten-box tower, drift in 20 s | 0.0003 mm | 0.0003 mm | 6.1 mm |
+| Ten-box tower, drift in 20 s | 0.0009 mm | 0.0009 mm | 6.1 mm |
 | 100 kg box on a 1 kg box | 0.00000002 mm | 0.00000002 mm | 9.9 mm |
+| Box spinning freely, change of energy in 10 s | 2e-11% | 2e-7% | 107% |
 
 These answers assume perfectly rigid bodies, while MuJoCo softens contacts on purpose, so the
 comparison favors bourbon. Method, all results, and limits: [docs/accuracy.md](docs/accuracy.md) (Korean).
