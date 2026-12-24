@@ -399,6 +399,7 @@ fn build_rows() {
         }
         let inverse = select(vec3f(), 1.0 / diag, diag > vec3f(1e-12));
         across[c] = vec4f(inverse.yz, x);
+        lam[c] = select(vec3f(), lam[c], inverse > vec3f());  // No sweep would correct it there.
         search[c] = vec4f(0.0, 0.0, 0.0, tf[PAIRF + 2u * cpair[c]]);
         change_of[c] = vec3f();
         let drift = base_drift(a, b, cp[c]) * dirs;

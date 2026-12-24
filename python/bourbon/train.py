@@ -1,6 +1,7 @@
 """Training, playing, recording, and checking tasks."""
 import ctypes as C
 import csv
+import operator
 import sys
 import threading
 import time
@@ -21,8 +22,12 @@ def _config(num_envs, threads, seed, settings):
     c = _lib.Config(envs=num_envs or 0, threads=threads, seed=seed)
     hidden = settings.pop("hidden", None)
     if hidden is not None:
-        if len(set(hidden)) != 1:
-            raise ValueError("hidden layers must have equal sizes, for example (128, 128)")
+        try:
+            hidden = [operator.index(n) for n in ((hidden,) if isinstance(hidden, int) else hidden)]
+        except TypeError:
+            raise TypeError(f"hidden must be layer sizes like (128, 128), not {hidden!r}") from None
+        if len(set(hidden)) != 1 or hidden[0] < 1:
+            raise ValueError(f"hidden layers must have equal sizes above 0, for example (128, 128), not {tuple(hidden)}")
         c.hidden_units, c.hidden_layers = hidden[0], len(hidden)
     names = {n for n, _ in c._fields_} - {"envs", "threads", "seed", "hidden_units",
                                           "hidden_layers", "lambda_"} | {"lam"}

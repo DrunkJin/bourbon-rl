@@ -188,7 +188,7 @@ class World:
     """A scene: bodies, joints, and motors. Lengths in meters, masses in kilograms, z up."""
 
     def __init__(self, name="world", dt=0.005, gravity=(0, 0, -9.81), integrator="semi-implicit",
-                 solver_iterations=100, self_collision=False, ground=True, ground_friction=0.8):
+                 solver_iterations=50, self_collision=False, ground=True, ground_friction=0.8):
         if integrator not in ("semi-implicit", "rk4"):
             raise ValueError("integrator must be 'semi-implicit' or 'rk4'")
         # Shapes added to `fixed` never move. For still things at a new place in every episode,

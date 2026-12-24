@@ -989,6 +989,9 @@ impl Sim {
             cross[0] = madd(x[1], x[0], cross[0]);
             cross[1] = madd(x[2], x[0], cross[1]);
         }
+        let inv_diag = diag.map(inverse);
+        // Where nothing can move, no sweep would correct what the last step left.
+        let start = |k: usize| if inv_diag[k] > 0.0 { impulse[k] } else { 0.0 };
         let mut drift = [0.0; 3];
         if self.gliding {
             let v = self.base_velocity(body_b, p) - self.base_velocity(body_a, p);
@@ -998,10 +1001,10 @@ impl Sim {
             at,
             len: self.packed.len() - at,
             friction,
-            lambda: [impulse[0], impulse[1], impulse[2], 0.0],
+            lambda: [start(0), start(1), start(2), 0.0],
             target: [-drift[0], -drift[1], -drift[2], 0.0],
             diag,
-            inv_diag: diag.map(inverse),
+            inv_diag,
             // Not the smaller inverse: that is 0 where a mechanism cannot move along one tangent.
             slide: inverse(diag[1].max(diag[2])),
             cross,
@@ -1315,7 +1318,7 @@ impl Sim {
         let model = self.shared_model();
         // More sweeps than this seldom help stacks: they need Newton steps.
         let faces = !by_influence && self.rests_on_faces();
-        let sweeps = if faces { model.solver_iterations.div_ceil(2) } else { model.solver_iterations };
+        let sweeps = if faces { model.solver_iterations } else { model.solver_iterations.saturating_mul(2) };
         let mut last_energy = f64::INFINITY;
         let tolerance = SOLVED * (model.gravity.norm() * model.dt).max(1e-3);
         self.search_w.clear();
@@ -2565,6 +2568,24 @@ mod tests {
             let s = Spring::new(&t, t.lambda, [0.0, slip, 0.0, 0.0]);
             assert_eq!((s.force, s.tangent), ([1.0, 0.0, 0.0, 0.0], [0.0; 3]));
         }
+    }
+
+    /// What pressed on a contact in the last step does not rub if nothing can press on it now.
+    #[test]
+    fn an_impulse_without_effect_is_forgotten() {
+        let mut m = Model::new();
+        (m.dt, m.gravity) = (0.004, V3::ZERO);
+        m.ground();
+        let b = m.body(WORLD, v3(0.0, 0.0, 0.1));
+        m.joint(b, Joint::slide(V3::X));
+        m.geom(b, Geom::new(Shape::Sphere { r: 0.1 }, 1.0));
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        s.v[0] = 1.0;
+        s.step();
+        assert_eq!(s.contacts.len(), 1);
+        s.contacts[0].held.start[0] = 1.0;
+        s.step();
+        assert_eq!(s.v[0], 1.0);
     }
 
     /// Friction that lifts a sliding foot more than its normal impulse does.

@@ -275,7 +275,8 @@ pub struct Model {
     pub dt: f64,
     pub gravity: V3,
     pub integrator: Integrator,
-    /// At most so many sweeps over all contacts in a time step. Stacks of faces, and graphics chips, take half.
+    /// At most so many sweeps over all contacts in a time step. Heaps, where most bodies do not rest on whole
+    /// faces, may take twice as many on the CPU: there sweeps are cheap, and a few steps need them.
     pub solver_iterations: usize,
     /// Allow contacts between bodies of the same kinematic tree.
     pub self_collision: bool,
@@ -335,7 +336,7 @@ impl Model {
             dt: 0.002,
             gravity: v3(0.0, 0.0, -9.81),
             integrator: Integrator::default(),
-            solver_iterations: 100,
+            solver_iterations: 50,
             self_collision: false,
             bodies: vec![Body {
                 parent: 0,

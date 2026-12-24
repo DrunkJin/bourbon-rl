@@ -1,16 +1,21 @@
-"""Speed of random piles of loose bodies, against MuJoCo on the same models.
+"""Speed of a robot and of random piles of loose bodies, against MuJoCo on the same models.
 
-    python benchmarks/piles.py               all three families (pip install mujoco)
+    python benchmarks/piles.py               all four families (pip install mujoco)
     python benchmarks/piles.py --models 4    fewer random models of each
 
 Each model has its own number of bodies, sizes, masses (0.2 to 5 kg), and friction, and each of its 16 copies its
-own start. Both engines run the same models from the same starts for 500 steps of 4 ms on one thread, by turns in
+own start. The robot is that of examples/hound.py with the same friction everywhere, and new random commands every 5
+steps; for it a "model" is another set of starts and commands. Both engines run the same models from the same starts for 500 steps of 4 ms on one thread, by turns in
 random order. The table shows how many times as fast bourbon is, as a geometric mean over the models, with a 95 %
-interval over models (bootstrap). MuJoCo takes all steps in one native call, its fastest way from Python.
+interval over models (bootstrap). MuJoCo takes all steps in one native call, its fastest way from Python. It gets
+the friction of each pair in a list; finding the pairs by itself instead made it 1 to 3 % slower.
 """
 import argparse
+import copy
 import itertools
+import sys
 import time
+from pathlib import Path
 
 import mujoco
 import mujoco.rollout
@@ -18,7 +23,8 @@ import numpy as np
 
 import bourbon as bb
 
-COPIES, STEPS, DT, ROUNDS = 16, 500, .004, 6
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+COPIES, STEPS, HOLD, DT, ROUNDS = 16, 500, 5, .004, 6
 FAMILIES = {"tower": "boxes on top of each other", "loose": "boxes, balls, and capsules on the floor",
             "walls": "the same, dropped between four walls"}
 
@@ -110,29 +116,51 @@ def own_axes(q, v):
     return v
 
 
+def robot(seed):
+    """The simulation, the model of MuJoCo, starts, and a command for every `HOLD` steps"""
+    from hound import MJCF
+    text = MJCF.replace('friction=".8"', 'friction="1"')
+    sim, r = bb.Sim(bb.load_mjcf(text, keyframe="stand"), COPIES, 1), np.random.default_rng([98, seed])
+    q, v = sim.read("q"), sim.read("v")
+    q[:, 7:] += r.uniform(-.1, .1, q[:, 7:].shape)
+    commands = sim.home + r.uniform(-.5, .5, (STEPS // HOLD, COPIES, sim.nu))
+    return sim, mujoco.MjModel.from_xml_string(text), q, v, commands.astype(np.float32)
+
+
 def runs(family, seed):
     """name: a function that runs the model once and returns the seconds"""
-    bodies = shapes(family, seed)
-    sim = ours(family, bodies)
-    q, v = starts(family, seed, sim.read("q"), sim.read("v"))
+    if family == "robot":
+        sim, model, q, v, commands = robot(seed)
+    else:
+        bodies = shapes(family, seed)
+        sim, commands = ours(family, bodies), None
+        q, v = starts(family, seed, sim.read("q"), sim.read("v"))
 
     def bourbon():
         sim.write(np.ones(COPIES, bool), q, v)
         start = time.perf_counter()
-        sim.step(substeps=STEPS)
+        if commands is None:
+            sim.step(substeps=STEPS)
+        else:
+            for x in commands:
+                sim.step(x, HOLD)
         end = sim.read("q")
         seconds = time.perf_counter() - start
         assert np.isfinite(end).all()
         return seconds
 
     def other(cone):
-        m = theirs(family, bodies, cone)
+        if commands is None:
+            m, held = theirs(family, bodies, cone), None
+        else:
+            m, held = copy.copy(model), np.repeat(commands.transpose(1, 0, 2), HOLD, 1).astype(float)
+            m.opt.cone = cone
         data, state = [mujoco.MjData(m)], np.concatenate([np.zeros((COPIES, 1)), q, own_axes(q, v)], 1)
         roll = mujoco.rollout.Rollout(nthread=0)
 
         def run():
             start = time.perf_counter()
-            roll.rollout([m] * COPIES, data, state, nstep=STEPS)
+            roll.rollout([m] * COPIES, data, state, held, nstep=STEPS)
             return time.perf_counter() - start
         return run
     return {"bourbon": bourbon, "cones": other(mujoco.mjtCone.mjCONE_ELLIPTIC),
@@ -145,7 +173,7 @@ def main():
     models, r = p.parse_args().models, np.random.default_rng(0)
     print(f"bourbon against MuJoCo {mujoco.__version__}, {models} random models each\n")
     print(f"{'':44}{'steps/s':>10}   {'friction cones there':24}pyramids there (its default)")
-    for family, text in FAMILIES.items():
+    for family, text in {"robot": "four-legged robot, random commands", **FAMILIES}.items():
         ratios, speeds = [], []
         for seed in range(models):
             run = runs(family, seed)

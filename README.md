@@ -225,10 +225,10 @@ from 0.2 to 5 kg; in brackets the 95 % interval over models.
 
 | | MuJoCo, elliptic cones | MuJoCo, pyramids (its default) |
 |---|---|---|
-| Robot of [hound.py](examples/hound.py), whose own parts can collide, random commands | 2.2x | 1.9x |
-| 3 to 10 boxes on top of each other | 1.32x (1.27 to 1.38) | 1.44x (1.38 to 1.51) |
-| 8 boxes, balls, and capsules on the floor | 1.10x (1.04 to 1.16) | 1.10x (1.04 to 1.17) |
-| 16 of them between four walls | 1.09x (1.06 to 1.11) | 1.00x (0.97 to 1.02) |
+| Robot of [hound.py](examples/hound.py), whose own parts can collide, random commands | 2.2x | 2.0x |
+| 3 to 10 boxes on top of each other | 1.33x (1.27 to 1.40) | 1.45x (1.38 to 1.53) |
+| 8 boxes, balls, and capsules on the floor | 1.13x (1.06 to 1.21) | 1.14x (1.07 to 1.22) |
+| 16 of them between four walls | 1.12x (1.10 to 1.15) | 1.03x (1.01 to 1.06) |
 
 Measure it yourself: `PYTHONPATH=python python benchmarks/speed.py --mujoco` and `benchmarks/piles.py`.
 

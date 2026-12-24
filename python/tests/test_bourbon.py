@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 import bourbon as bb
+from bourbon.train import _config
 
 
 def pendulum(**options):
@@ -749,3 +750,15 @@ def test_rotating_vectors_into_a_body_and_back():
     assert np.allclose(box.up, box.to_local(np.tile([0, 0, 1], (5, 1))), atol=0)
     with pytest.raises(ValueError):
         box.to_local(np.zeros((5, 4)))
+
+
+@pytest.mark.parametrize("hidden, error", [(0, ValueError), ((0,), ValueError), ((-1, -1), ValueError), ((), ValueError),
+                                           ((64, 32), ValueError), ("big", TypeError), (64.5, TypeError)])
+def test_wrong_layer_sizes_are_said(hidden, error):
+    with pytest.raises(error, match="hidden"):
+        _config(4, 1, 0, dict(hidden=hidden))
+
+
+def test_one_number_is_one_hidden_layer():
+    c = _config(4, 1, 0, dict(hidden=64))
+    assert (c.hidden_units, c.hidden_layers) == (64, 1)

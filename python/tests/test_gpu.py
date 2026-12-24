@@ -81,7 +81,7 @@ def test_free_bodies_tumble_the_same():
 
 
 def legged(**options):
-    w = bb.World(dt=.004, solver_iterations=5000, **options)  # Solve every impact fully.
+    w = bb.World(dt=.004, solver_iterations=2500, **options)  # Solve every impact fully.
     base = w.body("base", at=(0, 0, .43), free=True).box((.4, .2, .1), mass=5)
     for i, (x, y) in enumerate(((.2, .12), (.2, -.12), (-.2, .12), (-.2, -.12))):
         t = base.body(f"t{i}", at=(x, y, 0)).hinge(f"h{i}", "y", (-.6, .6), damping=.2).capsule((0, 0, 0), (0, 0, -.2), .02, mass=.5)
@@ -134,7 +134,7 @@ def test_loaded_contact_rules_agree():
 def test_every_pair_of_shapes_collides_the_same(low, high):
     # Many corners share the load of a hull, and the GPU stops sooner. Let both finish, to see
     # whether the contacts are the same.
-    w = bb.World(dt=.002, solver_iterations=1000 if {low, high} & {"stone", "can"} else 100)
+    w = bb.World(dt=.002, solver_iterations=500 if {low, high} & {"stone", "can"} else 50)
     SHAPES[low](w.body("low", at=(0, 0, .13), free=True))
     SHAPES[high](w.body("high", at=(.02, .01, .38), free=True))
 
@@ -150,7 +150,7 @@ def test_every_pair_of_shapes_collides_the_same(low, high):
 def test_terrain_agrees(shape):
     x = np.linspace(-2, 2, 21)
     # As above: the many corners of a hull need more iterations to agree.
-    w = bb.World(dt=.002, ground=False, solver_iterations=1000 if shape in ("stone", "can") else 100)
+    w = bb.World(dt=.002, ground=False, solver_iterations=500 if shape in ("stone", "can") else 50)
     w.terrain(.15 * np.sin(3 * x)[:, None] * np.cos(2 * x), .2)
     SHAPES[shape](w.body("b", at=(0, 0, .35), free=True))
 
