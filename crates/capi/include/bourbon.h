@@ -32,6 +32,7 @@ typedef struct rl_recorder rl_recorder; /* motion of one simulation */
 typedef struct rl_live rl_live;         /* browser view of a running training */
 
 uint32_t rl_abi_version(void);
+int rl_cpu_is_v3(void); /* 1 if this processor can run a library built for x86-64-v3 (AVX2) */
 const char *rl_last_error(void);
 const char *rl_task_name(size_t i); /* NULL past the last task */
 size_t rl_task_iterations(const char *task); /* default training length; 0 if unknown */

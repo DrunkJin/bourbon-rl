@@ -32,6 +32,15 @@ jobs:
       - run: cargo test --release --workspace
       - run: pip install pytest gymnasium mujoco onnx onnxruntime ./python
       - run: python -m pytest python/tests
+      - name: The build for x86 processors with AVX2
+        if: runner.arch == 'X64'
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/v3
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: |
+          cargo test --release -p physics
+          python -c "import bourbon._lib as b; print(b.lib); assert '_v3' in b.lib._name"
       - name: GPU programs on drivers that imitate a chip (Vulkan on Linux, DirectX 12 on Windows)
         if: runner.os != 'macOS'
         shell: bash

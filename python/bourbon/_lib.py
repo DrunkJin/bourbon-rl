@@ -28,7 +28,17 @@ def _find(name="bourbon_core", variable="BOURBON_LIBRARY"):
     raise ImportError(f"{name} not found; build it with `cargo build --release`")
 
 
-lib = C.CDLL(str(_find()))
+def _load():
+    path = _find()
+    lib = C.CDLL(str(path))
+    # Wheels for x86 also bring a build for processors since about 2013, which steps many worlds faster.
+    fast = path.with_name(path.name.replace("bourbon_core", "bourbon_core_v3"))
+    if not os.environ.get("BOURBON_LIBRARY") and fast.is_file() and lib.rl_cpu_is_v3():
+        lib = C.CDLL(str(fast))
+    return lib
+
+
+lib = _load()
 lib.rl_abi_version.restype = C.c_uint32
 if lib.rl_abi_version() != ABI:
     raise ImportError(f"library ABI {lib.rl_abi_version()} does not match this package ({ABI})")

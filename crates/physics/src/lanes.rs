@@ -1,7 +1,7 @@
 //! Numbers that hold one value for each of several worlds, for vector units.
 //!
 //! The code that all worlds run through in the same order is written once, for any `Real`. With
-//! `f64` it steps one world, with `Lanes` four at a time. Every operation here rounds as the
+//! `f64` it steps one world, with `Lanes` four or eight at a time. Every operation here rounds as the
 //! same operation on `f64` does, so a world gets the same bits either way.
 
 use std::fmt::Debug;
@@ -159,52 +159,53 @@ impl Real for f64 {
 /// Two numbers in a vector register.
 #[cfg(target_arch = "aarch64")]
 #[allow(unused_unsafe)]
-mod pair {
+mod register {
     // SAFETY of all calls: every 64-bit ARM processor has these instructions.
     use std::arch::aarch64::*;
-    pub type Pair = float64x2_t;
+    pub type Register = float64x2_t;
+    pub const SIZE: usize = 2;
     macro_rules! two {
-        ($($name:ident $op:ident)*) => { $(#[inline(always)] pub fn $name(a: Pair, b: Pair) -> Pair { unsafe { $op(a, b) } })* };
+        ($($name:ident $op:ident)*) => { $(#[inline(always)] pub fn $name(a: Register, b: Register) -> Register { unsafe { $op(a, b) } })* };
     }
     two! { add vaddq_f64 sub vsubq_f64 mul vmulq_f64 div vdivq_f64 }
     /// `b` unless `a` is smaller, as on x86. Other minimum functions differ for zeros with a sign.
     #[inline(always)]
-    pub fn min(a: Pair, b: Pair) -> Pair {
+    pub fn min(a: Register, b: Register) -> Register {
         unsafe { vbslq_f64(vcltq_f64(a, b), a, b) }
     }
     #[inline(always)]
-    pub fn max(a: Pair, b: Pair) -> Pair {
+    pub fn max(a: Register, b: Register) -> Register {
         unsafe { vbslq_f64(vcgtq_f64(a, b), a, b) }
     }
     #[inline(always)]
-    pub fn neg(a: Pair) -> Pair {
+    pub fn neg(a: Register) -> Register {
         unsafe { vnegq_f64(a) }
     }
     #[inline(always)]
-    pub fn root(a: Pair) -> Pair {
+    pub fn root(a: Register) -> Register {
         unsafe { vsqrtq_f64(a) }
     }
     #[inline(always)]
-    pub fn madd(a: Pair, b: Pair, c: Pair) -> Pair {
+    pub fn madd(a: Register, b: Register, c: Register) -> Register {
         unsafe { vfmaq_f64(c, a, b) }
     }
     #[inline(always)]
-    pub fn new(x: [f64; 2]) -> Pair {
+    pub fn new(x: [f64; 2]) -> Register {
         unsafe { vld1q_f64(x.as_ptr()) }
     }
     #[inline(always)]
-    pub fn splat(x: f64) -> Pair {
+    pub fn splat(x: f64) -> Register {
         unsafe { vdupq_n_f64(x) }
     }
     #[inline(always)]
-    pub fn above(a: Pair, b: Pair) -> u32 {
+    pub fn above(a: Register, b: Register) -> u32 {
         unsafe {
             let m = vcgtq_f64(a, b);
             (vgetq_lane_u64::<0>(m) & 1 | vgetq_lane_u64::<1>(m) & 2) as u32
         }
     }
     #[inline(always)]
-    pub fn turn_back(turns: Pair, sin: Pair, cos: Pair) -> (Pair, Pair) {
+    pub fn turn_back(turns: Register, sin: Register, cos: Register) -> (Register, Register) {
         unsafe {
             let (k, one, two) = (vreinterpretq_u64_f64(turns), vdupq_n_u64(1), vdupq_n_u64(2));
             let odd = vtstq_u64(k, one);
@@ -217,46 +218,98 @@ mod pair {
         }
     }
 }
-/// Two numbers in a vector register.
-#[cfg(target_arch = "x86_64")]
+/// Four numbers in a vector register.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
 #[allow(unused_unsafe)]
-mod pair {
+mod register {
+    // SAFETY of all calls: this is only compiled for processors with AVX2 and FMA.
+    use std::arch::x86_64::*;
+    pub type Register = __m256d;
+    pub const SIZE: usize = 4;
+    macro_rules! two {
+        ($($name:ident $op:ident)*) => { $(#[inline(always)] pub fn $name(a: Register, b: Register) -> Register { unsafe { $op(a, b) } })* };
+    }
+    two! { add _mm256_add_pd sub _mm256_sub_pd mul _mm256_mul_pd div _mm256_div_pd min _mm256_min_pd max _mm256_max_pd }
+    #[inline(always)]
+    pub fn neg(a: Register) -> Register {
+        unsafe { _mm256_xor_pd(a, _mm256_set1_pd(-0.0)) }
+    }
+    #[inline(always)]
+    pub fn root(a: Register) -> Register {
+        unsafe { _mm256_sqrt_pd(a) }
+    }
+    #[inline(always)]
+    pub fn madd(a: Register, b: Register, c: Register) -> Register {
+        unsafe { _mm256_fmadd_pd(a, b, c) }
+    }
+    #[inline(always)]
+    pub fn new(x: [f64; SIZE]) -> Register {
+        unsafe { _mm256_loadu_pd(x.as_ptr()) }
+    }
+    #[inline(always)]
+    pub fn splat(x: f64) -> Register {
+        unsafe { _mm256_set1_pd(x) }
+    }
+    #[inline(always)]
+    pub fn above(a: Register, b: Register) -> u32 {
+        unsafe { _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_GT_OQ>(a, b)) as u32 }
+    }
+    #[inline(always)]
+    pub fn turn_back(turns: Register, sin: Register, cos: Register) -> (Register, Register) {
+        unsafe {
+            let (k, one, two) = (_mm256_castpd_si256(turns), _mm256_set1_epi64x(1), _mm256_set1_epi64x(2));
+            // The top bit chooses, and the lowest one of `k` goes there.
+            let odd = _mm256_castsi256_pd(_mm256_slli_epi64::<63>(k));
+            let flip = |x, k| {
+                let sign = _mm256_slli_epi64::<62>(_mm256_and_si256(k, two));
+                _mm256_xor_pd(x, _mm256_castsi256_pd(sign))
+            };
+            let (s, c) = (_mm256_blendv_pd(sin, cos, odd), _mm256_blendv_pd(cos, sin, odd));
+            (flip(s, k), flip(c, _mm256_add_epi64(k, one)))
+        }
+    }
+}
+/// Two numbers in a vector register.
+#[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
+#[allow(unused_unsafe)]
+mod register {
     // SAFETY of all calls: every 64-bit x86 processor has SSE2.
     use std::arch::x86_64::*;
-    pub type Pair = __m128d;
+    pub type Register = __m128d;
+    pub const SIZE: usize = 2;
     macro_rules! two {
-        ($($name:ident $op:ident)*) => { $(#[inline(always)] pub fn $name(a: Pair, b: Pair) -> Pair { unsafe { $op(a, b) } })* };
+        ($($name:ident $op:ident)*) => { $(#[inline(always)] pub fn $name(a: Register, b: Register) -> Register { unsafe { $op(a, b) } })* };
     }
     two! { add _mm_add_pd sub _mm_sub_pd mul _mm_mul_pd div _mm_div_pd min _mm_min_pd max _mm_max_pd }
     #[inline(always)]
-    pub fn neg(a: Pair) -> Pair {
+    pub fn neg(a: Register) -> Register {
         unsafe { _mm_xor_pd(a, _mm_set1_pd(-0.0)) }
     }
     #[inline(always)]
-    pub fn root(a: Pair) -> Pair {
+    pub fn root(a: Register) -> Register {
         unsafe { _mm_sqrt_pd(a) }
     }
     #[inline(always)]
-    pub fn madd(a: Pair, b: Pair, c: Pair) -> Pair {
+    pub fn madd(a: Register, b: Register, c: Register) -> Register {
         #[cfg(target_feature = "fma")]
         return unsafe { _mm_fmadd_pd(a, b, c) };
         #[cfg(not(target_feature = "fma"))]
         add(mul(a, b), c)
     }
     #[inline(always)]
-    pub fn new(x: [f64; 2]) -> Pair {
+    pub fn new(x: [f64; 2]) -> Register {
         unsafe { _mm_loadu_pd(x.as_ptr()) }
     }
     #[inline(always)]
-    pub fn splat(x: f64) -> Pair {
+    pub fn splat(x: f64) -> Register {
         unsafe { _mm_set1_pd(x) }
     }
     #[inline(always)]
-    pub fn above(a: Pair, b: Pair) -> u32 {
+    pub fn above(a: Register, b: Register) -> u32 {
         unsafe { _mm_movemask_pd(_mm_cmpgt_pd(a, b)) as u32 }
     }
     #[inline(always)]
-    pub fn turn_back(turns: Pair, sin: Pair, cos: Pair) -> (Pair, Pair) {
+    pub fn turn_back(turns: Register, sin: Register, cos: Register) -> (Register, Register) {
         unsafe {
             let (k, one, two) = (_mm_castpd_si128(turns), _mm_set1_epi64x(1), _mm_set1_epi64x(2));
             let odd = _mm_castsi128_pd(_mm_sub_epi64(_mm_setzero_si128(), _mm_and_si128(k, one)));
@@ -271,56 +324,57 @@ mod pair {
 }
 /// Two numbers, for processors without vector code here.
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-mod pair {
+mod register {
     use super::Real;
-    pub type Pair = [f64; 2];
+    pub type Register = [f64; 2];
+    pub const SIZE: usize = 2;
     macro_rules! two {
-        ($($name:ident $op:expr;)*) => { $(#[inline(always)] pub fn $name(a: Pair, b: Pair) -> Pair {
+        ($($name:ident $op:expr;)*) => { $(#[inline(always)] pub fn $name(a: Register, b: Register) -> Register {
             let f: fn(f64, f64) -> f64 = $op;
             [f(a[0], b[0]), f(a[1], b[1])]
         })* };
     }
     two! { add |a, b| a + b; sub |a, b| a - b; mul |a, b| a * b; div |a, b| a / b; min |a, b| if a < b { a } else { b }; max |a, b| if a > b { a } else { b }; }
     #[inline(always)]
-    pub fn neg(a: Pair) -> Pair {
+    pub fn neg(a: Register) -> Register {
         [-a[0], -a[1]]
     }
     #[inline(always)]
-    pub fn root(a: Pair) -> Pair {
+    pub fn root(a: Register) -> Register {
         a.map(f64::sqrt)
     }
     #[inline(always)]
-    pub fn madd(a: Pair, b: Pair, c: Pair) -> Pair {
+    pub fn madd(a: Register, b: Register, c: Register) -> Register {
         [Real::madd(a[0], b[0], c[0]), Real::madd(a[1], b[1], c[1])]
     }
     #[inline(always)]
-    pub fn new(x: [f64; 2]) -> Pair {
+    pub fn new(x: [f64; 2]) -> Register {
         x
     }
     #[inline(always)]
-    pub fn splat(x: f64) -> Pair {
+    pub fn splat(x: f64) -> Register {
         [x; 2]
     }
     #[inline(always)]
-    pub fn above(a: Pair, b: Pair) -> u32 {
+    pub fn above(a: Register, b: Register) -> u32 {
         (a[0] > b[0]) as u32 | ((a[1] > b[1]) as u32) << 1
     }
     #[inline(always)]
-    pub fn turn_back(turns: Pair, sin: Pair, cos: Pair) -> (Pair, Pair) {
+    pub fn turn_back(turns: Register, sin: Register, cos: Register) -> (Register, Register) {
         let (a, b) = (f64::turn_back(turns[0], sin[0], cos[0]), f64::turn_back(turns[1], sin[1], cos[1]));
         ([a.0, b.0], [a.1, b.1])
     }
 }
 
-const PAIRS: usize = 2;
+const REGISTERS: usize = 2;
 /// Worlds that are stepped together.
-pub const WIDTH: usize = 2 * PAIRS;
+pub const WIDTH: usize = REGISTERS * register::SIZE;
 
 /// One number for each of `WIDTH` worlds. Two registers instead of one, since processors work on
 /// several at once and would otherwise wait for the result of the operation before.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub struct Lanes([pair::Pair; PAIRS]);
+pub struct Lanes([register::Register; REGISTERS]);
 
 impl Lanes {
     #[inline(always)]
@@ -329,7 +383,7 @@ impl Lanes {
         unsafe { std::mem::transmute(self) }
     }
     #[inline(always)]
-    fn zip(self, o: Lanes, f: impl Fn(pair::Pair, pair::Pair) -> pair::Pair) -> Lanes {
+    fn zip(self, o: Lanes, f: impl Fn(register::Register, register::Register) -> register::Register) -> Lanes {
         Lanes(std::array::from_fn(|i| f(self.0[i], o.0[i])))
     }
 }
@@ -353,28 +407,28 @@ impl Add for Lanes {
     type Output = Lanes;
     #[inline(always)]
     fn add(self, o: Lanes) -> Lanes {
-        self.zip(o, pair::add)
+        self.zip(o, register::add)
     }
 }
 impl Sub for Lanes {
     type Output = Lanes;
     #[inline(always)]
     fn sub(self, o: Lanes) -> Lanes {
-        self.zip(o, pair::sub)
+        self.zip(o, register::sub)
     }
 }
 impl Mul for Lanes {
     type Output = Lanes;
     #[inline(always)]
     fn mul(self, o: Lanes) -> Lanes {
-        self.zip(o, pair::mul)
+        self.zip(o, register::mul)
     }
 }
 impl Neg for Lanes {
     type Output = Lanes;
     #[inline(always)]
     fn neg(self) -> Lanes {
-        Lanes(self.0.map(pair::neg))
+        Lanes(self.0.map(register::neg))
     }
 }
 impl AddAssign for Lanes {
@@ -393,11 +447,11 @@ impl Real for Lanes {
     const N: usize = WIDTH;
     #[inline(always)]
     fn of(x: f64) -> Lanes {
-        Lanes([pair::splat(x); PAIRS])
+        Lanes([register::splat(x); REGISTERS])
     }
     #[inline(always)]
     fn from_lanes(mut f: impl FnMut(usize) -> f64) -> Lanes {
-        Lanes(std::array::from_fn(|i| pair::new([f(2 * i), f(2 * i + 1)])))
+        Lanes(std::array::from_fn(|i| register::new(std::array::from_fn(|k| f(register::SIZE * i + k)))))
     }
     #[inline(always)]
     fn lane(self, i: usize) -> f64 {
@@ -405,27 +459,27 @@ impl Real for Lanes {
     }
     #[inline(always)]
     fn recip(self) -> Lanes {
-        Lanes::of(1.0).zip(self, pair::div)
+        Lanes::of(1.0).zip(self, register::div)
     }
     #[inline(always)]
     fn root(self) -> Lanes {
-        Lanes(self.0.map(pair::root))
+        Lanes(self.0.map(register::root))
     }
     #[inline(always)]
     fn madd(self, b: Lanes, c: Lanes) -> Lanes {
-        Lanes(std::array::from_fn(|i| pair::madd(self.0[i], b.0[i], c.0[i])))
+        Lanes(std::array::from_fn(|i| register::madd(self.0[i], b.0[i], c.0[i])))
     }
     #[inline(always)]
     fn clamp(self, low: Lanes, high: Lanes) -> Lanes {
-        high.zip(low.zip(self, pair::max), pair::min)
+        high.zip(low.zip(self, register::max), register::min)
     }
     #[inline(always)]
     fn above(self, other: Lanes) -> u32 {
-        (0..PAIRS).fold(0, |m, i| m | pair::above(self.0[i], other.0[i]) << (2 * i))
+        (0..REGISTERS).fold(0, |m, i| m | register::above(self.0[i], other.0[i]) << (register::SIZE * i))
     }
     #[inline(always)]
     fn turn_back(turns: Lanes, sin: Lanes, cos: Lanes) -> (Lanes, Lanes) {
-        let x: [_; PAIRS] = std::array::from_fn(|i| pair::turn_back(turns.0[i], sin.0[i], cos.0[i]));
+        let x: [_; REGISTERS] = std::array::from_fn(|i| register::turn_back(turns.0[i], sin.0[i], cos.0[i]));
         (Lanes(x.map(|x| x.0)), Lanes(x.map(|x| x.1)))
     }
 }
@@ -439,7 +493,7 @@ mod tests {
         let x = [0.0, -0.0, 1.0, -1.0, 5.0, -5.0, f64::NAN, f64::INFINITY];
         for (low, high) in [(-1.0, 1.0), (-0.0, 0.0), (0.0, 0.0), (-2.0, -1.0)] {
             for four in x.chunks(4) {
-                let lanes = Lanes::from_lanes(|i| four[i]).clamp(Lanes::of(low), Lanes::of(high));
+                let lanes = Lanes::from_lanes(|i| four[i % 4]).clamp(Lanes::of(low), Lanes::of(high));
                 for (i, x) in four.iter().enumerate() {
                     assert_eq!(lanes.lane(i).to_bits(), x.clamp(low, high).to_bits(), "{x} in {low}..{high}");
                 }
@@ -455,7 +509,7 @@ mod tests {
             let ((s, c), (es, ec)) = (Real::sin_cos(x), x.sin_cos());
             worst = worst.max((s - es).abs()).max((c - ec).abs());
             let y = [x, -x, x + 1.0, 0.5 * x];
-            let (ls, lc) = Lanes::from_lanes(|i| y[i]).sin_cos();
+            let (ls, lc) = Lanes::from_lanes(|i| y[i % 4]).sin_cos();
             for (k, y) in y.into_iter().enumerate() {
                 assert_eq!((ls.lane(k), lc.lane(k)), Real::sin_cos(y), "{y}");
             }
