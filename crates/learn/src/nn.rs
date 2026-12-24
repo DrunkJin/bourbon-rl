@@ -68,12 +68,10 @@ impl Mlp {
             let (head, tail) = tape.acts.split_at_mut(l + 1);
             let (input, out) = (&head[l], &mut tail[0]);
             out.resize(batch * no, 0.0);
-            for (xi, yi) in input.chunks_exact(ni).zip(out.chunks_exact_mut(no)) {
-                yi.copy_from_slice(b);
-                accumulate::<FUSED>(xi, w, yi);
-                if l + 1 < layers {
-                    yi.iter_mut().for_each(|y| *y = tanh(*y));
-                }
+            out.chunks_exact_mut(no).for_each(|y| y.copy_from_slice(b));
+            add_product::<FUSED>(out, Rows(input, ni, 1), w, no);
+            if l + 1 < layers {
+                out.iter_mut().for_each(|y| *y = tanh(*y));
             }
         }
     }
@@ -97,7 +95,7 @@ impl Mlp {
     fn backward_any<const FUSED: bool>(&self, tape: &Tape, grad_out: &mut Vec<f32>, grads: &mut [f32]) {
         let layers = self.sizes.len() - 1;
         let mut end = self.params.len();
-        let mut below = vec![];
+        let (mut below, mut turned) = (vec![], vec![]);
         for l in (0..layers).rev() {
             let (ni, no) = (self.sizes[l], self.sizes[l + 1]);
             let start = end - (ni + 1) * no;
@@ -110,17 +108,16 @@ impl Mlp {
             for g in grad_out.chunks_exact(no) {
                 gb.iter_mut().zip(g).for_each(|(b, g)| *b += g);
             }
-            accumulate_outer::<FUSED>(input, grad_out, ni, no, gw);
+            // Inputs x samples times samples x outputs.
+            add_product::<FUSED>(gw, Rows(input, 1, ni), grad_out, no);
             if l > 0 {
-                for ((x, g), gx) in input
-                    .chunks_exact(ni)
-                    .zip(grad_out.chunks_exact(no))
-                    .zip(below.chunks_exact_mut(ni))
-                {
-                    for ((gxi, row), &xi) in gx.iter_mut().zip(w.chunks_exact(no)).zip(x) {
-                        *gxi = dot::<FUSED>(row, g) * (1.0 - xi * xi);
-                    }
+                turned.clear();
+                turned.resize(ni * no, 0.0);
+                for (i, row) in w.chunks_exact(no).enumerate() {
+                    row.iter().enumerate().for_each(|(j, w)| turned[j * ni + i] = *w);
                 }
+                add_product::<FUSED>(&mut below, Rows(grad_out, no, 1), &turned, ni);
+                below.iter_mut().zip(input).for_each(|(g, x)| *g *= 1.0 - x * x);
             }
             std::mem::swap(grad_out, &mut below);
         }
@@ -133,68 +130,88 @@ fn madd<const FUSED: bool>(a: f32, b: f32, c: f32) -> f32 {
     if FUSED { a.mul_add(b, c) } else { a * b + c }
 }
 
-/// y += x W, four input rows at a time so the inner loop vectorizes well.
+/// A matrix: numbers, distance between rows, distance between columns.
+#[derive(Clone, Copy)]
+struct Rows<'a>(&'a [f32], usize, usize);
+
+/// Rows of `b` that stay in the fastest cache during a pass.
+const DEPTH: usize = 256;
+
+/// c += a b, where `b` and `c` have `n` columns.
+///
+/// Works on tiles of `c` that fit into the registers, so that each number is loaded and stored
+/// once per pass and not once per row of `b`. All tiles add in the same order: the result of a row
+/// does not depend on the rows that are computed with it.
 #[inline(always)]
-fn accumulate<const FUSED: bool>(x: &[f32], w: &[f32], y: &mut [f32]) {
-    let no = y.len();
-    let mut rows = w.chunks_exact(4 * no);
-    let mut xs = x.chunks_exact(4);
-    for (x, r) in (&mut xs).zip(&mut rows) {
-        let (r0, r) = r.split_at(no);
-        let (r1, r) = r.split_at(no);
-        let (r2, r3) = r.split_at(no);
-        for j in 0..no {
-            let a = madd::<FUSED>(x[0], r0[j], y[j]);
-            let b = madd::<FUSED>(x[1], r1[j], a);
-            let c = madd::<FUSED>(x[2], r2[j], b);
-            y[j] = madd::<FUSED>(x[3], r3[j], c);
-        }
+fn add_product<const FUSED: bool>(c: &mut [f32], a: Rows, b: &[f32], n: usize) {
+    if n == 0 || c.is_empty() {
+        return;
     }
-    for (x, r) in xs.remainder().iter().zip(rows.remainder().chunks_exact(no)) {
-        for (y, w) in y.iter_mut().zip(r) {
-            *y += x * w;
+    let (m, depth) = (c.len() / n, b.len() / n);
+    // Every place that the tiles below touch lies inside.
+    assert!(c.len() == m * n && b.len() == depth * n);
+    assert!(depth == 0 || (m - 1) * a.1 + (depth - 1) * a.2 < a.0.len());
+    for from in (0..depth).step_by(DEPTH) {
+        let k = DEPTH.min(depth - from);
+        let mut j = 0;
+        while j < n {
+            let width = match n - j {
+                16.. => 16,
+                8.. => 8,
+                4.. => 4,
+                _ => 1,
+            };
+            let mut i = 0;
+            while i < m {
+                let height = if m - i >= 4 { 4 } else { 1 };
+                // SAFETY: i + height <= m, j + width <= n, from + k <= depth, and the asserts.
+                unsafe {
+                    let a = (a.0.as_ptr().add(i * a.1 + from * a.2), a.1, a.2);
+                    let b = b.as_ptr().add(from * n + j);
+                    let c = c.as_mut_ptr().add(i * n + j);
+                    match (height, width) {
+                        (4, 16) => tile::<FUSED, 4, 16>(c, a, b, n, k),
+                        (4, 8) => tile::<FUSED, 4, 8>(c, a, b, n, k),
+                        (4, 4) => tile::<FUSED, 4, 4>(c, a, b, n, k),
+                        (4, _) => tile::<FUSED, 4, 1>(c, a, b, n, k),
+                        (_, 16) => tile::<FUSED, 1, 16>(c, a, b, n, k),
+                        (_, 8) => tile::<FUSED, 1, 8>(c, a, b, n, k),
+                        (_, 4) => tile::<FUSED, 1, 4>(c, a, b, n, k),
+                        _ => tile::<FUSED, 1, 1>(c, a, b, n, k),
+                    }
+                }
+                i += height;
+            }
+            j += width;
         }
     }
 }
 
-/// gw += sum over samples of x^T g, four samples per pass.
+/// `add_product` for M rows and N columns. `a` has its own distances, `b` and `c` have `n`.
 #[inline(always)]
-fn accumulate_outer<const FUSED: bool>(x: &[f32], g: &[f32], ni: usize, no: usize, gw: &mut [f32]) {
-    for (x, g) in x.chunks(4 * ni).zip(g.chunks(4 * no)) {
-        if x.len() == 4 * ni {
-            let (g0, rest) = g.split_at(no);
-            let (g1, rest) = rest.split_at(no);
-            let (g2, g3) = rest.split_at(no);
-            for (i, row) in gw.chunks_exact_mut(no).enumerate() {
-                let (a, b, c, d) = (x[i], x[ni + i], x[2 * ni + i], x[3 * ni + i]);
-                for j in 0..no {
-                    let s = madd::<FUSED>(a, g0[j], row[j]);
-                    let s = madd::<FUSED>(b, g1[j], s);
-                    let s = madd::<FUSED>(c, g2[j], s);
-                    row[j] = madd::<FUSED>(d, g3[j], s);
-                }
-            }
-        } else {
-            for (x, g) in x.chunks_exact(ni).zip(g.chunks_exact(no)) {
-                for (&xi, row) in x.iter().zip(gw.chunks_exact_mut(no)) {
-                    row.iter_mut().zip(g).for_each(|(r, g)| *r += xi * g);
+unsafe fn tile<const FUSED: bool, const M: usize, const N: usize>(
+    c: *mut f32,
+    a: (*const f32, usize, usize),
+    b: *const f32,
+    n: usize,
+    depth: usize,
+) {
+    // SAFETY: the caller has checked all places.
+    unsafe {
+        let mut sum: [[f32; N]; M] = std::array::from_fn(|i| *(c.add(i * n) as *const [f32; N]));
+        for k in 0..depth {
+            let row = &*(b.add(k * n) as *const [f32; N]);
+            for (i, sum) in sum.iter_mut().enumerate() {
+                let x = *a.0.add(i * a.1 + k * a.2);
+                for (s, r) in sum.iter_mut().zip(row) {
+                    *s = madd::<FUSED>(x, *r, *s);
                 }
             }
         }
-    }
-}
-
-#[inline(always)]
-fn dot<const FUSED: bool>(a: &[f32], b: &[f32]) -> f32 {
-    let mut lanes = [0.0f32; 8];
-    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
-    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
-    for (x, y) in ca.zip(cb) {
-        for k in 0..8 {
-            lanes[k] = madd::<FUSED>(x[k], y[k], lanes[k]);
+        for (i, sum) in sum.iter().enumerate() {
+            *(c.add(i * n) as *mut [f32; N]) = *sum;
         }
     }
-    lanes.iter().sum::<f32>() + tail
 }
 
 /// Rational tanh approximation (error below 1e-4), branch-free so it vectorizes.
