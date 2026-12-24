@@ -9,6 +9,8 @@ use std::sync::Arc;
 use crate::collide::{collide, Hit};
 use crate::math::*;
 use crate::model::*;
+use crate::lanes::{Lanes, Real, WIDTH};
+use crate::tree::{row, Tree};
 
 /// Fraction of position error corrected per step.
 const ERP: f64 = 0.2;
@@ -49,20 +51,9 @@ pub struct Contact {
 pub struct Sim {
     pub model: Arc<Model>,
     pub time: f64,
-    pub q: Vec<f64>,
-    pub v: Vec<f64>,
-    pub ctrl: Vec<f64>,
-    /// External generalized force, persistent until changed.
-    pub qfrc: Vec<f64>,
-    /// External world-frame (force, torque about the center of mass) per body.
-    pub xfrc: Vec<(V3, V3)>,
-    pub pose: Vec<Pose>,
-    /// Poses of the geoms that can touch something. All others are at `pose[g.body] * g.local`.
-    geom_pose: Vec<Pose>,
-    /// Rotation of each body as a matrix.
-    turn: Vec<M3>,
-    /// Pose of each body in its parent when all joints are zero; starts as in the model.
-    local: Vec<Pose>,
+    /// Joint coordinates and all that follows from them. Its fields can be used as if they were
+    /// fields of `Sim`.
+    pub tree: Tree,
     /// Velocity (of the origin, angular) of still bodies that are being moved, now and wanted.
     glide: Vec<(V3, V3)>,
     glide_next: Vec<(V3, V3)>,
@@ -72,17 +63,8 @@ pub struct Sim {
     gliding: bool,
     pub contacts: Vec<Contact>,
 
-    s: Vec<Sv>,
-    body_v: Vec<Sv>,
-    body_a: Vec<Sv>,
-    inertia: Vec<SpatialInertia>,
-    composite: Vec<SpatialInertia>,
-    force: Vec<Sv>,
-    /// Mass matrix, later its factors, see `Model::row_at`.
-    mass: Vec<f64>,
-    /// Inverse of the diagonal D of the factored mass matrix.
-    inv_diag: Vec<f64>,
-    bias: Vec<f64>,
+    /// Entries of `Model::pairs` that are close enough to look at.
+    near: Vec<u32>,
     hits: Vec<Hit>,
     old_contacts: Vec<Contact>,
     /// Limits and dry friction of joints, and the numbers of their rows.
@@ -110,6 +92,18 @@ pub struct Sim {
     stale: bool,
 }
 
+impl std::ops::Deref for Sim {
+    type Target = Tree;
+    fn deref(&self) -> &Tree {
+        &self.tree
+    }
+}
+impl std::ops::DerefMut for Sim {
+    fn deref_mut(&mut self) -> &mut Tree {
+        &mut self.tree
+    }
+}
+
 /// One contact in the solver: a normal and two tangents. The fourth lanes are padding, so that
 /// vector units fit.
 #[derive(Clone, Copy)]
@@ -131,14 +125,9 @@ struct Touch {
     search: [f64; 4],
 }
 
-/// a * b + c, fused where that is a single instruction.
 #[inline(always)]
 fn madd(a: f64, b: f64, c: f64) -> f64 {
-    if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
-        a.mul_add(b, c)
-    } else {
-        a * b + c
-    }
+    Real::madd(a, b, c)
 }
 
 impl Touch {
@@ -223,29 +212,13 @@ impl Sim {
         let (nb, nv) = (model.bodies.len(), model.nv);
         let mut sim = Sim {
             time: 0.0,
-            q: vec![0.0; model.nq],
-            v: vec![0.0; nv],
-            ctrl: vec![0.0; model.actuators.len()],
-            qfrc: vec![0.0; nv],
-            xfrc: vec![(V3::ZERO, V3::ZERO); nb],
-            pose: vec![Pose::default(); nb],
-            geom_pose: model.geoms.iter().map(|g| g.local).collect(),
-            turn: vec![Quat::IDENTITY.matrix(); nb],
-            local: vec![Pose::default(); nb],
+            tree: Tree::new(&model),
             glide: vec![(V3::ZERO, V3::ZERO); nb],
             glide_next: vec![(V3::ZERO, V3::ZERO); nb],
             surge: vec![(V3::ZERO, V3::ZERO); nb],
             gliding: false,
             contacts: vec![],
-            s: vec![Sv::default(); nv],
-            body_v: vec![Sv::default(); nb],
-            body_a: vec![Sv::default(); nb],
-            inertia: vec![SpatialInertia::default(); nb],
-            composite: vec![SpatialInertia::default(); nb],
-            force: vec![Sv::default(); nb],
-            mass: vec![0.0; model.row_dofs.len()],
-            inv_diag: vec![0.0; nv],
-            bias: vec![0.0; nv],
+            near: vec![],
             hits: vec![],
             old_contacts: vec![],
             limits: vec![],
@@ -282,15 +255,15 @@ impl Sim {
     pub fn reset(&mut self) {
         let model = self.shared_model();
         self.time = 0.0;
-        self.q.fill(0.0);
-        self.v.fill(0.0);
-        self.ctrl.fill(0.0);
-        self.qfrc.fill(0.0);
-        self.xfrc.fill((V3::ZERO, V3::ZERO));
+        self.tree.q.fill(0.0);
+        self.tree.v.fill(0.0);
+        self.tree.ctrl.fill(0.0);
+        self.tree.qfrc.fill(0.0);
+        self.tree.xfrc.fill((V3::ZERO, V3::ZERO));
         self.contacts.clear();
         self.joint_impulse.fill([0.0; 3]);
         (self.newton.rest, self.newton.failed) = (0, 0);
-        for (own, b) in self.local.iter_mut().zip(&model.bodies) {
+        for (own, b) in self.tree.local.iter_mut().zip(&model.bodies) {
             *own = b.local;
         }
         for x in [&mut self.glide, &mut self.glide_next, &mut self.surge] {
@@ -308,7 +281,7 @@ impl Sim {
 
     fn set_free(&mut self, j: &Joint, pose: Pose) {
         let (p, q) = (pose.p, pose.q);
-        self.q[j.qadr..j.qadr + 7].copy_from_slice(&[p.x, p.y, p.z, q.w, q.v.x, q.v.y, q.v.z]);
+        self.tree.q[j.qadr..j.qadr + 7].copy_from_slice(&[p.x, p.y, p.z, q.w, q.v.x, q.v.y, q.v.z]);
     }
 
     /// Place a free body. Call `forward` afterwards to refresh derived poses.
@@ -322,7 +295,7 @@ impl Sim {
     /// attached to it, until the next `reset`. Call `forward` afterwards.
     pub fn place(&mut self, body: usize, pose: Pose) {
         assert!(self.model.stands_still(body), "body {body} is not a still body of the world");
-        self.local[body] = pose;
+        self.tree.local[body] = pose;
         self.stale = true;
     }
 
@@ -345,14 +318,14 @@ impl Sim {
         if angular == V3::ZERO {
             return linear;
         }
-        let (r, dt) = (p - self.pose[root].p, self.model.dt);
+        let (r, dt) = (p - self.tree.pose[root].p, self.model.dt);
         linear + (Quat::from_rotvec(angular * dt).rotate(r) - r) * (1.0 / dt)
     }
 
     /// Carry moving bases along for `dt`.
     fn advance_bases(&mut self, dt: f64) {
         if self.gliding {
-            for (pose, (linear, angular)) in self.local.iter_mut().zip(&self.glide) {
+            for (pose, (linear, angular)) in self.tree.local.iter_mut().zip(&self.glide) {
                 pose.p += *linear * dt;
                 if *angular != V3::ZERO {
                     pose.q = (Quat::from_rotvec(*angular * dt) * pose.q).normalized();
@@ -362,194 +335,26 @@ impl Sim {
     }
 
     pub fn joint_q(&self, joint: usize) -> f64 {
-        self.q[self.model.joints[joint].qadr]
+        self.tree.q[self.model.joints[joint].qadr]
     }
     pub fn joint_v(&self, joint: usize) -> f64 {
-        self.v[self.model.joints[joint].vadr]
+        self.tree.v[self.model.joints[joint].vadr]
     }
     pub fn angular_velocity(&self, body: usize) -> V3 {
-        self.body_v[body].a
+        self.tree.body_v[body].a
     }
     /// World velocity of a world point attached to `body`.
     pub fn velocity_at(&self, body: usize, p: V3) -> V3 {
-        self.body_v[body].velocity_at(p)
+        self.tree.body_v[body].velocity_at(p)
     }
 
     /// Recompute poses and body velocities from `q` and `v`.
     pub fn forward(&mut self) {
-        let model = &*self.model;
-        for b in 1..model.bodies.len() {
-            let body = &model.bodies[b];
-            let (parent, local) = (self.pose[body.parent], self.local[b]);
-            let mut turn = self.turn[body.parent];
-            let mut pose = Pose { p: parent.p + turn * local.p, q: parent.q };
-            if local.q != Quat::IDENTITY {
-                pose.q = parent.q * local.q;
-                turn = pose.q.matrix();
-            }
-            let mut vel = self.body_v[body.parent];
-            let mut acc = self.body_a[body.parent];
-            if self.gliding && body.parent == WORLD {
-                let ((lin, ang), (a, alpha)) = (self.glide[b], self.surge[b]);
-                vel = Sv { a: ang, l: lin + pose.p.cross(ang) };
-                acc = Sv { a: alpha, l: a + pose.p.cross(alpha) + lin.cross(ang) };
-            }
-            for j in &model.joints[model.body_joints[b].clone()] {
-                let (qa, va) = (j.qadr, j.vadr);
-                match j.kind {
-                    JointKind::Free => {
-                        let q = &self.q[qa..qa + 7];
-                        pose = Pose {
-                            p: v3(q[0], q[1], q[2]),
-                            q: Quat { w: q[3], v: v3(q[4], q[5], q[6]) }.normalized(),
-                        };
-                        turn = pose.q.matrix();
-                        for (k, e) in [V3::X, V3::Y, V3::Z].into_iter().enumerate() {
-                            self.s[va + k] = Sv { a: V3::ZERO, l: e };
-                            self.s[va + 3 + k] = Sv { a: e, l: pose.p.cross(e) };
-                        }
-                        let v = &self.v[va..va + 6];
-                        let (lin, ang) = (v3(v[0], v[1], v[2]), v3(v[3], v[4], v[5]));
-                        vel = Sv { a: ang, l: lin + pose.p.cross(ang) };
-                        acc = acc + Sv { a: V3::ZERO, l: lin.cross(ang) };
-                    }
-                    JointKind::Hinge => {
-                        let anchor = pose.p + turn * j.anchor;
-                        let axis = turn * j.axis;
-                        pose.q = (pose.q * Quat::axis_angle(j.axis, self.q[qa])).normalized();
-                        turn = pose.q.matrix();
-                        pose.p = anchor - turn * j.anchor;
-                        let s = Sv { a: axis, l: anchor.cross(axis) };
-                        self.s[va] = s;
-                        let sv = s * self.v[va];
-                        acc = acc + vel.cross_motion(sv);
-                        vel = vel + sv;
-                    }
-                    JointKind::Slide => {
-                        let axis = turn * j.axis;
-                        pose.p += axis * self.q[qa];
-                        let s = Sv { a: V3::ZERO, l: axis };
-                        self.s[va] = s;
-                        let sv = s * self.v[va];
-                        acc = acc + vel.cross_motion(sv);
-                        vel = vel + sv;
-                    }
-                }
-            }
-            self.pose[b] = pose;
-            self.turn[b] = turn;
-            self.body_v[b] = vel;
-            self.body_a[b] = acc;
-            self.inertia[b] = SpatialInertia::new(
-                body.mass,
-                pose.p + turn * body.com,
-                S3::rotated(&body.inertia, &turn),
-            );
-        }
-        for &g in &model.live_geoms {
-            let Geom { body, local, .. } = model.geoms[g];
-            let (pose, q) = (&self.pose[body], &local.q);
-            self.geom_pose[g] = Pose {
-                p: pose.p + self.turn[body] * local.p,
-                q: if *q == Quat::IDENTITY { pose.q } else { pose.q * *q },
-            };
-        }
-        self.seen.0.clone_from(&self.q);
-        self.seen.1.clone_from(&self.v);
+        let bases = self.gliding.then_some((&self.glide[..], &self.surge[..]));
+        self.tree.forward(&self.model, bases);
+        self.seen.0.clone_from(&self.tree.q);
+        self.seen.1.clone_from(&self.tree.v);
         self.stale = false;
-    }
-
-    /// Bias forces (Coriolis, gravity, external wrenches): M qdd + bias = tau.
-    fn compute_bias(&mut self) {
-        let model = &*self.model;
-        let gravity = Sv { a: V3::ZERO, l: -model.gravity };
-        for b in 1..model.bodies.len() {
-            let i = &self.inertia[b];
-            let v = self.body_v[b];
-            let mut f = i.apply(self.body_a[b] + gravity) + v.cross_force(i.apply(v));
-            let (force, torque) = self.xfrc[b];
-            if (force, torque) != (V3::ZERO, V3::ZERO) {
-                let com = self.pose[b].apply(model.bodies[b].com);
-                f = f - Sv { a: torque + com.cross(force), l: force };
-            }
-            self.force[b] = f;
-        }
-        for b in (1..model.bodies.len()).rev() {
-            for j in &model.joints[model.body_joints[b].clone()] {
-                for d in j.vadr..j.vadr + j.nv() {
-                    self.bias[d] = self.s[d].dot(self.force[b]);
-                }
-            }
-            let f = self.force[b];
-            let parent = model.bodies[b].parent;
-            self.force[parent] = if parent == WORLD { Sv::default() } else { self.force[parent] + f };
-        }
-    }
-
-    /// Lower triangle of the joint-space mass matrix, along ancestor chains only.
-    #[inline(never)]
-    fn compute_mass(&mut self) {
-        let model = &*self.model;
-        self.composite.copy_from_slice(&self.inertia);
-        for b in (1..model.bodies.len()).rev() {
-            let parent = model.bodies[b].parent;
-            if parent != WORLD {
-                let c = self.composite[b];
-                self.composite[parent] += c;
-            }
-        }
-        for j in &model.joints {
-            for d in j.vadr..j.vadr + j.nv() {
-                let f = self.composite[model.dof_body[d]].apply(self.s[d]);
-                let row = model.row_at[d]..model.row_at[d + 1];
-                for (m, &i) in self.mass[row.clone()].iter_mut().zip(&model.row_dofs[row.clone()]) {
-                    *m = self.s[i as usize].dot(f);
-                }
-                self.mass[row.end - 1] += j.armature;
-            }
-        }
-    }
-
-    /// In-place sparse factorization M = L^T D L. The ancestors of an ancestor are the first
-    /// entries of the row itself, so all work is on stretches of memory without gaps.
-    fn factor(&mut self) {
-        let Model { row_at, row_dofs, .. } = &*self.model;
-        for k in (0..self.inv_diag.len()).rev() {
-            let (at, last) = (row_at[k], row_at[k + 1] - 1);
-            let (above, row) = self.mass.split_at_mut(at);
-            let row = &mut row[..last - at + 1];
-            let inv = 1.0 / row[last - at];
-            self.inv_diag[k] = inv;
-            for i in (0..last - at).rev() {
-                let a = row[i] * inv;
-                let to = row_at[row_dofs[at + i] as usize];
-                for (to, x) in above[to..to + i + 1].iter_mut().zip(&row[..i + 1]) {
-                    *to = madd(-a, *x, *to);
-                }
-                row[i] = a;
-            }
-        }
-    }
-
-    /// Entries of row `d` of L left of the diagonal, and their coordinates.
-    #[inline(always)]
-    fn row<'a>(mass: &'a [f64], model: &'a Model, d: usize) -> impl Iterator<Item = (f64, usize)> + 'a {
-        let range = model.row_at[d]..model.row_at[d + 1] - 1;
-        mass[range.clone()].iter().zip(&model.row_dofs[range]).map(|(l, i)| (*l, *i as usize))
-    }
-
-    /// Solve M x = f with the factored mass matrix, in place.
-    fn solve(&self, x: &mut [f64]) {
-        for d in (0..x.len()).rev() {
-            let own = x[d];
-            if own != 0.0 {
-                Self::row(&self.mass, &self.model, d).for_each(|(l, i)| x[i] = madd(-l, own, x[i]));
-            }
-        }
-        for d in 0..x.len() {
-            let own = x[d] * self.inv_diag[d];
-            x[d] = Self::row(&self.mass, &self.model, d).fold(own, |v, (l, i)| madd(-l, x[i], v));
-        }
     }
 
     pub fn step(&mut self) {
@@ -563,10 +368,11 @@ impl Sim {
             }
         }
         // The last step ended with this, so it is needed only after a change from outside.
-        if self.stale || self.gliding || self.q != self.seen.0 || self.v != self.seen.1 {
+        if self.stale || self.gliding || self.tree.q != self.seen.0 || self.tree.v != self.seen.1 {
             self.forward();
         }
         if model.integrator == Integrator::Rk4 && steady {
+            self.look_around();
             self.detect();
             if self.contacts.is_empty() && !self.near_limit() {
                 self.step_rk4();
@@ -575,47 +381,19 @@ impl Sim {
         }
         // The mean velocity used there would lag behind a turning base.
         let turning = self.gliding && self.glide.iter().any(|g| g.1 != V3::ZERO);
-        let start = (model.integrator == Integrator::Rk4 && steady && !turning).then(|| self.v.clone());
-        self.compute_bias();
-        self.compute_mass();
-
-        // Applied forces. Damping and springs are implicit, so stiff gains stay stable.
-        let mut dv = std::mem::take(&mut self.bias);
-        for (d, f) in dv.iter_mut().enumerate() {
-            *f = (self.qfrc[d] - *f) * dt;
-        }
-        for j in &model.joints {
-            for d in j.vadr..j.vadr + j.nv() {
-                self.mass[model.row_at[d + 1] - 1] += dt * (j.damping + dt * j.stiffness);
-                dv[d] -= dt * (j.damping + dt * j.stiffness) * self.v[d];
-            }
-            if j.kind != JointKind::Free {
-                dv[j.vadr] -= dt * j.stiffness * (self.q[j.qadr] - j.rest);
-            }
-        }
-        self.add_drives(&mut dv, dt);
-        // Only loads that pass from one moving thing to another are worth a Newton step. The
-        // contacts are still those of the last step, but piles last longer than that.
-        let block = |g: usize| model.body_last_dof[model.geoms[g].body].map(|d| model.dof_block[d].0);
-        self.newton.useful = self.contacts.iter().any(|c| {
-            let (a, b) = (block(c.geom_a), block(c.geom_b));
-            a.is_some() && b.is_some() && a != b
-        });
-        self.factor();
-        self.solve(&mut dv);
-        for (v, d) in self.v.iter_mut().zip(&dv) {
-            *v += d;
-        }
-        self.bias = dv;
+        let start = (model.integrator == Integrator::Rk4 && steady && !turning).then(|| self.tree.v.clone());
+        self.tree.predict(model);
+        self.judge_newton();
         if !steady {
             self.glide.copy_from_slice(&self.glide_next);
             self.surge.fill((V3::ZERO, V3::ZERO));
             self.gliding = self.glide.iter().any(|g| *g != (V3::ZERO, V3::ZERO));
         }
 
+        self.look_around();
         self.detect();
         self.solve_constraints();
-        let v = std::mem::take(&mut self.v);
+        let v = std::mem::take(&mut self.tree.v);
         match start {
             Some(v0) if self.is_smooth(&v0, &v) => {
                 // Forces are nearly constant over the step, so the mean velocity makes the
@@ -626,9 +404,26 @@ impl Sim {
             _ => self.advance(&v, dt),
         }
         self.advance_bases(dt);
-        self.v = v;
+        self.tree.v = v;
         self.time += dt;
         self.forward();
+    }
+
+    /// Newton steps in the solver? Only loads that pass from one moving thing to another are worth
+    /// them. The contacts are still those of the last step, but piles last longer than that.
+    fn judge_newton(&mut self) {
+        let model = &*self.model;
+        let block = |g: usize| model.body_last_dof[model.geoms[g].body].map(|d| model.dof_block[d].0);
+        self.newton.useful = self.contacts.iter().any(|c| {
+            let (a, b) = (block(c.geom_a), block(c.geom_b));
+            a.is_some() && b.is_some() && a != b
+        });
+    }
+
+    /// Find the pairs that `detect` has to look at.
+    fn look_around(&mut self) {
+        self.near.clear();
+        self.tree.near_pairs(&self.model, |_, pair| self.near.push(pair));
     }
 
     /// No contact or limit changed its normal speed by more than steady forces would, so the
@@ -647,34 +442,23 @@ impl Sim {
             })
     }
 
-    /// Add actuator forces times `scale`.
-    fn add_drives(&self, out: &mut [f64], scale: f64) {
-        for (a, &ctrl) in self.model.actuators.iter().zip(&self.ctrl) {
-            let j = &self.model.joints[a.joint];
-            let f = match a.drive {
-                Drive::Force { gear } => gear * ctrl,
-                Drive::Position { kp } => kp * (ctrl - self.q[j.qadr]),
-            };
-            out[j.vadr] += scale * f.clamp(-a.max_force, a.max_force);
-        }
-    }
-
     /// Constraint-free acceleration at the current state. Expects fresh kinematics.
     fn acceleration(&mut self) -> Vec<f64> {
-        self.compute_bias();
-        self.compute_mass();
-        let mut f: Vec<f64> = self.qfrc.iter().zip(&self.bias).map(|(a, b)| a - b).collect();
+        let model = self.shared_model();
+        self.tree.compute_bias(model);
+        self.tree.compute_mass(model);
+        let mut f: Vec<f64> = self.tree.qfrc.iter().zip(&self.tree.bias).map(|(a, b)| a - b).collect();
         for j in &self.model.joints {
             for d in j.vadr..j.vadr + j.nv() {
-                f[d] -= j.damping * self.v[d];
+                f[d] -= j.damping * self.tree.v[d];
             }
             if j.kind != JointKind::Free {
-                f[j.vadr] -= j.stiffness * (self.q[j.qadr] - j.rest);
+                f[j.vadr] -= j.stiffness * (self.tree.q[j.qadr] - j.rest);
             }
         }
-        self.add_drives(&mut f, 1.0);
-        self.factor();
-        self.solve(&mut f);
+        self.tree.add_drives(model, &mut f, 1.0);
+        self.tree.factor(model);
+        self.tree.solve(model, &mut f);
         f
     }
 
@@ -684,7 +468,7 @@ impl Sim {
             j.kind != JointKind::Free
                 && (j.friction > 0.0
                     || j.limit.is_some_and(|(lo, hi)| {
-                        let (q, reach) = (self.q[j.qadr], 2.0 * self.model.dt * self.v[j.vadr].abs());
+                        let (q, reach) = (self.tree.q[j.qadr], 2.0 * self.model.dt * self.tree.v[j.vadr].abs());
                         q - lo < 1e-3 + reach || hi - q < 1e-3 + reach
                     }))
         })
@@ -692,8 +476,8 @@ impl Sim {
 
     fn step_rk4(&mut self) {
         let dt = self.model.dt;
-        let (q0, v0) = (self.q.clone(), self.v.clone());
-        let bases = self.gliding.then(|| self.local.clone());
+        let (q0, v0) = (self.tree.q.clone(), self.tree.v.clone());
+        let bases = self.gliding.then(|| self.tree.local.clone());
         let (mut dq, mut dv) = (vec![0.0; v0.len()], vec![0.0; v0.len()]);
         let mut offset = vec![0.0; v0.len()];
         // (weight of this stage, time offset of the next stage)
@@ -701,7 +485,7 @@ impl Sim {
             let a = self.acceleration();
             // Rates of the displacement coordinates; rotations do not commute, so free
             // joints need the inverse exponential-map derivative to keep fourth order.
-            let mut rate = std::mem::replace(&mut self.v, v0.clone());
+            let mut rate = std::mem::replace(&mut self.tree.v, v0.clone());
             for j in self.model.joints.iter().filter(|j| j.kind == JointKind::Free) {
                 let r = j.vadr + 3..j.vadr + 6;
                 let get = |x: &[f64]| v3(x[r.start], x[r.start + 1], x[r.start + 2]);
@@ -713,48 +497,39 @@ impl Sim {
             axpy(w / 6.0, &rate, &mut dq);
             axpy(w / 6.0, &a, &mut dv);
             if next > 0.0 {
-                axpy(next * dt, &a, &mut self.v);
+                axpy(next * dt, &a, &mut self.tree.v);
                 offset.fill(0.0);
                 axpy(next * dt, &rate, &mut offset);
-                self.q.copy_from_slice(&q0);
+                self.tree.q.copy_from_slice(&q0);
                 self.advance(&rate, next * dt);
                 if let Some(bases) = &bases {
-                    self.local.copy_from_slice(bases);
+                    self.tree.local.copy_from_slice(bases);
                     self.advance_bases(next * dt);
                 }
                 self.forward();
             }
         }
-        self.q.copy_from_slice(&q0);
+        self.tree.q.copy_from_slice(&q0);
         self.advance(&dq, dt);
         if let Some(bases) = &bases {
-            self.local.copy_from_slice(bases);
+            self.tree.local.copy_from_slice(bases);
             self.advance_bases(dt);
         }
-        self.v = v0;
-        axpy(dt, &dv, &mut self.v);
+        self.tree.v = v0;
+        axpy(dt, &dv, &mut self.tree.v);
         self.time += dt;
         self.forward();
     }
 
-    #[inline(never)]
     fn detect(&mut self) {
         let model = &*self.model;
         std::mem::swap(&mut self.contacts, &mut self.old_contacts);
         self.contacts.clear();
         let mut old = 0; // Both lists follow the order of `pairs`.
-        for ((&(a, b), &friction), &reach) in model.pairs.iter().zip(&model.pair_friction).zip(&model.pair_reach) {
-            let (pa, pb) = (&self.geom_pose[a], &self.geom_pose[b]);
-            let d = pb.p - pa.p;
-            if d.dot(d) > reach {
-                continue;
-            }
+        for &pair in &self.near {
+            let ((a, b), friction) = (model.pairs[pair as usize], model.pair_friction[pair as usize]);
+            let (pa, pb) = (&self.tree.geom_pose[a], &self.tree.geom_pose[b]);
             let (ga, gb) = (&model.geoms[a], &model.geoms[b]);
-            if let Shape::Plane = ga.shape {
-                if d.dot(pa.q.rotate(V3::Z)) > gb.shape.bounding_radius() + MARGIN {
-                    continue;
-                }
-            }
             self.hits.clear();
             match (&model.terrain, &ga.shape, &gb.shape) {
                 (Some(t), Shape::Terrain, other) => t.collide(other, pb, MARGIN, &mut self.hits),
@@ -793,10 +568,9 @@ impl Sim {
     }
 
     /// Velocities as the solver sees them: w = sqrt(D) L v, with the mass matrix M = L^T D L.
-    #[inline(never)]
     fn whiten(&self, v: &mut [f64]) {
         for d in (0..v.len()).rev() {
-            let x = Self::row(&self.mass, &self.model, d).fold(v[d], |x, (l, i)| madd(l, v[i], x));
+            let x = row(&self.tree.mass, &self.model, d).fold(v[d], |x, (l, i)| madd(l, v[i], x));
             v[d] = x * self.root[d];
         }
     }
@@ -807,7 +581,7 @@ impl Sim {
         let model = self.shared_model();
         let (chain, at) = (model.chain(body), self.packed.len());
         for &d in chain {
-            let v = self.s[d as usize].velocity_at(p) * sign;
+            let v = self.tree.s[d as usize].velocity_at(p) * sign;
             self.packed.push([dirs[0].dot(v), dirs[1].dot(v), dirs[2].dot(v), 0.0]);
         }
         self.packed_dof.extend_from_slice(chain);
@@ -815,7 +589,7 @@ impl Sim {
         for (i, &d) in chain.iter().enumerate().rev() {
             let (before, own) = x.split_at_mut(i);
             let (own, d) = (&mut own[0], d as usize);
-            for (to, l) in before.iter_mut().zip(&self.mass[model.row_at[d]..]) {
+            for (to, l) in before.iter_mut().zip(&self.tree.mass[model.row_at[d]..]) {
                 for k in 0..4 {
                     to[k] = madd(-l, own[k], to[k]);
                 }
@@ -826,7 +600,6 @@ impl Sim {
 
     /// Append the rows for the relative velocity of B against A along `dirs` at `p`. Returns
     /// the part of that velocity that comes from moving bases, which the rows do not see.
-    #[inline(never)]
     fn touch(&mut self, body_a: usize, body_b: usize, p: V3, dirs: [V3; 3], friction: f64, impulse: [f64; 3]) -> [f64; 3] {
         let at = self.packed.len();
         self.pack(body_a, p, &dirs, -1.0);
@@ -875,7 +648,6 @@ impl Sim {
 
     /// Append what an impulse on coordinate `d` alone does to the solver's velocities.
     /// Returns where it starts, its length, and the velocity change of `d` per impulse.
-    #[inline(never)]
     fn joint_column(&mut self, d: usize) -> (usize, usize, f64) {
         let model = self.shared_model();
         let at = self.column.len();
@@ -887,7 +659,7 @@ impl Sim {
         let mut diag = 0.0;
         for (i, &d) in chain.iter().enumerate().rev() {
             let (before, own) = x.split_at_mut(i);
-            for (to, l) in before.iter_mut().zip(&self.mass[model.row_at[d as usize]..]) {
+            for (to, l) in before.iter_mut().zip(&self.tree.mass[model.row_at[d as usize]..]) {
                 *to = madd(-l, own[0], *to);
             }
             own[0] *= self.inv_root[d as usize];
@@ -896,13 +668,30 @@ impl Sim {
         (at, x.len(), diag)
     }
 
+    /// Is a joint limit so close that it could act in this step?
+    #[inline(always)]
+    fn limit_acts(&self, j: &Joint, gap: f64, sign: f64) -> bool {
+        gap + sign * self.tree.v[j.vadr] * self.model.dt < 0.05
+    }
+
+    /// Does `solve_constraints` have anything to do?
+    fn needs_solver(&self) -> bool {
+        !self.contacts.is_empty()
+            || self.model.joints.iter().any(|j| {
+                j.friction > 0.0
+                    || j.limit.is_some_and(|(lo, hi)| {
+                        let q = self.tree.q[j.qadr];
+                        self.limit_acts(j, q - lo, 1.0) || self.limit_acts(j, hi - q, -1.0)
+                    })
+            })
+    }
+
     /// Find the impulses of contacts, joint limits, and dry friction, and apply them to `v`.
     ///
     /// The solver works on w = sqrt(D) L v, where M = L^T D L is the factored mass matrix. There
     /// the mass matrix is the identity: the same numbers tell how fast the velocities move a
     /// contact and what its impulse does to them, and only the coordinates between a contact and
     /// the root of its tree take part.
-    #[inline(never)]
     fn solve_constraints(&mut self) {
         let model = self.shared_model();
         let dt = model.dt;
@@ -913,8 +702,8 @@ impl Sim {
         self.packed.clear();
         self.packed_dof.clear();
         for d in 0..model.nv {
-            self.root[d] = self.mass[model.row_at[d + 1] - 1].sqrt();
-            self.inv_root[d] = self.root[d] * self.inv_diag[d];
+            self.root[d] = self.tree.mass[model.row_at[d + 1] - 1].sqrt();
+            self.inv_root[d] = self.root[d] * self.tree.inv_diag[d];
         }
 
         // Positive gap: may close it exactly this step. Negative gap: push out gently.
@@ -943,10 +732,9 @@ impl Sim {
                 row(self, 0, 1.0, 0.0, j.friction * dt);
             }
             let Some((lo, hi)) = j.limit else { continue };
-            let q = self.q[j.qadr];
+            let q = self.tree.q[j.qadr];
             for (kind, gap, sign) in [(1, q - lo, 1.0), (2, hi - q, -1.0)] {
-                // Only rows that could activate this step.
-                if gap + sign * self.v[j.vadr] * dt < 0.05 {
+                if self.limit_acts(j, gap, sign) {
                     row(self, kind, sign, target(gap), 0.0);
                 }
             }
@@ -955,7 +743,7 @@ impl Sim {
             return;
         }
         let mut w = std::mem::take(&mut self.w);
-        w.copy_from_slice(&self.v);
+        w.copy_from_slice(&self.tree.v);
         self.whiten(&mut w);
         self.w = w;
         self.free_w.copy_from_slice(&self.w);
@@ -996,16 +784,15 @@ impl Sim {
         // Back to the velocities of the coordinates. Those that nothing touched stay as they were.
         for i in 0..model.nv {
             let x = (self.w[i] - self.free_w[i]) * self.inv_root[i];
-            let x = Self::row(&self.mass, model, i).fold(x, |x, (l, j)| madd(-l, self.free_w[j], x));
+            let x = row(&self.tree.mass, model, i).fold(x, |x, (l, j)| madd(-l, self.free_w[j], x));
             self.free_w[i] = x;
-            self.v[i] += x;
+            self.tree.v[i] += x;
         }
     }
 
     /// Projected Gauss-Seidel sweeps, accelerated by a nonlinear conjugate gradient step
     /// between them (Silcowitz et al. 2010). Plain sweeps need far more iterations to carry
     /// weight through tall stacks or large mass ratios.
-    #[inline(never)]
     fn iterate(&mut self) {
         let model = self.shared_model();
         let mut last_energy = f64::INFINITY;
@@ -1226,7 +1013,6 @@ impl Sim {
 
     /// One Gauss-Seidel pass: joint limits and dry friction, then each contact with its friction
     /// cone. Returns the energy it moved, and the largest change of a velocity (m/s).
-    #[inline(never)]
     fn sweep(&mut self) -> (f64, f64) {
         let (mut energy, mut change) = (0.0, 0.0f64);
         for r in &mut self.limits {
@@ -1267,32 +1053,16 @@ impl Sim {
     }
 
     /// Move `q` along velocity `v` for `dt`.
-    #[inline(never)]
     fn advance(&mut self, v: &[f64], dt: f64) {
-        let model = &*self.model;
-        for j in &model.joints {
-            let (qa, va) = (j.qadr, j.vadr);
-            if j.kind == JointKind::Free {
-                for k in 0..3 {
-                    self.q[qa + k] += dt * v[va + k];
-                }
-                let w = v3(v[va + 3], v[va + 4], v[va + 5]);
-                let q = &mut self.q[qa + 3..qa + 7];
-                let old = Quat { w: q[0], v: v3(q[1], q[2], q[3]) };
-                let new = (Quat::from_rotvec(w * dt) * old).normalized();
-                q.copy_from_slice(&[new.w, new.v.x, new.v.y, new.v.z]);
-            } else {
-                self.q[qa] += dt * v[va];
-            }
-        }
+        Tree::advance(&mut self.tree.q, v, &self.model, dt);
     }
 
     /// Kinetic plus gravitational energy (armature and springs excluded).
     pub fn energy(&self) -> f64 {
         (1..self.model.bodies.len())
             .map(|b| {
-                let v = self.body_v[b];
-                let i = &self.inertia[b];
+                let v = self.tree.body_v[b];
+                let i = &self.tree.inertia[b];
                 0.5 * v.dot(i.apply(v)) - self.model.gravity.dot(i.mc)
             })
             .sum()
@@ -1301,12 +1071,129 @@ impl Sim {
     /// Total linear momentum and angular momentum about the world origin.
     pub fn momentum(&self) -> (V3, V3) {
         let h = (1..self.model.bodies.len())
-            .fold(Sv::default(), |s, b| s + self.inertia[b].apply(self.body_v[b]));
+            .fold(Sv::default(), |s, b| s + self.tree.inertia[b].apply(self.tree.body_v[b]));
         (h.l, h.a)
     }
 
     pub fn is_finite(&self) -> bool {
-        self.q.iter().chain(&self.v).all(|x| x.is_finite())
+        self.tree.q.iter().chain(&self.tree.v).all(|x| x.is_finite())
+    }
+}
+
+/// Steps several copies of one model together, so that vector units do the part that goes the same
+/// way in all of them. Each copy gets the same bits as from `Sim::step`.
+#[derive(Clone)]
+pub struct Team {
+    tree: Tree<Lanes>,
+}
+
+impl Team {
+    pub fn new(model: &Model) -> Team {
+        Team { tree: Tree::new(model) }
+    }
+
+    /// Advance all of `sims`, copies of the model given to `new`, by `steps`. Calls
+    /// `after(index, sim)` after each step. There, `sim` has fresh contacts, but the rest of its
+    /// state may be old.
+    pub fn step(&mut self, sims: &mut [Sim], steps: usize, mut after: impl FnMut(usize, &Sim)) {
+        let mut groups = sims.chunks_exact_mut(WIDTH);
+        let mut at = 0;
+        for group in &mut groups {
+            if group.iter().any(|s| s.gliding || s.model.integrator != Integrator::SemiImplicit) {
+                step_alone(group, steps, |i, s| after(at + i, s));
+            } else {
+                self.step_group(group, steps, |i, s| after(at + i, s));
+            }
+            at += WIDTH;
+        }
+        step_alone(groups.into_remainder(), steps, |i, s| after(at + i, s));
+    }
+
+    fn step_group(&mut self, sims: &mut [Sim], steps: usize, mut after: impl FnMut(usize, &Sim)) {
+        let t = &mut self.tree;
+        let model = sims[0].shared_model();
+        fn gather(to: &mut [Lanes], sims: &[Sim], from: impl Fn(&Tree) -> &[f64]) {
+            for (k, x) in to.iter_mut().enumerate() {
+                *x = Lanes::from_lanes(|i| from(&sims[i].tree)[k]);
+            }
+        }
+        fn scatter<A: Copy, B>(to: &mut [B], from: &[A], lane: impl Fn(A) -> B) {
+            to.iter_mut().zip(from).for_each(|(to, x)| *to = lane(*x));
+        }
+        gather(&mut t.q, sims, |s| &s.q);
+        gather(&mut t.v, sims, |s| &s.v);
+        gather(&mut t.ctrl, sims, |s| &s.ctrl);
+        gather(&mut t.qfrc, sims, |s| &s.qfrc);
+        for b in 0..model.bodies.len() {
+            let get = |f: &dyn Fn(&(V3, V3)) -> f64| Lanes::from_lanes(|i| f(&sims[i].tree.xfrc[b]));
+            t.xfrc[b] = (
+                v3(get(&|x| x.0.x), get(&|x| x.0.y), get(&|x| x.0.z)),
+                v3(get(&|x| x.1.x), get(&|x| x.1.y), get(&|x| x.1.z)),
+            );
+            t.local[b] = Pose::from_lanes(|i| sims[i].tree.local[b]);
+        }
+        t.forward(model, None);
+        for _ in 0..steps {
+            t.predict(model);
+            sims.iter_mut().for_each(|s| s.near.clear());
+            t.near_pairs(model, |i, pair| sims[i].near.push(pair));
+            for (i, s) in sims.iter_mut().enumerate() {
+                s.judge_newton();
+                for &pair in &s.near {
+                    let (a, b) = model.pairs[pair as usize];
+                    s.tree.geom_pose[a] = t.geom_pose[a].lane(i);
+                    s.tree.geom_pose[b] = t.geom_pose[b].lane(i);
+                }
+                s.detect();
+                scatter(&mut s.tree.q, &t.q, |x| x.lane(i));
+                scatter(&mut s.tree.v, &t.v, |x| x.lane(i));
+                if s.needs_solver() {
+                    scatter(&mut s.tree.mass, &t.mass, |x| x.lane(i));
+                    scatter(&mut s.tree.inv_diag, &t.inv_diag, |x| x.lane(i));
+                    if !s.contacts.is_empty() {
+                        scatter(&mut s.tree.s, &t.s, |x| Sv { a: x.a.lane(i), l: x.l.lane(i) });
+                    }
+                    s.solve_constraints();
+                } else {
+                    s.joint_impulse.fill([0.0; 3]);
+                }
+                s.time += model.dt;
+                after(i, s);
+            }
+            gather(&mut t.v, sims, |s| &s.v);
+            Tree::advance(&mut t.q, &t.v, model, model.dt);
+            t.forward(model, None);
+        }
+        for (i, s) in sims.iter_mut().enumerate() {
+            let to = &mut s.tree;
+            let sv = |x: Sv<Lanes>| Sv { a: x.a.lane(i), l: x.l.lane(i) };
+            scatter(&mut to.q, &t.q, |x| x.lane(i));
+            scatter(&mut to.pose, &t.pose, |x| x.lane(i));
+            scatter(&mut to.turn, &t.turn, |x| M3 { c: x.c.map(|c| c.lane(i)) });
+            scatter(&mut to.s, &t.s, sv);
+            scatter(&mut to.body_v, &t.body_v, sv);
+            scatter(&mut to.body_a, &t.body_a, sv);
+            scatter(&mut to.inertia, &t.inertia, |x| SpatialInertia {
+                m: x.m.lane(i),
+                mc: x.mc.lane(i),
+                i: S3 { d: x.i.d.lane(i), o: x.i.o.lane(i) },
+            });
+            for &g in &model.live_geoms {
+                to.geom_pose[g] = t.geom_pose[g].lane(i);
+            }
+            s.seen.0.clone_from(&s.tree.q);
+            s.seen.1.clone_from(&s.tree.v);
+            s.stale = false;
+        }
+    }
+}
+
+fn step_alone(sims: &mut [Sim], steps: usize, mut after: impl FnMut(usize, &Sim)) {
+    for (i, s) in sims.iter_mut().enumerate() {
+        for _ in 0..steps {
+            s.step();
+            after(i, s);
+        }
     }
 }
 

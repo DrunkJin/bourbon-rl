@@ -1,0 +1,330 @@
+//! Motion of the kinematic trees without contacts: the part of a step that goes the same way in
+//! every world. Generic over `Real`, so that it can work on several worlds at once.
+
+use crate::lanes::Real;
+use crate::math::*;
+use crate::model::*;
+use crate::sim::MARGIN;
+
+/// Velocities or accelerations (linear, angular) of the still bodies.
+type Rates<'a> = &'a [(V3, V3)];
+
+/// State of the trees and all that follows from it.
+#[derive(Clone)]
+pub struct Tree<T = f64> {
+    pub q: Vec<T>,
+    pub v: Vec<T>,
+    pub ctrl: Vec<T>,
+    /// External generalized force, persistent until changed.
+    pub qfrc: Vec<T>,
+    /// External world-frame (force, torque about the center of mass) per body.
+    pub xfrc: Vec<(V3<T>, V3<T>)>,
+    pub pose: Vec<Pose<T>>,
+    /// Poses of the geoms that can touch something. All others are at `pose[g.body] * g.local`.
+    pub(crate) geom_pose: Vec<Pose<T>>,
+    /// Rotation of each body as a matrix.
+    pub(crate) turn: Vec<M3<T>>,
+    /// Pose of each body in its parent when all joints are zero; starts as in the model.
+    pub(crate) local: Vec<Pose<T>>,
+    pub(crate) s: Vec<Sv<T>>,
+    pub(crate) body_v: Vec<Sv<T>>,
+    pub(crate) body_a: Vec<Sv<T>>,
+    pub(crate) inertia: Vec<SpatialInertia<T>>,
+    composite: Vec<SpatialInertia<T>>,
+    force: Vec<Sv<T>>,
+    /// Mass matrix, later its factors, see `Model::row_at`.
+    pub(crate) mass: Vec<T>,
+    /// Inverse of the diagonal D of the factored mass matrix.
+    pub(crate) inv_diag: Vec<T>,
+    pub(crate) bias: Vec<T>,
+}
+
+/// Entries of row `d` of L left of the diagonal, and their coordinates.
+#[inline(always)]
+pub(crate) fn row<'a, T: Real>(mass: &'a [T], model: &'a Model, d: usize) -> impl Iterator<Item = (T, usize)> + 'a {
+    let range = model.row_at[d]..model.row_at[d + 1] - 1;
+    mass[range.clone()].iter().zip(&model.row_dofs[range]).map(|(l, i)| (*l, *i as usize))
+}
+
+impl<T: Real> Tree<T> {
+    pub(crate) fn new(model: &Model) -> Tree<T> {
+        let (nb, nv, zero) = (model.bodies.len(), model.nv, T::of(0.0));
+        Tree {
+            q: vec![zero; model.nq],
+            v: vec![zero; nv],
+            ctrl: vec![zero; model.actuators.len()],
+            qfrc: vec![zero; nv],
+            xfrc: vec![Default::default(); nb],
+            pose: vec![Pose::default(); nb],
+            geom_pose: model.geoms.iter().map(|g| Pose { p: g.local.p.all(), q: g.local.q.all() }).collect(),
+            turn: vec![Quat::IDENTITY.all().matrix(); nb],
+            local: vec![Pose::default(); nb],
+            s: vec![Sv::default(); nv],
+            body_v: vec![Sv::default(); nb],
+            body_a: vec![Sv::default(); nb],
+            inertia: vec![SpatialInertia::default(); nb],
+            composite: vec![SpatialInertia::default(); nb],
+            force: vec![Sv::default(); nb],
+            mass: vec![zero; model.row_dofs.len()],
+            inv_diag: vec![zero; nv],
+            bias: vec![zero; nv],
+        }
+    }
+
+    /// Recompute poses and body velocities from `q` and `v`. `bases` has the velocities and
+    /// accelerations of still bodies that are being moved.
+    pub(crate) fn forward(&mut self, model: &Model, bases: Option<(Rates, Rates)>) {
+        let zero = V3::ZERO.all::<T>();
+        for b in 1..model.bodies.len() {
+            let body = &model.bodies[b];
+            let (parent, local) = (self.pose[body.parent], self.local[b]);
+            let mut turn = self.turn[body.parent];
+            let mut pose = Pose { p: parent.p + turn * local.p, q: parent.q };
+            if local.q != Quat::IDENTITY.all() {
+                pose.q = parent.q * local.q;
+                turn = pose.q.matrix();
+            }
+            let mut vel = self.body_v[body.parent];
+            let mut acc = self.body_a[body.parent];
+            if let (Some((glide, surge)), WORLD) = (bases, body.parent) {
+                let ((lin, ang), (a, alpha)) = (glide[b], surge[b]);
+                let (lin, ang, a, alpha) = (lin.all(), ang.all(), a.all(), alpha.all());
+                vel = Sv { a: ang, l: lin + pose.p.cross(ang) };
+                acc = Sv { a: alpha, l: a + pose.p.cross(alpha) + lin.cross(ang) };
+            }
+            for j in &model.joints[model.body_joints[b].clone()] {
+                let (qa, va) = (j.qadr, j.vadr);
+                match j.kind {
+                    JointKind::Free => {
+                        let q = &self.q[qa..qa + 7];
+                        pose = Pose {
+                            p: v3(q[0], q[1], q[2]),
+                            q: Quat { w: q[3], v: v3(q[4], q[5], q[6]) }.normalized(),
+                        };
+                        turn = pose.q.matrix();
+                        for (k, e) in [V3::X, V3::Y, V3::Z].into_iter().enumerate() {
+                            let e = e.all();
+                            self.s[va + k] = Sv { a: zero, l: e };
+                            self.s[va + 3 + k] = Sv { a: e, l: pose.p.cross(e) };
+                        }
+                        let v = &self.v[va..va + 6];
+                        let (lin, ang) = (v3(v[0], v[1], v[2]), v3(v[3], v[4], v[5]));
+                        vel = Sv { a: ang, l: lin + pose.p.cross(ang) };
+                        acc = acc + Sv { a: zero, l: lin.cross(ang) };
+                    }
+                    JointKind::Hinge => {
+                        let (at, along) = (j.anchor.all(), j.axis.all());
+                        let anchor = pose.p + turn * at;
+                        let axis = turn * along;
+                        pose.q = (pose.q * Quat::axis_angle(along, self.q[qa])).normalized();
+                        turn = pose.q.matrix();
+                        pose.p = anchor - turn * at;
+                        let s = Sv { a: axis, l: anchor.cross(axis) };
+                        self.s[va] = s;
+                        let sv = s * self.v[va];
+                        acc = acc + vel.cross_motion(sv);
+                        vel = vel + sv;
+                    }
+                    JointKind::Slide => {
+                        let axis = turn * j.axis.all();
+                        pose.p += axis * self.q[qa];
+                        let s = Sv { a: zero, l: axis };
+                        self.s[va] = s;
+                        let sv = s * self.v[va];
+                        acc = acc + vel.cross_motion(sv);
+                        vel = vel + sv;
+                    }
+                }
+            }
+            self.pose[b] = pose;
+            self.turn[b] = turn;
+            self.body_v[b] = vel;
+            self.body_a[b] = acc;
+            self.inertia[b] = SpatialInertia::new(
+                T::of(body.mass),
+                pose.p + turn * body.com.all(),
+                S3::rotated(&body.inertia, &turn),
+            );
+        }
+        for &g in &model.live_geoms {
+            let Geom { body, local, .. } = &model.geoms[g];
+            let pose = &self.pose[*body];
+            self.geom_pose[g] = Pose {
+                p: pose.p + self.turn[*body] * local.p.all(),
+                q: if local.q == Quat::IDENTITY { pose.q } else { pose.q * local.q.all() },
+            };
+        }
+    }
+
+    /// Bias forces (Coriolis, gravity, external wrenches): M qdd + bias = tau.
+    pub(crate) fn compute_bias(&mut self, model: &Model) {
+        let zero = V3::ZERO.all::<T>();
+        let gravity = Sv { a: zero, l: (-model.gravity).all() };
+        for b in 1..model.bodies.len() {
+            let i = &self.inertia[b];
+            let v = self.body_v[b];
+            let mut f = i.apply(self.body_a[b] + gravity) + v.cross_force(i.apply(v));
+            let (force, torque) = self.xfrc[b];
+            if (force, torque) != (zero, zero) {
+                let com = self.pose[b].apply(model.bodies[b].com.all());
+                f = f - Sv { a: torque + com.cross(force), l: force };
+            }
+            self.force[b] = f;
+        }
+        for b in (1..model.bodies.len()).rev() {
+            for j in &model.joints[model.body_joints[b].clone()] {
+                for d in j.vadr..j.vadr + j.nv() {
+                    self.bias[d] = self.s[d].dot(self.force[b]);
+                }
+            }
+            let f = self.force[b];
+            let parent = model.bodies[b].parent;
+            if parent != WORLD {
+                self.force[parent] = self.force[parent] + f;
+            }
+        }
+    }
+
+    /// Lower triangle of the joint-space mass matrix, along ancestor chains only.
+    pub(crate) fn compute_mass(&mut self, model: &Model) {
+        self.composite.copy_from_slice(&self.inertia);
+        for b in (1..model.bodies.len()).rev() {
+            let parent = model.bodies[b].parent;
+            if parent != WORLD {
+                let c = self.composite[b];
+                self.composite[parent] += c;
+            }
+        }
+        for j in &model.joints {
+            for d in j.vadr..j.vadr + j.nv() {
+                let f = self.composite[model.dof_body[d]].apply(self.s[d]);
+                let row = model.row_at[d]..model.row_at[d + 1];
+                for (m, &i) in self.mass[row.clone()].iter_mut().zip(&model.row_dofs[row.clone()]) {
+                    *m = self.s[i as usize].dot(f);
+                }
+                self.mass[row.end - 1] += T::of(j.armature);
+            }
+        }
+    }
+
+    /// In-place sparse factorization M = L^T D L. The ancestors of an ancestor are the first
+    /// entries of the row itself, so all work is on stretches of memory without gaps.
+    pub(crate) fn factor(&mut self, model: &Model) {
+        let (row_at, row_dofs) = (&model.row_at, &model.row_dofs);
+        for k in (0..self.inv_diag.len()).rev() {
+            let (at, last) = (row_at[k], row_at[k + 1] - 1);
+            let (above, row) = self.mass.split_at_mut(at);
+            let row = &mut row[..last - at + 1];
+            let inv = row[last - at].recip();
+            self.inv_diag[k] = inv;
+            for i in (0..last - at).rev() {
+                let a = row[i] * inv;
+                let to = row_at[row_dofs[at + i] as usize];
+                for (to, x) in above[to..to + i + 1].iter_mut().zip(&row[..i + 1]) {
+                    *to = (-a).madd(*x, *to);
+                }
+                row[i] = a;
+            }
+        }
+    }
+
+    /// Solve M x = f with the factored mass matrix, in place.
+    pub(crate) fn solve(&self, model: &Model, x: &mut [T]) {
+        for d in (0..x.len()).rev() {
+            let own = x[d];
+            row(&self.mass, model, d).for_each(|(l, i)| x[i] = (-l).madd(own, x[i]));
+        }
+        for d in 0..x.len() {
+            let own = x[d] * self.inv_diag[d];
+            x[d] = row(&self.mass, model, d).fold(own, |v, (l, i)| (-l).madd(x[i], v));
+        }
+    }
+
+    /// Velocities after a step without contacts. Leaves the factored mass matrix.
+    pub(crate) fn predict(&mut self, model: &Model) {
+        self.compute_bias(model);
+        self.compute_mass(model);
+        // Applied forces. Damping and springs are implicit, so stiff gains stay stable.
+        let dt = model.dt;
+        let mut dv = std::mem::take(&mut self.bias);
+        for (d, f) in dv.iter_mut().enumerate() {
+            *f = (self.qfrc[d] - *f) * T::of(dt);
+        }
+        for j in &model.joints {
+            let drag = dt * (j.damping + dt * j.stiffness);
+            if drag != 0.0 {
+                for d in j.vadr..j.vadr + j.nv() {
+                    self.mass[model.row_at[d + 1] - 1] += T::of(drag);
+                    dv[d] -= T::of(drag) * self.v[d];
+                }
+            }
+            if j.kind != JointKind::Free && j.stiffness != 0.0 {
+                dv[j.vadr] -= T::of(dt * j.stiffness) * (self.q[j.qadr] - T::of(j.rest));
+            }
+        }
+        self.add_drives(model, &mut dv, dt);
+        self.factor(model);
+        self.solve(model, &mut dv);
+        for (v, d) in self.v.iter_mut().zip(&dv) {
+            *v += *d;
+        }
+        self.bias = dv;
+    }
+
+    /// Add actuator forces times `scale`.
+    pub(crate) fn add_drives(&self, model: &Model, out: &mut [T], scale: f64) {
+        for (a, &ctrl) in model.actuators.iter().zip(&self.ctrl) {
+            let j = &model.joints[a.joint];
+            let f = match a.drive {
+                Drive::Force { gear } => T::of(gear) * ctrl,
+                Drive::Position { kp } => T::of(kp) * (ctrl - self.q[j.qadr]),
+            };
+            out[j.vadr] += T::of(scale) * f.clamp(T::of(-a.max_force), T::of(a.max_force));
+        }
+    }
+
+    /// Move `q` along velocity `v` for `dt`.
+    pub(crate) fn advance(q: &mut [T], v: &[T], model: &Model, dt: f64) {
+        for j in &model.joints {
+            let (qa, va) = (j.qadr, j.vadr);
+            if j.kind == JointKind::Free {
+                for k in 0..3 {
+                    q[qa + k] += T::of(dt) * v[va + k];
+                }
+                let mut new = [Quat::IDENTITY; 8];
+                for (i, new) in new[..T::N].iter_mut().enumerate() {
+                    let w = v3(v[va + 3], v[va + 4], v[va + 5]).lane(i);
+                    let q = &q[qa + 3..qa + 7];
+                    let old = Quat { w: q[0], v: v3(q[1], q[2], q[3]) }.lane(i);
+                    *new = (Quat::from_rotvec(w * dt) * old).normalized();
+                }
+                q[qa + 3] = T::from_lanes(|i| new[i].w);
+                q[qa + 4] = T::from_lanes(|i| new[i].v.x);
+                q[qa + 5] = T::from_lanes(|i| new[i].v.y);
+                q[qa + 6] = T::from_lanes(|i| new[i].v.z);
+            } else {
+                q[qa] += T::of(dt) * v[va];
+            }
+        }
+    }
+
+    /// Call `found(world, pair)` for the pairs of geoms that are close enough to look at.
+    pub(crate) fn near_pairs(&self, model: &Model, mut found: impl FnMut(usize, u32)) {
+        let all = (1u32 << T::N) - 1;
+        for (k, (&(a, b), &reach)) in model.pairs.iter().zip(&model.pair_reach).enumerate() {
+            let (pa, pb) = (&self.geom_pose[a], &self.geom_pose[b]);
+            let d = pb.p - pa.p;
+            let mut far = d.dot(d).above(T::of(reach));
+            if far == all {
+                continue;
+            }
+            if let Shape::Plane = model.geoms[a].shape {
+                let r = model.geoms[b].shape.bounding_radius();
+                far |= d.dot(pa.q.rotate(V3::Z.all())).above(T::of(r + MARGIN));
+            }
+            for i in (0..T::N).filter(|i| far >> i & 1 == 0) {
+                found(i, k as u32);
+            }
+        }
+    }
+}

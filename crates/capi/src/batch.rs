@@ -109,6 +109,8 @@ pub struct SimBatch {
     pub model: Arc<Model>,
     /// One per copy on the CPU; a single one, for drawing, when the copies are on the GPU.
     sims: Vec<Sim>,
+    /// Work space of each job in `step`.
+    teams: Vec<Team>,
     count: usize,
     /// Reading may have to fetch results first, hence the cell.
     gpu: Option<RefCell<GpuBatch>>,
@@ -164,7 +166,8 @@ impl SimBatch {
         }
         let sims = vec![Sim::new(model.clone()); n];
         let threads = threads_or_all(threads);
-        Ok(SimBatch { model, touches: vec![vec![]; n], span: 1.0, sims, threads, count: n, gpu: None })
+        let teams = vec![Team::new(&model); n.min(JOBS)];
+        Ok(SimBatch { teams, model, touches: vec![vec![]; n], span: 1.0, sims, threads, count: n, gpu: None })
     }
     /// All copies on the graphics chip.
     pub fn on_gpu(model: Arc<Model>, n: usize, engine: Engine) -> Result<SimBatch, String> {
@@ -197,19 +200,17 @@ impl SimBatch {
         if let Some(g) = &mut self.gpu {
             return g.get_mut().step(ctrl, substeps);
         }
-        let (rows, nu) = (self.rows(), self.model.actuators.len());
+        // Whole teams wherever possible.
+        let (rows, nu) = (self.rows().next_multiple_of(WIDTH), self.model.actuators.len());
         self.span = substeps.max(1) as f64 * self.model.dt;
-        let jobs = self.sims.chunks_mut(rows).zip(self.touches.chunks_mut(rows)).enumerate();
-        parallel(jobs, self.threads, |(k, (sims, touches))| {
-            for (i, (s, touch)) in sims.iter_mut().zip(touches).enumerate() {
+        let jobs = self.sims.chunks_mut(rows).zip(self.touches.chunks_mut(rows)).zip(&mut self.teams).enumerate();
+        parallel(jobs, self.threads, |(k, ((sims, touches), team))| {
+            for (i, s) in sims.iter_mut().enumerate() {
                 let at = (k * rows + i) * nu;
                 s.ctrl.copy_from_slice(&ctrl[at..at + nu]);
-                touch.clear();
-                for _ in 0..substeps {
-                    s.step();
-                    add_touches(s, touch);
-                }
+                touches[i].clear();
             }
+            team.step(sims, substeps, |i, s| add_touches(s, &mut touches[i]));
         });
         Ok(())
     }
