@@ -39,7 +39,7 @@ pub fn collide(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, margin: f64, out: &mu
             capsule_capsule(a, *ra, *ha, b, *rb, *hb, out)
         }
         (Sphere { r }, Box { half }) => point_box(a.p, *r, b, *half, 0, out),
-        (Capsule { r, half: h }, Box { half }) => capsule_box(a, *r, *h, b, *half, out),
+        (Capsule { r, half: h }, Box { half }) => capsule_box(a, *r, *h, b, *half, margin, out),
         (Box { half: ha }, Box { half: hb }) => box_box(a, *ha, b, *hb, out),
         (Plane, Hull(h)) => convex::plane_hull(a, h, b, margin, out),
         (Sphere { r }, Hull(h)) => convex::ball_hull(a.p, *r, h, b, 0, out),
@@ -152,29 +152,101 @@ fn point_box(c: V3, r: f64, b: &Pose, h: V3, feature: u32, out: &mut Vec<Hit>) {
     out.push(Hit { p: c + n * (r + 0.5 * gap), n, gap, feature });
 }
 
-fn capsule_box(a: &Pose, r: f64, half: f64, b: &Pose, h: V3, out: &mut Vec<Hit>) {
-    let (p, q) = segment(a, half);
-    let (lp, lq) = (b.inverse_apply(p), b.inverse_apply(q));
-    // Signed distance to a convex set is convex along the segment: ternary search is exact.
-    let (mut lo, mut hi) = (0.0f64, 1.0f64);
-    let f = |t: f64| box_sdf(lp + (lq - lp) * t, h).0;
-    for _ in 0..32 {
-        let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
-        if f(m1) <= f(m2) {
-            hi = m2;
-        } else {
-            lo = m1;
+/// Where the segment from `p` to `q` comes closest to the box, as a fraction of its length.
+/// None if it passes through the box.
+///
+/// Half the squared distance has the slope g(t) = sum of d_i e_i(t), where e_i says how far
+/// coordinate i is outside the box. It never falls, and it is straight between the at most six
+/// places where a coordinate enters or leaves the box. So look at it there, and then draw one
+/// line. All points between the ends of a stretch without slope are equally close: take the middle.
+fn nearest_to_box(p: V3, q: V3, h: V3) -> Option<f64> {
+    let d = q - p;
+    let outside = |t: f64| {
+        let x = p + d * t;
+        v3(x.x - x.x.clamp(-h.x, h.x), x.y - x.y.clamp(-h.y, h.y), x.z - x.z.clamp(-h.z, h.z))
+    };
+    let slope = |t: f64| outside(t).dot(d);
+    let tiny = 1e-12 * d.dot(d);
+    let (first, last) = (slope(0.0), slope(1.0));
+    let t = if first > tiny {
+        0.0
+    } else if last < -tiny {
+        1.0
+    } else {
+        // The slope is negative up to `lo.0` and positive from `hi.0` on, or zero at an end.
+        let (mut lo, mut hi) = ((0.0, first), (1.0, last));
+        // Stretch where it is zero.
+        let mut flat = (f64::INFINITY, f64::NEG_INFINITY);
+        for (p, d, h) in [(p.x, d.x, h.x), (p.y, d.y, h.y), (p.z, d.z, h.z)] {
+            if d == 0.0 {
+                continue;
+            }
+            for t in [(-h - p) / d, (h - p) / d] {
+                if t <= lo.0 || t >= hi.0 {
+                    continue;
+                }
+                let g = slope(t);
+                if g < -tiny {
+                    lo = (t, g);
+                } else if g > tiny {
+                    hi = (t, g);
+                } else {
+                    flat = (flat.0.min(t), flat.1.max(t));
+                }
+            }
         }
-    }
-    let t = 0.5 * (lo + hi);
-    if f(t) < 0.0 {
-        deep_capsule_box(lp, lq, r, t, b, h, out);
+        for (t, g) in [lo, hi] {
+            if g.abs() <= tiny {
+                flat = (flat.0.min(t), flat.1.max(t));
+            }
+        }
+        if flat.0 <= flat.1 {
+            0.5 * (flat.0 + flat.1)
+        } else {
+            lo.0 - lo.1 * (hi.0 - lo.0) / (hi.1 - lo.1)
+        }
+    };
+    let e = outside(t);
+    (e.dot(e) > 1e-20).then_some(t)
+}
+
+fn capsule_box(a: &Pose, r: f64, half: f64, b: &Pose, h: V3, margin: f64, out: &mut Vec<Hit>) {
+    // In the axes of the box, does even a box around the capsule stay away?
+    let (center, d) = (b.inverse_apply(a.p), b.q.conj().rotate(a.q.rotate(V3::Z)) * half);
+    let away = |c: f64, d: f64, h: f64| (c.abs() - d.abs() - h).max(0.0);
+    let away = v3(away(center.x, d.x, h.x), away(center.y, d.y, h.y), away(center.z, d.z, h.z));
+    if away.dot(away) > (r + margin) * (r + margin) {
         return;
     }
-    point_box(p, r, b, h, 0, out);
-    point_box(q, r, b, h, 1, out);
-    if t > 0.02 && t < 0.98 {
-        point_box(p + (q - p) * t, r, b, h, 2, out);
+    let (lp, lq) = (center - d, center + d);
+    let Some(t) = nearest_to_box(lp, lq, h) else {
+        // Signed distance to a convex set is convex along the segment: ternary search is exact.
+        let (mut lo, mut hi) = (0.0f64, 1.0f64);
+        let f = |t: f64| box_sdf(lp + (lq - lp) * t, h).0;
+        for _ in 0..32 {
+            let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+            if f(m1) <= f(m2) {
+                hi = m2;
+            } else {
+                lo = m1;
+            }
+        }
+        deep_capsule_box(lp, lq, r, 0.5 * (lo + hi), b, h, out);
+        return;
+    };
+    let mut point = |t: f64, feature: u32| {
+        let local = lp + (lq - lp) * t;
+        let (d, n) = box_sdf(local, h);
+        let (n, gap) = (-b.q.rotate(n), d - r);
+        if gap < margin {
+            out.push(Hit { p: b.apply(local) + n * (r + 0.5 * gap), n, gap, feature });
+        }
+        gap
+    };
+    let ends = point(0.0, 0).min(point(1.0, 1));
+    // No use where an end is as close.
+    if t > 0.02 && t < 0.98 && box_sdf(lp + (lq - lp) * t, h).0 - r < ends - 1e-9 {
+        point(t, 2);
     }
 }
 

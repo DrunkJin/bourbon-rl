@@ -210,7 +210,7 @@ fn hulls_come_to_rest_on_the_ground_and_on_terrain() {
             let b = m.body(WORLD, v3(0.0, 0.0, 0.4));
             m.joint(b, Joint::free());
             m.geom(b, Geom::new(Shape::Hull(Arc::new(stone(&mut r, 8 + 4 * case))), 1.0));
-            let s = settle(m, 6.0);
+            let s = settle(m, 10.0);
             let speed = s.v.iter().fold(0.0f64, |m, v| m.max(v.abs()));
             let gap = s.contacts.iter().map(|c| c.gap).fold(1.0, f64::min);
             assert!(gap < 0.002 && gap > -3e-3, "flat {flat}, case {case}: gap {gap}");

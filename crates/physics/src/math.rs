@@ -168,6 +168,44 @@ impl Add for M3 {
     }
 }
 
+/// Symmetric 3x3 matrix.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct S3 {
+    /// Diagonal, then the entries (y, z), (x, z), (x, y).
+    pub d: V3,
+    pub o: V3,
+}
+impl S3 {
+    /// R * m * R^T for a symmetric `m`.
+    #[inline]
+    pub fn rotated(m: &M3, r: &M3) -> S3 {
+        let ([a, b, c], [p, q, s]) = (r.c, (*r * *m).c);
+        S3 {
+            d: v3(
+                p.x * a.x + q.x * b.x + s.x * c.x,
+                p.y * a.y + q.y * b.y + s.y * c.y,
+                p.z * a.z + q.z * b.z + s.z * c.z,
+            ),
+            o: v3(
+                p.y * a.z + q.y * b.z + s.y * c.z,
+                p.x * a.z + q.x * b.z + s.x * c.z,
+                p.x * a.y + q.x * b.y + s.x * c.y,
+            ),
+        }
+    }
+}
+impl Mul<V3> for S3 {
+    type Output = V3;
+    #[inline]
+    fn mul(self, v: V3) -> V3 {
+        v3(
+            self.d.x * v.x + self.o.z * v.y + self.o.y * v.z,
+            self.o.z * v.x + self.d.y * v.y + self.o.x * v.z,
+            self.o.y * v.x + self.o.x * v.y + self.d.z * v.z,
+        )
+    }
+}
+
 /// Unit quaternion (w, x, y, z).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quat {
@@ -214,7 +252,11 @@ impl Quat {
     }
     #[inline]
     pub fn normalized(self) -> Quat {
-        let s = 1.0 / (self.w * self.w + self.v.dot(self.v)).sqrt();
+        let square = self.w * self.w + self.v.dot(self.v);
+        // Products of unit quaternions are off by rounding only. There 1 - d/2 is the inverse
+        // root of 1 + d to the last bit, without a root and a division.
+        let d = square - 1.0;
+        let s = if d.abs() < 1e-8 { 1.0 - 0.5 * d } else { 1.0 / square.sqrt() };
         Quat { w: self.w * s, v: self.v * s }
     }
     #[inline]
@@ -224,7 +266,18 @@ impl Quat {
     }
     #[inline]
     pub fn matrix(self) -> M3 {
-        M3 { c: [self.rotate(V3::X), self.rotate(V3::Y), self.rotate(V3::Z)] }
+        let (w, V3 { x, y, z }) = (self.w, self.v);
+        let (x2, y2, z2) = (2.0 * x, 2.0 * y, 2.0 * z);
+        let (xx, yy, zz) = (x * x2, y * y2, z * z2);
+        let (xy, xz, yz) = (x * y2, x * z2, y * z2);
+        let (wx, wy, wz) = (w * x2, w * y2, w * z2);
+        M3 {
+            c: [
+                v3(1.0 - (yy + zz), xy + wz, xz - wy),
+                v3(xy - wz, 1.0 - (xx + zz), yz + wx),
+                v3(xz + wy, yz - wx, 1.0 - (xx + yy)),
+            ],
+        }
     }
 }
 impl Mul for Quat {
@@ -320,13 +373,20 @@ pub struct SpatialInertia {
     /// mass * center of mass
     pub mc: V3,
     /// Rotational inertia about the world origin.
-    pub i: M3,
+    pub i: S3,
 }
 
 impl SpatialInertia {
     #[inline]
-    pub fn new(m: f64, com: V3, inertia_com: M3) -> Self {
-        SpatialInertia { m, mc: com * m, i: inertia_com + M3::point_inertia(m, com) }
+    pub fn new(m: f64, com: V3, inertia_com: S3) -> Self {
+        let mc = com * m;
+        let (x, y, z) = (com.x * mc.x, com.y * mc.y, com.z * mc.z);
+        let S3 { d, o } = inertia_com;
+        let i = S3 {
+            d: d + v3(y + z, x + z, x + y),
+            o: o - v3(com.y * mc.z, com.x * mc.z, com.x * mc.y),
+        };
+        SpatialInertia { m, mc, i }
     }
     #[inline]
     pub fn apply(&self, v: Sv) -> Sv {
@@ -338,6 +398,7 @@ impl AddAssign for SpatialInertia {
     fn add_assign(&mut self, o: Self) {
         self.m += o.m;
         self.mc += o.mc;
-        self.i = self.i + o.i;
+        self.i.d += o.i.d;
+        self.i.o += o.i.o;
     }
 }
