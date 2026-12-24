@@ -276,6 +276,8 @@ Seconds per training iteration of [hound.py](examples/hound.py) on the M1 (128 x
 - With few environments, keep the physics on the CPU: `bb.train(bb.make(Walk, 1024), device="gpu")`.
 - Your task code (`observe`, `reward`, ...) stays on the CPU.
 - Numbers have single precision, and hard impacts are solved with fewer passes than on the CPU.
+  Fast boxes and meshes can still pass through thin things there, and bounces in several places at once
+  can gain energy. The CPU checks for both.
   Learning takes the same steps as on the CPU. Rounding can
   still move a policy by some percent: PPO cuts off samples at a sharp edge, and one may fall on the other side.
 - It runs `@bourbon.task` classes with everything they can do, except `integrator="rk4"`. Built-in tasks
