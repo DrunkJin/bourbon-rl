@@ -673,6 +673,24 @@ fn hits_at_an_edge_count_and_misses_do_not() {
     }
 }
 
+/// The same for a cube that rolls, whose lowest edge comes down later than it does at first.
+#[test]
+fn rolling_cubes_hit_edges() {
+    let half = v3(0.05, 0.05, 0.05);
+    let turn: f64 = 0.04;
+    for shape in [Shape::Box { half }, Shape::Hull(Arc::new(Hull::cuboid(half)))] {
+        for (i, j) in (3..=20).flat_map(|i| (2..i).map(move |j| (i, j))) {
+            let (down, out) = (1.0 - i as f64 * 0.001, 1.0 - (i - j) as f64 * 0.001);
+            let reach = 0.05 * ((turn * down).cos() + (turn * down).sin());
+            let at = v3(0.09, 0.0, 0.05 + reach + 0.004 * down);
+            let mut s = flying(false, &[(shape.clone(), V3::ZERO)], &[(shape.clone(), 1.0, at, v3(2.5 / out, 0.0, -1.0), V3::X * (turn / 0.004))], Integrator::SemiImplicit);
+            s.step();
+            s.step();
+            assert!(s.v[2] > -0.99, "{shape:?}: down after {down}, out after {out}, {} m/s", s.v[2]);
+        }
+    }
+}
+
 /// Nothing of a moving base is left after a reset, neither for one that steps alone nor for a team.
 #[test]
 fn a_reset_forgets_moving_bases() {

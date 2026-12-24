@@ -7,7 +7,7 @@
 use std::borrow::BorrowMut;
 use std::sync::Arc;
 
-use crate::collide::{collide, collide_between, collide_sunk, Before, Hit, Sunk};
+use crate::collide::{ahead, collide, collide_between, collide_sunk, Before, Hit, Sunk};
 use crate::math::*;
 use crate::model::*;
 use crate::lanes::{Lanes, Real, WIDTH};
@@ -1383,19 +1383,35 @@ impl Sim {
         self.found.clear();
     }
 
-    /// Do two bodies touch, on the sides that face each other now, when one of these contacts closes or at the end of the
-    /// step? That may be less, or shorter, than what `find_sunk_pair` looks for. `v` is how the second one moves,
+    /// Do two bodies touch, on the sides that face each other now, at some moment between the closing of one of these contacts
+    /// and the end of the step? That may be less, or shorter, than what `find_sunk_pair` looks for. `v` is how the second one moves,
     /// seen from the first one.
     fn just_meet(&mut self, contacts: std::ops::Range<usize>, v: Sv) -> bool {
         let model = self.shared_model();
         let mut hits = std::mem::take(&mut self.hits);
         let meet = contacts.into_iter().any(|i| {
             let c = &self.contacts[i];
-            let closed = c.gap / (-c.n.dot(v.velocity_at(c.p)) * model.dt) + 1e-3;
-            [closed, 1.0].into_iter().filter(|t| (0.0..=1.0).contains(t)).any(|t| {
-                let [a, b] = [c.geom_a, c.geom_b].map(|g| self.flown_pose(g, t));
+            let (sa, sb) = (&model.geoms[c.geom_a].shape, &model.geoms[c.geom_b].shape);
+            let poses = |t: f64| (self.flown_pose(c.geom_a, t), self.flown_pose(c.geom_b, t));
+            // They cannot overlap before they do so along the normal. Turning bodies get there earlier or later than
+            // the contact says.
+            let apart = |t: f64| {
+                let (a, b) = poses(t);
+                c.n.dot(b.p - a.p) - ahead(sa, &a, c.n) - ahead(sb, &b, -c.n)
+            };
+            let mut closed = c.gap / (-c.n.dot(v.velocity_at(c.p)) * model.dt);
+            if !matches!((sa, sb), (Shape::Terrain, _) | (_, Shape::Terrain)) && apart(1.0) < 0.0 {
+                let (mut lo, mut hi) = (0.0, 1.0);
+                for _ in 0..14 {
+                    let t = 0.5 * (lo + hi);
+                    if apart(t) < 0.0 { hi = t } else { lo = t }
+                }
+                closed = hi;
+            }
+            (0..=4).map(|k| closed + 2e-4 + (1.0 - closed - 2e-4) * 0.25 * k as f64).filter(|t| (0.0..=1.0).contains(t)).any(|t| {
+                let (a, b) = poses(t);
                 hits.clear();
-                collide(&model.geoms[c.geom_a].shape, &a, &model.geoms[c.geom_b].shape, &b, 0.0, &mut hits);
+                collide(sa, &a, sb, &b, 0.0, &mut hits);
                 hits.iter().any(|h| h.gap < 0.0 && h.n.dot(c.n) > 0.5)
             })
         });

@@ -440,7 +440,7 @@ fn still_apart(before: &Before, a: &Pose, ha: V3, b: &Pose, hb: V3, most: f64) -
 }
 
 /// How far a shape reaches from its origin along `n`. A plane ends there.
-fn ahead(s: &Shape, pose: &Pose, n: V3) -> f64 {
+pub(crate) fn ahead(s: &Shape, pose: &Pose, n: V3) -> f64 {
     let n = pose.q.conj().rotate(n);
     match s {
         Shape::Hull(h) => h.points.iter().fold(f64::NEG_INFINITY, |m, p| m.max(p.dot(n))),
