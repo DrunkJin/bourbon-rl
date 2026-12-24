@@ -173,7 +173,7 @@ def test_custom_task_trains_records_and_resumes(tmp_path):
     assert len(list((tmp_path / "a/clips").glob("*.html"))) == 2
     more = bb.train(cls, iterations=1, num_envs=64, dir=tmp_path / "b", verbose=False,
                     resume=run.path / "latest.policy")
-    assert more.history[0]["iteration"] == 26
+    assert more.history[0]["iteration"] == 51
     video = tmp_path / "clip.mp4"
     run.record(video, seconds=0.2, width=160, height=96)
     assert video.read_bytes()[4:8] == b"ftyp"
@@ -417,7 +417,7 @@ def test_roles_have_their_own_sizes_and_rows():
 def test_roles_train_separately_save_and_resume(tmp_path):
     cls = pull()
     assert all(level == "note" for level, _ in bb.check(cls, seconds=1, verbose=False))
-    run = bb.train(cls, 25, num_envs=32, dir=tmp_path / "a", verbose=False, live=0,
+    run = bb.train(cls, 50, num_envs=32, dir=tmp_path / "a", verbose=False, live=0,
                    learning_rate={"right": 1e-3, "left": 2e-3})
     assert sorted(p.name for p in run.path.glob("*.policy")) == ["left.policy", "right.policy"]
     assert {"iteration", "left/reward_per_step", "right/kl"} <= set(run.history[-1])
@@ -428,7 +428,7 @@ def test_roles_train_separately_save_and_resume(tmp_path):
     assert (bb.evaluate(cls, lazy, 5)["right"]["return"]
             > bb.evaluate(cls, run, 5)["right"]["return"] > 0)
     more = bb.train(cls, 1, num_envs=32, dir=tmp_path / "b", verbose=False, resume=run)
-    assert more.history[0]["iteration"] == 26
+    assert more.history[0]["iteration"] == 51
     assert run.record(tmp_path / "r.html", seconds=.5).endswith("r.html")
 
 

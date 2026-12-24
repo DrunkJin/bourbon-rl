@@ -108,3 +108,32 @@ fn friction_has_no_preferred_direction() {
         assert!(across.abs() < 1e-4 && way.norm() > 0.05, "{turn}: {across} aside of {}", way.norm());
     }
 }
+
+#[test]
+fn friction_works_where_a_mechanism_moves_along_one_tangent_only() {
+    // A ball on slides along x and z, pressed on the ground by its weight.
+    let mut m = Model::new();
+    m.dt = 0.01;
+    m.gravity = v3(0.0, 0.0, -10.0);
+    m.ground();
+    let b = m.body(WORLD, v3(0.0, 0.0, 0.1));
+    m.joint(b, Joint::slide(V3::X));
+    m.joint(b, Joint::slide(V3::Z));
+    m.geom(b, Geom::new(Shape::Sphere { r: 0.1 }, 1.0).friction(0.5));
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    s.v[0] = 1.0;
+    s.step();
+    let friction = s.contacts[0].friction;
+    assert!(friction > 0.1 && (s.v[0] - (1.0 - 0.1 * friction)).abs() < 1e-6, "{}", s.v[0]);
+}
+
+#[test]
+#[should_panic(expected = "moves nothing on its own")]
+fn joints_that_repeat_each_other_are_refused() {
+    let mut m = Model::new();
+    let b = m.body(WORLD, V3::ZERO);
+    m.joint(b, Joint::slide(V3::X));
+    m.joint(b, Joint::slide(V3::X));
+    m.geom(b, Geom::new(Shape::Sphere { r: 0.1 }, 1.0));
+    m.finalize();
+}

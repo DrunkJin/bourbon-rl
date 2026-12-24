@@ -4,6 +4,7 @@
 //! (recursive Newton-Euler), sparse LTDL factorization, collision detection,
 //! projected Gauss-Seidel on contacts and joint limits, semi-implicit Euler.
 
+use std::borrow::BorrowMut;
 use std::sync::Arc;
 
 use crate::collide::{collide, Hit};
@@ -49,6 +50,19 @@ pub struct Contact {
     /// How fast the surfaces approached each other before the last step (m/s).
     pub approach: f64,
     feature: u32,
+}
+
+impl Contact {
+    /// Its impulse for the tangents of the normal `n`, which is near its own.
+    #[inline(always)]
+    fn impulse_for(&self, n: V3) -> [f64; 3] {
+        if self.n.has_tangents_like(n) {
+            return self.impulse;
+        }
+        let ((a, b), (c, d)) = (self.n.tangents(), n.tangents());
+        let f = a * self.impulse[1] + b * self.impulse[2];
+        [self.impulse[0], f.dot(c), f.dot(d)]
+    }
 }
 
 #[derive(Clone)]
@@ -125,6 +139,8 @@ struct Touch {
     /// Velocity change per impulse, and its inverse.
     diag: [f64; 4],
     inv_diag: [f64; 4],
+    /// One such inverse for both tangents, for the direction that gives way most.
+    slide: f64,
     /// Effect of the normal impulse on the two tangent velocities.
     cross: [f64; 2],
     /// What the last sweep added to `lambda`, and the conjugate search direction.
@@ -151,7 +167,7 @@ impl Touch {
         if square > max * max {
             // It slides. Friction then acts against the velocity, so both tangents need the same
             // scale: with their own, the direction would depend on where the tangents point.
-            let k = self.inv_diag[1].min(self.inv_diag[2]);
+            let k = self.slide;
             t1 = self.lambda[1] + (self.target[1] - speed[1] - self.cross[0] * dn) * k;
             t2 = self.lambda[2] + (self.target[2] - speed[2] - self.cross[1] * dn) * k;
             let square = t1 * t1 + t2 * t2;
@@ -255,6 +271,9 @@ struct Newton {
     /// Velocities on the way, before, and the step.
     x: Vec<f64>,
     old: Vec<f64>,
+    /// Impulses before.
+    kept: Vec<[f64; 4]>,
+    kept_limits: Vec<f64>,
     d: Vec<f64>,
     /// Speeds of contacts and limits at `x`, and their change along `d`.
     speed: Vec<([f64; 4], [f64; 4])>,
@@ -625,7 +644,7 @@ impl Sim {
                     .iter()
                     .take_while(|c| c.geom_a == a && c.geom_b == b)
                     .find(|c| c.feature == h.feature)
-                    .map_or([0.0; 3], |c| c.impulse);
+                    .map_or([0.0; 3], |c| c.impulse_for(h.n));
                 self.contacts.push(Contact {
                     geom_a: a,
                     geom_b: b,
@@ -713,7 +732,9 @@ impl Sim {
             lambda: [impulse[0], impulse[1], impulse[2], 0.0],
             target: [-drift[0], -drift[1], -drift[2], 0.0],
             diag,
-            inv_diag: diag.map(|d| if d > 1e-12 { 1.0 / d } else { 0.0 }),
+            inv_diag: diag.map(inverse),
+            // Not the smaller inverse: that is 0 where a mechanism cannot move along one tangent.
+            slide: inverse(diag[1].max(diag[2])),
             cross,
             step: [0.0; 4],
             search: [0.0; 4],
@@ -794,7 +815,7 @@ impl Sim {
             });
             let mut row = |sim: &mut Sim, kind: usize, sign: f64, target: f64, bound: f64| {
                 let (at, len, diag) = *column.get_or_insert_with(|| sim.joint_column(j.vadr));
-                let inv_diag = if diag > 1e-12 { 1.0 / diag } else { 0.0 };
+                let inv_diag = inverse(diag);
                 let lambda = if bound > 0.0 { old[kind].clamp(-bound, bound) } else { old[kind] };
                 sim.limits.push(Row {
                     at, len, sign, diag, inv_diag, target, lambda, bound, step: 0.0, search: 0.0, joint, kind, known,
@@ -901,7 +922,7 @@ impl Sim {
             if let Some(before) = jumped.take() {
                 // A jump supposed that no contact changes its state. Where that is far off, it may
                 // land anywhere: go back unless the error fell.
-                if change > tolerance && !(energy < before) {
+                if !(energy < before || change <= tolerance && energy.is_finite()) {
                     self.jump.restore(&mut self.touches, &mut self.limits, &mut self.w);
                     if k + 1 == model.solver_iterations {
                         break;
@@ -1134,11 +1155,15 @@ impl Sim {
             }
         }
 
-        // The impulses of the springs, and the velocities that belong to exactly those. `step` and
-        // `slope` say how far they are from the old ones.
+        // The impulses of the springs, and the velocities that belong to exactly those. `slope` and
+        // `curve` compare them with the old ones.
         self.w.copy_from_slice(&self.tree.free_w);
         let mut slope = 0.0;
-        for (t, (v, _)) in self.touches.iter_mut().zip(&self.newton.speed) {
+        w.kept.clear();
+        w.kept.extend(self.touches.iter().map(|t| t.lambda));
+        w.kept_limits.clear();
+        w.kept_limits.extend(self.limits.iter().map(|r| r.lambda));
+        for ((t, old), (v, _)) in self.touches.iter_mut().zip(&w.kept).zip(&w.speed) {
             let mut new = Spring::new(t, *v, false).force;
             // Its friction was limited by the old normal impulse. Only within the cone of the new one
             // is every mix of the two allowed.
@@ -1146,41 +1171,42 @@ impl Sim {
             if size > max {
                 (new[1], new[2]) = (new[1] * (max / size), new[2] * (max / size));
             }
-            t.step = std::array::from_fn(|k| new[k] - t.lambda[k]);
-            slope -= t.step[0] * t.target[0] + t.step[1] * t.target[1] + t.step[2] * t.target[2];
+            for k in 0..3 {
+                slope -= (new[k] - old[k]) * t.target[k];
+            }
             t.lambda = new;
-            if t.lambda != [0.0; 4] {
-                t.push(t.lambda, packed, dofs, &mut self.w);
+            if new != [0.0; 4] {
+                t.push(new, packed, dofs, &mut self.w);
             }
         }
-        for (r, (v, _)) in self.limits.iter_mut().zip(&self.newton.limit_speed) {
+        for (r, (v, _)) in self.limits.iter_mut().zip(&w.limit_speed) {
             let new = r.clip(r.lambda - STIFF * r.inv_diag * (v - r.target));
-            r.step = new - r.lambda;
-            slope -= r.step * r.target;
+            slope -= (new - r.lambda) * r.target;
             r.lambda = new;
-            r.push(r.lambda, column, column_dof, &mut self.w);
+            r.push(new, column, column_dof, &mut self.w);
         }
         // Such hard springs turn a small error of the speeds into a large one of the impulses. But all
         // impulses between the old and the new ones are allowed too, as friction cones are convex. Go
         // as far as the energy that the impulses minimize keeps falling.
         let mut curve = 0.0;
-        for (new, old) in self.w.iter().zip(&self.newton.old) {
+        for (new, old) in self.w.iter().zip(&w.old) {
             slope += old * (new - old);
             curve += (new - old) * (new - old);
         }
-        let part = if curve > 0.0 && curve.is_finite() { (-slope / curve).clamp(0.0, 1.0) } else { 0.0 };
-        if part < 1.0 {
-            for t in &mut self.touches {
-                let old: [f64; 4] = std::array::from_fn(|k| t.lambda[k] - t.step[k]);
-                t.lambda = if part == 0.0 { old } else { std::array::from_fn(|k| old[k] + part * t.step[k]) };
+        let sound = curve > 0.0 && curve.is_finite() && slope.is_finite();
+        let part = if sound { (-slope / curve).clamp(0.0, 1.0) } else { 0.0 };
+        if part == 0.0 {
+            // Exactly the old state, also if the new one is not even a number.
+            self.touches.iter_mut().zip(&w.kept).for_each(|(t, old)| t.lambda = *old);
+            self.limits.iter_mut().zip(&w.kept_limits).for_each(|(r, old)| r.lambda = *old);
+            self.w.copy_from_slice(&w.old);
+        } else if part < 1.0 {
+            let mix = |new: f64, old: f64| old + part * (new - old);
+            for (t, old) in self.touches.iter_mut().zip(&w.kept) {
+                t.lambda = std::array::from_fn(|k| mix(t.lambda[k], old[k]));
             }
-            for r in &mut self.limits {
-                let old = r.lambda - r.step;
-                r.lambda = if part == 0.0 { old } else { old + part * r.step };
-            }
-            for (new, old) in self.w.iter_mut().zip(&self.newton.old) {
-                *new = if part == 0.0 { *old } else { old + part * (*new - old) };
-            }
+            self.limits.iter_mut().zip(&w.kept_limits).for_each(|(r, old)| r.lambda = mix(r.lambda, *old));
+            self.w.iter_mut().zip(&w.old).for_each(|(new, old)| *new = mix(*new, *old));
         }
         spent
     }
@@ -1314,6 +1340,13 @@ impl Sim {
             // Contacts can share a load in many ways. A trace of softness picks the nearest one. It
             // slows the approach to the solution a little, but does not move the solution.
             a[i * n + i] *= 1.0 + 1e-7;
+            if a[i * n + i] <= 1e-12 {
+                // Nothing moves this way: keep its impulse.
+                a[i * n..(i + 1) * n].fill(0.0);
+                a[i * n + i] = 1.0;
+                step.push(0.0);
+                continue;
+            }
             step.push(match r.checked_sub(first) {
                 None => self.limits[r].target,
                 Some(k) => self.touches[k / 3].target[k % 3],
@@ -1325,13 +1358,13 @@ impl Sim {
                 continue;
             }
             // Friction is `max` times the direction of z = lambda + k (target - speed).
-            let k = t.inv_diag[1].min(t.inv_diag[2]);
+            let k = t.slide;
             let z = [t.lambda[1] + k * step[i + 1], t.lambda[2] + k * step[i + 2]];
             let len = (z[0] * z[0] + z[1] * z[1]).sqrt();
-            let (x, y) = (z[0] / len, z[1] / len);
             let max = t.friction * t.lambda[0];
             // Turning z turns the friction by this much. Written for the change of the impulses.
-            let turn = (max / len).min(1.0);
+            let (x, y, turn) =
+                if len > 1e-300 { (z[0] / len, z[1] / len, (max / len).min(1.0)) } else { (0.0, 0.0, 0.0) };
             let (xx, xy, yy) = (turn * y * y, -turn * x * y, turn * x * x);
             let (b, c) = a[(i + 1) * n..(i + 3) * n].split_at_mut(n);
             for (b, c) in b.iter_mut().zip(c) {
@@ -1474,24 +1507,29 @@ impl Team {
     /// Advance all of `sims`, copies of the model given to `new`, by `steps`. Calls
     /// `after(index, sim)` after each step. There, `sim` has fresh contacts, but the rest of its
     /// state may be old.
-    pub fn step(&mut self, sims: &mut [Sim], steps: usize, mut after: impl FnMut(usize, &Sim)) {
+    pub fn step<S: BorrowMut<Sim>>(&mut self, sims: &mut [S], steps: usize, mut after: impl FnMut(usize, &Sim)) {
         let mut groups = sims.chunks_exact_mut(WIDTH);
         let mut at = 0;
         for group in &mut groups {
-            if group.iter().any(|s| s.gliding || s.model.integrator != Integrator::SemiImplicit) {
+            let model = group[0].borrow().model.clone();
+            if group.iter().map(|s| s.borrow()).any(|s| {
+                s.gliding || s.model.integrator != Integrator::SemiImplicit || !Arc::ptr_eq(&s.model, &model)
+            }) {
                 step_alone(group, steps, |i, s| after(at + i, s));
             } else {
-                self.step_group(group, steps, |i, s| after(at + i, s));
+                let mut group = group.iter_mut().map(|s| s.borrow_mut());
+                let mut group: [&mut Sim; WIDTH] = std::array::from_fn(|_| group.next().unwrap());
+                self.step_group(&mut group, steps, |i, s| after(at + i, s));
             }
             at += WIDTH;
         }
         step_alone(groups.into_remainder(), steps, |i, s| after(at + i, s));
     }
 
-    fn step_group(&mut self, sims: &mut [Sim], steps: usize, mut after: impl FnMut(usize, &Sim)) {
+    fn step_group(&mut self, sims: &mut [&mut Sim; WIDTH], steps: usize, mut after: impl FnMut(usize, &Sim)) {
         let t = &mut self.tree;
         let model = sims[0].shared_model();
-        fn gather(to: &mut [Lanes], sims: &[Sim], from: impl Fn(&Tree) -> &[f64]) {
+        fn gather(to: &mut [Lanes], sims: &[&mut Sim; WIDTH], from: impl Fn(&Tree) -> &[f64]) {
             for (k, x) in to.iter_mut().enumerate() {
                 *x = Lanes::from_lanes(|i| from(&sims[i].tree)[k]);
             }
@@ -1580,8 +1618,9 @@ impl Team {
     }
 }
 
-fn step_alone(sims: &mut [Sim], steps: usize, mut after: impl FnMut(usize, &Sim)) {
+fn step_alone<S: BorrowMut<Sim>>(sims: &mut [S], steps: usize, mut after: impl FnMut(usize, &Sim)) {
     for (i, s) in sims.iter_mut().enumerate() {
+        let s = s.borrow_mut();
         for _ in 0..steps {
             s.step();
             after(i, s);
@@ -1602,7 +1641,7 @@ impl Spring {
     #[inline(always)]
     fn new(t: &Touch, speed: [f64; 4], keep: bool) -> Spring {
         let normal = STIFF * t.inv_diag[0];
-        let k = STIFF * t.inv_diag[1].min(t.inv_diag[2]);
+        let k = STIFF * t.slide;
         let push = t.lambda[0] - normal * (speed[0] - t.target[0]);
         if if keep { t.lambda[0] <= 0.0 } else { push <= 0.0 } {
             return Spring { force: [0.0; 4], normal: 0.0, tangent: [0.0; 3] };
@@ -1686,6 +1725,12 @@ impl Row {
             self.push(d, column, dofs, w);
         }
     }
+}
+
+/// Impulse per velocity change, or 0 where nothing gives way.
+#[inline(always)]
+fn inverse(diag: f64) -> f64 {
+    if diag > 1e-12 { 1.0 / diag } else { 0.0 }
 }
 
 /// Solve A x = b in place, with A by rows. Returns false if A is singular.

@@ -2,6 +2,7 @@
 
 use crate::hull::Hull;
 use crate::math::*;
+use crate::tree::Tree;
 use crate::terrain::Terrain;
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ pub enum JointKind {
     Slide,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Joint {
     pub kind: JointKind,
     pub body: usize,
@@ -152,7 +153,7 @@ impl Shape {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Geom {
     pub body: usize,
     pub shape: Shape,
@@ -218,7 +219,7 @@ impl Geom {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Body {
     pub parent: usize,
     /// Pose in the parent frame when all joints are zero.
@@ -231,7 +232,7 @@ pub struct Body {
     pub explicit_mass: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Drive {
     /// force = gear * ctrl
     Force { gear: f64 },
@@ -239,7 +240,7 @@ pub enum Drive {
     Position { kp: f64 },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Actuator {
     pub joint: usize,
     pub drive: Drive,
@@ -256,7 +257,7 @@ pub enum Integrator {
     Rk4,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub dt: f64,
     pub gravity: V3,
@@ -545,6 +546,13 @@ impl Model {
         for j in &self.joints {
             let ok = subtree[j.body] > 0.0 || (j.armature > 0.0 && j.kind != JointKind::Free);
             assert!(ok, "body {} moves but has no mass; give a geom mass or call set_mass", j.body);
+        }
+        if let Some(d) = Tree::<f64>::idle_coordinate(&self) {
+            panic!(
+                "body {} has a joint that moves nothing on its own; remove a joint that repeats another, or give the \
+                 body some inertia or the joint armature",
+                self.dof_body[d]
+            );
         }
         self.pairs.clear();
         self.pair_friction.clear();

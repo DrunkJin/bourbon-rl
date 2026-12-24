@@ -1,10 +1,10 @@
 //! Proximal policy optimization with threaded rollouts and data-parallel gradients.
 
-use crate::env::{End, Env};
+use crate::env::{advance_all, share_model, End, Env};
 use crate::nn::{Adam, Tape};
 use crate::policy::{self, Policy, TrainingState};
 use crate::rng::Rng;
-use physics::parallel;
+use physics::{parallel, Team, WIDTH};
 use std::io;
 use std::path::Path;
 use std::time::Instant;
@@ -474,10 +474,11 @@ impl Trainer {
     pub fn new(make: impl Fn() -> Box<dyn Env>, config: Config) -> Trainer {
         let env = make();
         let mut learner = Learner::new(env.obs_dim(), env.act_dim(), config);
-        let slots = (0..learner.config.envs)
+        let slots: Vec<Slot> = (0..learner.config.envs)
             .map(|_| {
                 let rng = Rng::new(learner.rng.u64());
                 let mut slot = Slot { env: make(), rng, ret: 0.0, len: 0 };
+                share_model(&mut *slot.env, &*env);
                 slot.env.set_adaptive(true);
                 slot.env.reset(&mut slot.rng);
                 slot
@@ -493,7 +494,8 @@ impl Trainer {
     pub fn iterate(&mut self) -> Stats {
         let t0 = Instant::now();
         let (policy, config) = (&self.learner.policy, &self.learner.config);
-        let chunk = self.slots.len().div_ceil(JOBS);
+        // Whole teams wherever possible.
+        let chunk = self.slots.len().div_ceil(JOBS).next_multiple_of(WIDTH);
         let jobs = self.slots.chunks_mut(chunk);
         let batches = parallel(jobs, config.threads, |slots| rollout(policy, config, slots));
         let mut b = Batch::default();
@@ -550,6 +552,7 @@ fn rollout(policy: &Policy, config: &Config, slots: &mut [Slot]) -> Batch {
     let (mut actor, mut critic, mut single) = (Tape::default(), Tape::default(), Tape::default());
     let mut obs = vec![0.0; n * no];
     let mut action = vec![0.0; na];
+    let mut team = Team::new(&slots[0].env.sim().model);
     for t in 0..=t_max {
         for (slot, row) in slots.iter().zip(obs.chunks_exact_mut(no)) {
             slot.env.observe(row);
@@ -569,7 +572,12 @@ fn rollout(policy: &Policy, config: &Config, slots: &mut [Slot]) -> Batch {
             let out = &actor.output()[i * nm..(i + 1) * nm];
             b.logp.push(policy.sample(out, &mut slot.rng, &mut action));
             b.act.extend_from_slice(&action);
-            let out = slot.env.step(&action, &mut slot.rng);
+            slot.env.act(&action);
+        }
+        let mut envs: Vec<&mut dyn Env> = slots.iter_mut().map(|s| &mut *s.env as &mut dyn Env).collect();
+        advance_all(&mut team, &mut envs);
+        for (i, slot) in slots.iter_mut().enumerate() {
+            let out = slot.env.finish(&mut slot.rng);
             slot.ret += out.reward;
             slot.len += 1;
             b.rewards.push(out.reward);

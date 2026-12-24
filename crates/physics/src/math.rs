@@ -60,9 +60,16 @@ impl V3 {
     /// Two unit vectors orthogonal to `self` (which must be unit length).
     #[inline]
     pub fn tangents(self) -> (V3, V3) {
-        let helper = if self.x.abs() < 0.57 { V3::X } else { V3::Y };
+        let helper = if self.leans_to_x() { V3::Y } else { V3::X };
         let a = self.cross(helper).unit_or(V3::X);
         (a, self.cross(a))
+    }
+    fn leans_to_x(self) -> bool {
+        self.x.abs() >= 0.57
+    }
+    /// Do the tangents turn smoothly between here and `o`, or do they jump?
+    pub fn has_tangents_like(self, o: V3) -> bool {
+        self.leans_to_x() == o.leans_to_x()
     }
 }
 impl<T: Real> V3<T> {

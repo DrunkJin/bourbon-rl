@@ -16,6 +16,9 @@ pub struct Arm {
     hand: usize,
     target: V3,
     last: [f64; 4],
+    /// Costs of the last actions.
+    effort: f64,
+    jerk: f64,
     steps: usize,
 }
 
@@ -52,7 +55,7 @@ impl Arm {
             m.actuator(j, Drive::Position { kp }, 60.0);
         }
         let sim = Sim::new(Arc::new(m.finalize()));
-        Arm { probe: sim.clone(), sim, hand: parent, target: V3::ZERO, last: [0.0; 4], steps: 0 }
+        Arm { probe: sim.clone(), sim, hand: parent, target: V3::ZERO, last: [0.0; 4], effort: 0.0, jerk: 0.0, steps: 0 }
     }
     fn tip(&self) -> V3 {
         self.sim.pose[self.hand].apply(TIP)
@@ -91,27 +94,25 @@ impl Env for Arm {
         self.last = [0.0; 4];
         self.sample_target(rng);
     }
-    fn step(&mut self, a: &[f32], _: &mut Rng) -> Outcome {
-        let mut effort = 0.0;
-        let mut jerk = 0.0;
+    fn act(&mut self, a: &[f32]) {
+        (self.effort, self.jerk) = (0.0, 0.0);
         for i in 0..4 {
             let u = (a[i] as f64).clamp(-1.0, 1.0);
-            effort += u * u;
-            jerk += (u - self.last[i]).powi(2);
+            self.effort += u * u;
+            self.jerk += (u - self.last[i]).powi(2);
             self.last[i] = u;
             // Actions move the joint setpoint by up to 3 rad/s, kept near the actual angle.
             let q = self.sim.q[i];
             let goal = (self.sim.ctrl[i] + 0.06 * u).clamp(q - 0.4, q + 0.4);
             self.sim.ctrl[i] = goal.clamp(LIMITS[i].0, LIMITS[i].1);
         }
-        for _ in 0..5 {
-            self.sim.step();
-        }
+    }
+    fn finish(&mut self, _: &mut Rng) -> Outcome {
         self.steps += 1;
         let d = (self.tip() - self.target).norm();
         let reward = 0.5 * (-d / 0.2).exp() + (-(d / 0.04).powi(2)).exp() - 0.3 * d
-            - 0.01 * effort
-            - 0.01 * jerk;
+            - 0.01 * self.effort
+            - 0.01 * self.jerk;
         let end = if self.steps >= 200 { End::TimeLimit } else { End::No };
         Outcome { reward: reward as f32, end }
     }
@@ -126,6 +127,12 @@ impl Env for Arm {
     }
     fn sim(&self) -> &Sim {
         &self.sim
+    }
+    fn sim_mut(&mut self) -> &mut Sim {
+        &mut self.sim
+    }
+    fn substeps(&self) -> usize {
+        5
     }
     fn control_dt(&self) -> f64 {
         0.02

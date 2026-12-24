@@ -257,8 +257,9 @@ fn capsule_box(a: &Pose, r: f64, half: f64, b: &Pose, h: V3, margin: f64, out: &
         gap
     };
     let ends = point(0.0, 0).min(point(1.0, 1));
-    // No use where an end is as close, or almost there and touches.
-    if (t > 0.02 && t < 0.98 || ends >= margin) && box_sdf(lp + (lq - lp) * t, h).0 - r < ends - 1e-9 {
+    // No use where an end is as close, or almost there and touches as well.
+    let gap = box_sdf(lp + (lq - lp) * t, h).0 - r;
+    if gap < ends - 1e-9 && (t > 0.02 && t < 0.98 || gap < ends - 1e-4) {
         point(t, 2);
     }
 }
@@ -300,8 +301,19 @@ fn deep_capsule_box(lp: V3, lq: V3, r: f64, t: f64, b: &Pose, h: V3, out: &mut V
         push(lp + (lq - lp) * t, gap, 3);
     } else {
         let extent = n.x.abs() * h.x + n.y.abs() * h.y + n.z.abs() * h.z;
-        push(lp, lp.dot(n) - extent - r, 0);
-        push(lq, lq.dot(n) - extent - r, 1);
+        // The face holds only the part above it, not what sticks out over its edges.
+        let (d, mut from, mut to) = (lq - lp, 0.0f64, 1.0f64);
+        for (p, d, h, n) in [(lp.x, d.x, h.x, n.x), (lp.y, d.y, h.y, n.y), (lp.z, d.z, h.z, n.z)] {
+            if n == 0.0 && d != 0.0 {
+                let (a, b) = ((-h - p) / d, (h - p) / d);
+                (from, to) = (from.max(a.min(b)), to.min(a.max(b)));
+            }
+        }
+        // Rounding may leave nothing where the capsule only just passes a corner.
+        let (from, to) = if from <= to { (from, to) } else { (t, t) };
+        let (p, q) = (lp + d * from, lp + d * to);
+        push(p, p.dot(n) - extent - r, 0);
+        push(q, q.dot(n) - extent - r, 1);
     }
 }
 
@@ -484,6 +496,21 @@ mod tests {
         // The nearest point lies in the first hundredth of the capsule, yet its end is far away.
         let hits = capsule_from(v3(-0.04, 1.009, 0.0), v3(3.96, 1.009, 0.0), 0.01, v3(0.01, 1.0, 1.0));
         assert!(hits.iter().any(|h| (h.gap + 0.001).abs() < 1e-9), "{} contacts", hits.len());
+    }
+
+    #[test]
+    fn a_capsule_end_that_only_comes_near_does_not_hide_the_contact() {
+        let hits = capsule_from(v3(-0.02, 1.009, 0.0), v3(1.98, 1.009, 0.0), 0.01, v3(0.01, 1.0, 1.0));
+        assert!(hits.iter().any(|h| (h.gap + 0.001).abs() < 1e-9), "{} contacts", hits.len());
+    }
+
+    #[test]
+    fn a_box_holds_a_long_bar_only_where_it_is() {
+        let hits = capsule_from(v3(-2.0, 0.0, 0.09), v3(2.0, 0.0, 0.09), 0.02, v3(0.1, 0.1, 0.1));
+        assert_eq!(hits.len(), 2);
+        for h in hits {
+            assert!((h.gap + 0.03).abs() < 1e-9 && (h.p.x.abs() - 0.1).abs() < 1e-9, "{:?}", h.p);
+        }
     }
 
     #[test]

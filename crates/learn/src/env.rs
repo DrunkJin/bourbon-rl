@@ -1,7 +1,8 @@
 //! Environment interface shared by training and viewing.
 
 use crate::rng::Rng;
-use physics::{Sim, V3};
+use physics::{Sim, Team, V3};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum End {
@@ -24,10 +25,31 @@ pub trait Env: Send {
     fn act_dim(&self) -> usize;
     fn reset(&mut self, rng: &mut Rng);
     /// Actions are unbounded policy outputs, nominally in [-1, 1].
-    fn step(&mut self, action: &[f32], rng: &mut Rng) -> Outcome;
+    fn step(&mut self, action: &[f32], rng: &mut Rng) -> Outcome {
+        self.act(action);
+        self.advance();
+        self.finish(rng)
+    }
+    /// The first part of `step`: take the actions.
+    fn act(&mut self, action: &[f32]);
+    /// The second part: move the bodies. `advance_all` does it for several environments at once.
+    fn advance(&mut self) {
+        for _ in 0..self.substeps() {
+            self.sim_mut().step();
+        }
+    }
+    /// The last part: judge what happened.
+    fn finish(&mut self, rng: &mut Rng) -> Outcome;
+    /// Physics steps in one `step`.
+    fn substeps(&self) -> usize;
+    /// Does `advance` do nothing but physics steps?
+    fn plain(&self) -> bool {
+        true
+    }
     /// Write exactly `obs_dim` values.
     fn observe(&self, obs: &mut [f32]);
     fn sim(&self) -> &Sim;
+    fn sim_mut(&mut self) -> &mut Sim;
     /// Seconds of simulated time per `step`.
     fn control_dt(&self) -> f64;
     /// Goal position to draw, if any.
@@ -45,6 +67,26 @@ pub trait Env: Send {
     fn set_level(&mut self, _level: usize) {}
     /// Task-specific quality measure of the current state, with its name.
     fn metric(&self) -> (&'static str, f64);
+}
+
+/// `Env::advance` for all of `envs`, several at a time if they are copies. Same results, sooner.
+pub fn advance_all(team: &mut Team, envs: &mut [&mut dyn Env]) {
+    let Some(first) = envs.first() else { return };
+    let (model, steps) = (first.sim().model.clone(), first.substeps());
+    if envs.iter().all(|e| e.plain() && e.substeps() == steps && Arc::ptr_eq(&e.sim().model, &model)) {
+        let mut sims: Vec<&mut Sim> = envs.iter_mut().map(|e| e.sim_mut()).collect();
+        team.step(&mut sims, steps, |_, _| {});
+    } else {
+        envs.iter_mut().for_each(|e| e.advance());
+    }
+}
+
+/// Let `env` use the model of `other` if it has an equal one, for `advance_all`.
+pub fn share_model(env: &mut dyn Env, other: &dyn Env) {
+    let model = &other.sim().model;
+    if *env.sim().model == **model {
+        env.sim_mut().model = model.clone();
+    }
 }
 
 /// Sequential writer for observation vectors.

@@ -73,6 +73,8 @@ pub struct Walker {
     terrain: Option<Arc<Terrain>>,
     command: V3,
     last: Vec<f64>,
+    /// How much the last actions differ from those before.
+    rate: f64,
     air_time: Vec<f64>,
     phase: f64,
     steps: usize,
@@ -101,6 +103,7 @@ impl Walker {
             terrain,
             command: V3::ZERO,
             last: vec![0.0; n],
+            rate: 0.0,
             air_time: vec![0.0; robot.feet.len()],
             phase: 0.0,
             steps: 0,
@@ -248,18 +251,17 @@ impl Env for Walker {
         self.sim.forward();
         self.sample_command(rng);
     }
-    fn step(&mut self, a: &[f32], rng: &mut Rng) -> Outcome {
+    fn act(&mut self, a: &[f32]) {
         let n = self.robot.stance.len();
-        let mut rate = 0.0;
+        self.rate = 0.0;
         for i in 0..n {
             let u = (a[i] as f64).clamp(-4.0, 4.0);
-            rate += (u - self.last[i]).powi(2);
+            self.rate += (u - self.last[i]).powi(2);
             self.last[i] = u;
             self.sim.ctrl[i] = self.robot.stance[i] + self.robot.action_scale * u;
         }
-        for _ in 0..5 {
-            self.sim.step();
-        }
+    }
+    fn finish(&mut self, rng: &mut Rng) -> Outcome {
         self.steps += 1;
         if let Some(g) = &self.robot.gait {
             self.phase = (self.phase + self.control_dt() / g.period).fract();
@@ -290,7 +292,7 @@ impl Env for Walker {
             - k.wobble * (w.x * w.x + w.y * w.y)
             - k.tilt * (up.x * up.x + up.y * up.y)
             - k.height * (height - self.robot.height).powi(2)
-            - k.rate * rate
+            - k.rate * self.rate
             - k.torque * torque
             - pose;
         let fell = up.z < 0.5
@@ -349,6 +351,12 @@ impl Env for Walker {
     }
     fn sim(&self) -> &Sim {
         &self.sim
+    }
+    fn sim_mut(&mut self) -> &mut Sim {
+        &mut self.sim
+    }
+    fn substeps(&self) -> usize {
+        5
     }
     fn control_dt(&self) -> f64 {
         5.0 * self.sim.model.dt

@@ -45,8 +45,8 @@ pub trait Real:
     /// quarter turns.
     fn turn_back(turns: Self, sin: Self, cos: Self) -> (Self, Self);
 
-    /// Sine and cosine, wrong by one unit in the last place at most, or little more. The same bits
-    /// on every system, unlike those of system libraries.
+    /// Sine and cosine, wrong by one unit in the last place at most, or little more. Up to 1e5
+    /// it does not depend on system libraries.
     #[inline(always)]
     fn sin_cos(self) -> (Self, Self) {
         const LARGE: f64 = 1e5;
@@ -166,7 +166,16 @@ mod pair {
     macro_rules! two {
         ($($name:ident $op:ident)*) => { $(#[inline(always)] pub fn $name(a: Pair, b: Pair) -> Pair { unsafe { $op(a, b) } })* };
     }
-    two! { add vaddq_f64 sub vsubq_f64 mul vmulq_f64 div vdivq_f64 min vminq_f64 max vmaxq_f64 }
+    two! { add vaddq_f64 sub vsubq_f64 mul vmulq_f64 div vdivq_f64 }
+    /// `b` unless `a` is smaller, as on x86. Other minimum functions differ for zeros with a sign.
+    #[inline(always)]
+    pub fn min(a: Pair, b: Pair) -> Pair {
+        unsafe { vbslq_f64(vcltq_f64(a, b), a, b) }
+    }
+    #[inline(always)]
+    pub fn max(a: Pair, b: Pair) -> Pair {
+        unsafe { vbslq_f64(vcgtq_f64(a, b), a, b) }
+    }
     #[inline(always)]
     pub fn neg(a: Pair) -> Pair {
         unsafe { vnegq_f64(a) }
@@ -271,7 +280,7 @@ mod pair {
             [f(a[0], b[0]), f(a[1], b[1])]
         })* };
     }
-    two! { add |a, b| a + b; sub |a, b| a - b; mul |a, b| a * b; div |a, b| a / b; min f64::min; max f64::max; }
+    two! { add |a, b| a + b; sub |a, b| a - b; mul |a, b| a * b; div |a, b| a / b; min |a, b| if a < b { a } else { b }; max |a, b| if a > b { a } else { b }; }
     #[inline(always)]
     pub fn neg(a: Pair) -> Pair {
         [-a[0], -a[1]]
@@ -408,7 +417,7 @@ impl Real for Lanes {
     }
     #[inline(always)]
     fn clamp(self, low: Lanes, high: Lanes) -> Lanes {
-        self.zip(low, pair::max).zip(high, pair::min)
+        high.zip(low.zip(self, pair::max), pair::min)
     }
     #[inline(always)]
     fn above(self, other: Lanes) -> u32 {
@@ -424,6 +433,19 @@ impl Real for Lanes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_lanes_clamp_like_one_number() {
+        let x = [0.0, -0.0, 1.0, -1.0, 5.0, -5.0, f64::NAN, f64::INFINITY];
+        for (low, high) in [(-1.0, 1.0), (-0.0, 0.0), (0.0, 0.0), (-2.0, -1.0)] {
+            for four in x.chunks(4) {
+                let lanes = Lanes::from_lanes(|i| four[i]).clamp(Lanes::of(low), Lanes::of(high));
+                for (i, x) in four.iter().enumerate() {
+                    assert_eq!(lanes.lane(i).to_bits(), x.clamp(low, high).to_bits(), "{x} in {low}..{high}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn sine_and_cosine_are_exact_and_the_same_in_all_lanes() {

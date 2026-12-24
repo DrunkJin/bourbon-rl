@@ -6,7 +6,7 @@ use crate::hull::{Hull, MAX_CORNERS};
 use crate::math::*;
 use crate::model::Shape;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Terrain {
     pub nx: usize,
     pub ny: usize,

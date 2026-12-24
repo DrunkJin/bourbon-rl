@@ -27,7 +27,9 @@ Newton steps gain too: `M + Jᵀ K J` becomes `I + Yᵀ K Y`, and the mass matri
 
 ## 2. The distance between a capsule and a box in six looks
 
-**Own.** (Exact line search between the kinks of a piecewise quadratic function is a common tool.)
+**Known.** We derived it ourselves, but the Open Dynamics Engine has long found the nearest points
+of a line and a box in the same way (`dClosestLineBoxPoints`). It walks from kink to kink; we close
+in on the zero from both sides, and take the middle where a whole stretch is equally near.
 
 Along the axis of the capsule, `p + t d`, half the squared distance to the box is
 `F(t) = ½ Σ eᵢ(t)²`, where `eᵢ` is how far coordinate `i` lies outside. Then
@@ -66,8 +68,9 @@ does not change costs three subtractions. In the end `w` follows from the sum of
 
 ## 6. Leap when the contacts have made up their minds
 
-**The parts are known, the rule when to use them is our own.** Newton's method on contact
-conditions goes back to Alart and Curnier (1991); mixing it with sweeps is common too.
+**The idea is known, the rules when to leap and when to go back are our own.** Newton's method on
+contact conditions goes back to Alart and Curnier (1991). Sweeps that find the active contacts,
+followed by a direct solve for those, are the subspace minimization of Silcowitz et al. (2010).
 
 Sweeps find out quickly *what* each contact does (open, stick, or slide) and slowly *how hard* it
 pushes. Newton steps are the reverse: exact if the states are right, wild if they are not. So:
@@ -97,7 +100,7 @@ wildest way, the leap ends at another one than sweeps alone.
 Each tangent used to take its own step size `1/Aᵢᵢ` before the pair was cut to the friction cone. At
 the fixed point of such a projection, friction points against `(u₁/A₁₁, u₂/A₂₂)`, not against the
 velocity, so it depended on where the tangents happened to point. With one size for both, the
-smaller of the two, the direction is right.
+one for the tangent that gives way most, the direction is right.
 
 ## 8. Large piles: hard springs, then the best mix with what was there
 
@@ -115,7 +118,8 @@ impulses minimize is a parabola in `s`,
 
     E(s) = E(0) + s (w·Δw - Δλ·target) + ½ s² |Δw|²
 
-so the best `s` is one division. The step can then never make the energy worse. Ten boxes on each
+so the best `s` is one division. The step can then never make this energy worse. The energy leaves
+out that friction grows with the normal impulse, so sweeps still have the last word. Ten boxes on each
 other: 3.4 times faster than in 0.1.4, with an error of 1e-9 instead of 1e-3 m/s.
 
 What did not work: these steps for a heap of twenty bodies whose contacts change all the time. They
@@ -123,7 +127,8 @@ now have a budget of sweeps, and rest for up to 32 time steps when they do not h
 
 ## 9. Four worlds at a time, with the same bits
 
-**Our own arrangement of known parts.**
+**Our own arrangement of known parts.** The Rust library Simba and the Tiny Differentiable Simulator
+also write code once for single numbers and for several.
 
 The part of a step that goes the same way in each world (poses, masses, their factors) is written
 once, for a type of number that is either one or four of them. Every operation on it is rounded as

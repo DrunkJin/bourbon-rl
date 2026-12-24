@@ -258,6 +258,41 @@ impl<T: Real> Tree<T> {
         }
     }
 
+    /// A coordinate whose motion others can undo in every pose, or that moves no inertia, so that the
+    /// mass matrix has no inverse.
+    pub(crate) fn idle_coordinate(model: &Model) -> Option<usize> {
+        let mut found = None;
+        // Joints may line up in one pose and not in others.
+        for pose in 0..3 {
+            let mut t = Tree::<f64>::new(model);
+            for j in &model.joints {
+                if j.kind == JointKind::Free {
+                    t.q[j.qadr + 3] = 1.0;
+                }
+            }
+            for (b, body) in model.bodies.iter().enumerate() {
+                t.local[b] = body.local;
+            }
+            let turn: Vec<f64> = (0..model.nv).map(|d| pose as f64 * (0.3 + 0.17 * (d % 7) as f64)).collect();
+            Tree::advance(&mut t.q, &turn, model, 1.0);
+            t.forward(model, None);
+            t.compute_mass(model);
+            for j in &model.joints {
+                for d in j.vadr..j.vadr + j.nv() {
+                    t.mass[model.row_at[d + 1] - 1] += model.dt * (j.damping + model.dt * j.stiffness);
+                }
+            }
+            let whole: Vec<f64> = (0..model.nv).map(|d| t.mass[model.row_at[d + 1] - 1]).collect();
+            t.factor(model);
+            found = (0..model.nv).find(|&d| {
+                let left = t.mass[model.row_at[d + 1] - 1];
+                !(left > 1e-13 * whole[d] && t.inv_diag[d].is_finite())
+            });
+            found?;
+        }
+        found
+    }
+
     /// Solve M x = f with the factored mass matrix, in place.
     pub(crate) fn solve(&self, model: &Model, x: &mut [T]) {
         for d in (0..x.len()).rev() {

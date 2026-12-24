@@ -1,6 +1,6 @@
 //! Many environments or simulations stepped together over flat arrays.
 
-use learn::env::{End, Env};
+use learn::env::{advance_all, share_model, End, Env};
 use learn::ppo::JOBS;
 use learn::rng::Rng;
 use crate::gpu::{Engine, GpuBatch};
@@ -17,6 +17,8 @@ struct Slot {
 /// Built-in task environments that reset themselves when an episode ends.
 pub struct EnvBatch {
     slots: Vec<Slot>,
+    /// Work space of each job in `step`.
+    teams: Vec<Team>,
     pub obs_dim: usize,
     pub act_dim: usize,
     /// Camera distance that suits the task (m).
@@ -42,11 +44,16 @@ impl EnvBatch {
         let probe = crate::run::make(task)?;
         let mut seeds = Rng::new(seed);
         let slots = (0..n)
-            .map(|_| Slot { env: learn::envs::make(task).unwrap(), rng: Rng::new(seeds.u64()) })
+            .map(|_| {
+                let mut env = learn::envs::make(task).unwrap();
+                share_model(&mut *env, &*probe);
+                Slot { env, rng: Rng::new(seeds.u64()) }
+            })
             .collect();
         let (obs_dim, act_dim) = (probe.obs_dim(), probe.act_dim());
         let distance = crate::run::view(task).distance;
-        Ok(EnvBatch { slots, distance, obs_dim, act_dim, threads: threads_or_all(threads) })
+        let teams = vec![Team::new(&probe.sim().model); n.min(JOBS)];
+        Ok(EnvBatch { teams, slots, distance, obs_dim, act_dim, threads: threads_or_all(threads) })
     }
     pub fn len(&self) -> usize {
         self.slots.len()
@@ -73,17 +80,25 @@ impl EnvBatch {
         });
     }
     pub fn step(&mut self, actions: &[f32], out: StepOut) {
-        let (rows, no, na) = (self.slots.len().div_ceil(JOBS), self.obs_dim, self.act_dim);
+        // Whole teams wherever possible.
+        let rows = self.slots.len().div_ceil(JOBS).next_multiple_of(WIDTH);
+        let (no, na) = (self.obs_dim, self.act_dim);
         let jobs = self
             .slots
             .chunks_mut(rows)
+            .zip(&mut self.teams)
             .zip(actions.chunks(rows * na))
             .zip(out.obs.chunks_mut(rows * no).zip(out.final_obs.chunks_mut(rows * no)))
             .zip(out.reward.chunks_mut(rows))
             .zip(out.terminated.chunks_mut(rows).zip(out.truncated.chunks_mut(rows)));
-        parallel(jobs, self.threads, |((((slots, act), (obs, last)), reward), (term, trunc))| {
+        parallel(jobs, self.threads, |(((((slots, team), act), (obs, last)), reward), (term, trunc))| {
+            for (s, act) in slots.iter_mut().zip(act.chunks(na)) {
+                s.env.act(act);
+            }
+            let mut envs: Vec<&mut dyn Env> = slots.iter_mut().map(|s| &mut *s.env as &mut dyn Env).collect();
+            advance_all(team, &mut envs);
             for (i, s) in slots.iter_mut().enumerate() {
-                let r = s.env.step(&act[i * na..(i + 1) * na], &mut s.rng);
+                let r = s.env.finish(&mut s.rng);
                 reward[i] = r.reward;
                 term[i] = (r.end == End::Failed) as u8;
                 trunc[i] = (r.end == End::TimeLimit) as u8;

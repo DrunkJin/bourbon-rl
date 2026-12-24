@@ -140,7 +140,9 @@ fn capsule_box(a: vec3f, da: vec3f, r: f32, bp: vec3f, bq: vec4f, h: vec3f) {
     }
     point_box(p, r, bp, bq, h, 0u);
     point_box(q, r, bp, bq, h, 1u);
-    if t > 0.02 && t < 0.98 { point_box(mix(p, q, t), r, bp, bq, h, 2u); }
+    // No use almost at an end that touches as well.
+    let ends = min(box_sdf(lp, h).w, box_sdf(lq, h).w);
+    if (t > 0.02 && t < 0.98) || box_sdf(mix(lp, lq, t), h).w < ends - 1e-4 { point_box(mix(p, q, t), r, bp, bq, h, 2u); }
 }
 fn axis_of(i: u32) -> vec3f { return select(vec3f(), vec3f(1.0), vec3u(i) == vec3u(0u, 1u, 2u)); }
 fn deep_capsule_box(lp: vec3f, lq: vec3f, r: f32, t: f32, bp: vec3f, bq: vec4f, h: vec3f) {
@@ -165,9 +167,20 @@ fn deep_capsule_box(lp: vec3f, lq: vec3f, r: f32, t: f32, bp: vec3f, bq: vec4f, 
         return;
     }
     let extent = dot(abs(n), h) + r;
-    let ga = dot(lp, n) - extent; let gb = dot(lq, n) - extent;
-    hit(bp + rot(bq, lp) + normal * (r + 0.5 * ga), normal, ga, 0u);
-    hit(bp + rot(bq, lq) + normal * (r + 0.5 * gb), normal, gb, 1u);
+    // The face holds only the part above it, not what sticks out over its edges.
+    let d = lq - lp;
+    var from_ = 0.0; var to_ = 1.0;
+    for (var i = 0u; i < 3u; i++) {
+        if n[i] == 0.0 && d[i] != 0.0 {
+            let u = (-h[i] - lp[i]) / d[i]; let v = (h[i] - lp[i]) / d[i];
+            from_ = max(from_, min(u, v)); to_ = min(to_, max(u, v));
+        }
+    }
+    if from_ > to_ { from_ = t; to_ = t; }
+    let a = lp + d * from_; let b = lp + d * to_;
+    let ga = dot(a, n) - extent; let gb = dot(b, n) - extent;
+    hit(bp + rot(bq, a) + normal * (r + 0.5 * ga), normal, ga, 0u);
+    hit(bp + rot(bq, b) + normal * (r + 0.5 * gb), normal, gb, 1u);
 }
 
 var<private> poly: array<vec4f, 12>;
@@ -378,8 +391,10 @@ fn solve_contacts() {
             var t = old.yz + (e.yz - cross_nt[c] * (normal - old.x)) * inv[c].yz;
             let most = friction * normal;
             if length(t) > most {
-                // It slides: friction acts against the velocity, so both tangents need one scale.
-                t = old.yz + (e.yz - cross_nt[c] * (normal - old.x)) * min(inv[c].y, inv[c].z);
+                // It slides: friction acts against the velocity, so both tangents need one scale. The
+                // smaller, unless that is 0 because nothing moves along one of them.
+                let slide = select(max(inv[c].y, inv[c].z), min(inv[c].y, inv[c].z), min(inv[c].y, inv[c].z) > 0.0);
+                t = old.yz + (e.yz - cross_nt[c] * (normal - old.x)) * slide;
                 let size = length(t);
                 if size > most { t *= most / size; }
             }
