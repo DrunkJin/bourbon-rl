@@ -34,7 +34,7 @@ fn after(mut s: Sim, seconds: f64) -> Vec<f64> {
     for _ in 0..(seconds / s.model.dt).round() as usize {
         s.step();
     }
-    s.q
+    s.q.clone()
 }
 
 fn worst(a: &[f64], b: &[f64]) -> f64 {

@@ -94,6 +94,7 @@ pub struct Sim {
     speeds: Vec<f64>,
     influence: Vec<f64>,
     dense_touch: Vec<[f64; 4]>,
+    jump: Jump,
     newton: Newton,
     /// `q` and `v` of the last `forward`, and whether anything else changed since.
     seen: (Vec<f64>, Vec<f64>),
@@ -150,13 +151,25 @@ impl Touch {
         let mut t2 = self.lambda[2] + (self.target[2] - speed[2] - self.cross[1] * dn) * self.inv_diag[2];
         let (square, max) = (t1 * t1 + t2 * t2, self.friction * normal);
         if square > max * max {
-            let s = max / square.sqrt();
+            // It slides. Friction then acts against the velocity, so both tangents need the same
+            // scale: with their own, the direction would depend on where the tangents point.
+            let k = self.inv_diag[1].min(self.inv_diag[2]);
+            t1 = self.lambda[1] + (self.target[1] - speed[1] - self.cross[0] * dn) * k;
+            t2 = self.lambda[2] + (self.target[2] - speed[2] - self.cross[1] * dn) * k;
+            let square = t1 * t1 + t2 * t2;
+            let s = if square > max * max { max / square.sqrt() } else { 1.0 };
             t1 *= s;
             t2 *= s;
         }
         self.step = [dn, t1 - self.lambda[1], t2 - self.lambda[2], 0.0];
         self.lambda = [normal, t1, t2, 0.0];
         self.step
+    }
+    /// Is the friction of this pushing contact at its limit?
+    #[inline(always)]
+    fn slides(&self) -> bool {
+        let (size, max) = (self.lambda[1].powi(2) + self.lambda[2].powi(2), self.friction * self.lambda[0]);
+        size >= max * max * (1.0 - 1e-9)
     }
     /// Add the energy that the change `d` of the impulses moved, and note the largest change of a
     /// speed (m/s).
@@ -199,6 +212,36 @@ impl Touch {
             let w = &mut w[i as usize];
             *w = madd(p[0], d[0], madd(p[1], d[1], madd(p[2], d[2], *w)));
         }
+    }
+}
+
+/// Work space of `jump`.
+#[derive(Clone, Default)]
+struct Jump {
+    /// The unknown impulses, by number of their constraint.
+    rows: Vec<usize>,
+    /// Linear equations for their changes: coefficients, right side.
+    a: Vec<f64>,
+    step: Vec<f64>,
+    /// Impulses of contacts and limits, and speeds, before the last jump.
+    old: (Vec<[f64; 4]>, Vec<f64>, Vec<f64>),
+}
+
+impl Jump {
+    fn save(&mut self, touches: &[Touch], limits: &[Row], speeds: &[f64]) {
+        let (a, b, c) = &mut self.old;
+        a.clear();
+        a.extend(touches.iter().map(|t| t.lambda));
+        b.clear();
+        b.extend(limits.iter().map(|r| r.lambda));
+        c.clear();
+        c.extend_from_slice(speeds);
+    }
+    fn restore(&self, touches: &mut [Touch], limits: &mut [Row], speeds: &mut [f64]) {
+        let (a, b, c) = &self.old;
+        touches.iter_mut().zip(a).for_each(|(t, a)| t.lambda = *a);
+        limits.iter_mut().zip(b).for_each(|(r, b)| r.lambda = *b);
+        speeds.copy_from_slice(c);
     }
 }
 
@@ -274,6 +317,7 @@ impl Sim {
             speeds: vec![],
             influence: vec![],
             dense_touch: vec![],
+            jump: Jump::default(),
             newton: Newton::default(),
             seen: (vec![], vec![]),
             stale: true,
@@ -861,11 +905,26 @@ impl Sim {
         let mut last_newton = f64::INFINITY;
         let mut helped = false;
         let mut stuck = 0;
+        let mut states = !0;
+        // Error before the last jump, until the next sweep judges it.
+        let mut jumped = None;
         // Number of sweeps at which the next Newton step comes.
-        let mut due = if self.newton.useful && self.newton.rest == 0 { SWEEPS } else { usize::MAX };
+        let mut due = if !by_influence && self.newton.useful && self.newton.rest == 0 { SWEEPS } else { usize::MAX };
         self.newton.rest = self.newton.rest.saturating_sub(1);
         for k in 0..model.solver_iterations {
             let (energy, change) = if by_influence { self.sweep_influence() } else { self.sweep() };
+            if let Some(before) = jumped.take() {
+                // A jump supposed that no contact changes its state. Where that is far off, it may
+                // land anywhere: go back unless the error fell.
+                if change > tolerance && !(energy < before) {
+                    self.jump.restore(&mut self.touches, &mut self.limits, &mut self.w);
+                    if k + 1 == model.solver_iterations {
+                        break;
+                    }
+                    self.start_w.copy_from_slice(&self.w);
+                    continue;
+                }
+            }
             // Nothing will come of constraints that contradict each other, like a body stuck in a gap
             // that is too small: each sweep pushes as hard as the one before.
             stuck = if (energy - last_energy).abs() < 1e-9 * energy { stuck + 1 } else { 0 };
@@ -875,6 +934,25 @@ impl Sim {
                     self.newton.failed = 0;
                 }
                 break;
+            }
+            if by_influence && energy < 0.3 * last_newton {
+                // Newton steps, once two sweeps in a row leave all contacts in the same state.
+                let now = self.states();
+                if now == states {
+                    last_newton = energy;
+                    states = !0;
+                    self.jump.save(&self.touches, &self.limits, &self.w);
+                    if self.jump() {
+                        jumped = Some(energy);
+                        last_energy = f64::INFINITY;
+                        self.touches.iter_mut().for_each(|t| t.search = [0.0; 4]);
+                        self.limits.iter_mut().for_each(|r| r.search = 0.0);
+                        self.search_w.fill(0.0);
+                        self.start_w.copy_from_slice(&self.w);
+                        continue;
+                    }
+                }
+                states = now;
             }
             if k + 1 >= due {
                 // Worth its price only while each step takes most of the error away. Otherwise the
@@ -1076,7 +1154,7 @@ impl Sim {
     fn count_influence(&mut self) -> bool {
         let first = self.limits.len();
         let size = (first + 3 * self.touches.len()).next_multiple_of(4);
-        if self.newton.useful || size > MOST_INFLUENCE {
+        if size > MOST_INFLUENCE {
             return false;
         }
         self.speeds.clear();
@@ -1143,6 +1221,116 @@ impl Sim {
             for &d in &dofs[range] {
                 own[d as usize] = [0.0; 4];
             }
+        }
+        true
+    }
+
+    /// What each constraint does, two bits for each: nothing, hold, or slide.
+    fn states(&self) -> u128 {
+        let limits = self.limits.iter().map(|r| r.holds() as u128);
+        let touches = self.touches.iter().map(|t| {
+            if t.lambda[0] <= 0.0 {
+                0
+            } else if t.slides() {
+                2
+            } else {
+                1
+            }
+        });
+        limits.chain(touches).fold(0, |all, x| all << 2 | x)
+    }
+
+    /// Newton step on impulses, for a problem that `count_influence` has prepared: solve for all
+    /// of them together, supposing that each constraint goes on doing what it does. Constraints that
+    /// hold end at their target speed. Sliding contacts keep the friction of their cone, against the
+    /// new velocity. Returns false if there is no solution.
+    fn jump(&mut self) -> bool {
+        let speeds = &mut self.w[..];
+        let (size, first) = (speeds.len(), self.limits.len());
+        let influence = &self.influence;
+        let Jump { rows, a, step, .. } = &mut self.jump;
+        rows.clear();
+        rows.extend(self.limits.iter().enumerate().filter(|(_, r)| r.holds()).map(|(i, _)| i));
+        let holding = rows.len();
+        for (i, t) in self.touches.iter().enumerate() {
+            if t.lambda[0] > 0.0 {
+                let at = first + 3 * i;
+                rows.extend([at, at + 1, at + 2]);
+            }
+        }
+        let n = rows.len();
+        if n == 0 {
+            return false;
+        }
+        a.clear();
+        a.resize(n * n, 0.0);
+        step.clear();
+        for (i, &r) in rows.iter().enumerate() {
+            let from = &influence[r * size..(r + 1) * size];
+            for (a, &c) in a[i * n..(i + 1) * n].iter_mut().zip(rows.iter()) {
+                *a = from[c];
+            }
+            // Contacts can share a load in many ways. A trace of softness picks the nearest one. It
+            // slows the approach to the solution a little, but does not move the solution.
+            a[i * n + i] *= 1.0 + 1e-7;
+            step.push(match r.checked_sub(first) {
+                None => self.limits[r].target,
+                Some(k) => self.touches[k / 3].target[k % 3],
+            } - speeds[r]);
+        }
+        for i in (holding..n).step_by(3) {
+            let t = &self.touches[(rows[i] - first) / 3];
+            if !t.slides() {
+                continue;
+            }
+            // Friction is `max` times the direction of z = lambda + k (target - speed).
+            let k = t.inv_diag[1].min(t.inv_diag[2]);
+            let z = [t.lambda[1] + k * step[i + 1], t.lambda[2] + k * step[i + 2]];
+            let len = (z[0] * z[0] + z[1] * z[1]).sqrt();
+            let (x, y) = (z[0] / len, z[1] / len);
+            let max = t.friction * t.lambda[0];
+            // Turning z turns the friction by this much. Written for the change of the impulses.
+            let turn = (max / len).min(1.0);
+            let (xx, xy, yy) = (turn * y * y, -turn * x * y, turn * x * x);
+            let (b, c) = a[(i + 1) * n..(i + 3) * n].split_at_mut(n);
+            for (b, c) in b.iter_mut().zip(c) {
+                (*b, *c) = (k * (xx * *b + xy * *c), k * (xy * *b + yy * *c));
+            }
+            b[i + 1] += 1.0 - xx;
+            b[i + 2] -= xy;
+            b[i] -= t.friction * x;
+            let c = &mut a[(i + 2) * n..(i + 3) * n];
+            c[i + 1] -= xy;
+            c[i + 2] += 1.0 - yy;
+            c[i] -= t.friction * y;
+            step[i + 1] = max * x - t.lambda[1];
+            step[i + 2] = max * y - t.lambda[2];
+        }
+        if !eliminate(a, step) {
+            return false;
+        }
+        let mut change = |r: usize, d: f64| {
+            if d != 0.0 {
+                axpy(d, &influence[r * size..(r + 1) * size], speeds);
+            }
+        };
+        for (&r, d) in rows.iter().zip(&*step).take(holding) {
+            let row = &mut self.limits[r];
+            let new = row.clip(row.lambda + d);
+            change(r, new - row.lambda);
+            row.lambda = new;
+        }
+        for (r, d) in rows[holding..].chunks_exact(3).zip(step[holding..].chunks_exact(3)) {
+            let t = &mut self.touches[(r[0] - first) / 3];
+            let normal = (t.lambda[0] + d[0]).max(0.0);
+            let (t1, t2) = (t.lambda[1] + d[1], t.lambda[2] + d[2]);
+            let (len, max) = ((t1 * t1 + t2 * t2).sqrt(), t.friction * normal);
+            let s = if len > max { max / len } else { 1.0 };
+            let new = [normal, t1 * s, t2 * s, 0.0];
+            for k in 0..3 {
+                change(r[k], new[k] - t.lambda[k]);
+            }
+            t.lambda = new;
         }
         true
     }
@@ -1439,6 +1627,43 @@ impl Row {
     }
 }
 
+/// Solve A x = b in place, with A by rows. Returns false if A is singular.
+fn eliminate(a: &mut [f64], b: &mut [f64]) -> bool {
+    let n = b.len();
+    for i in 0..n {
+        let mut best = i;
+        for r in i + 1..n {
+            if a[r * n + i].abs() > a[best * n + i].abs() {
+                best = r;
+            }
+        }
+        // Not only small, but also infinite or not a number.
+        if !(a[best * n + i].abs() > 1e-14 && a[best * n + i].is_finite()) {
+            return false;
+        }
+        let (above, below) = a.split_at_mut((i + 1) * n);
+        let row = &mut above[i * n..];
+        if best > i {
+            row[i..].swap_with_slice(&mut below[(best - i - 1) * n + i..][..n - i]);
+            b.swap(i, best);
+        }
+        let inv = 1.0 / row[i];
+        row[i] = inv;
+        for (r, other) in below.chunks_exact_mut(n).enumerate() {
+            let f = other[i] * inv;
+            if f != 0.0 {
+                axpy(-f, &row[i + 1..], &mut other[i + 1..]);
+                b[i + 1 + r] -= f * b[i];
+            }
+        }
+    }
+    for i in (0..n).rev() {
+        let row = &a[i * n..(i + 1) * n];
+        b[i] = (b[i] - dot(&row[i + 1..], &b[i + 1..])) * row[i];
+    }
+    true
+}
+
 /// `dot` for longer vectors: four sums side by side.
 #[inline(always)]
 fn wide_dot(a: &[f64], b: &[f64]) -> f64 {
@@ -1460,7 +1685,7 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 #[inline]
 fn axpy(s: f64, x: &[f64], y: &mut [f64]) {
     for (y, x) in y.iter_mut().zip(x) {
-        *y += s * x;
+        *y = madd(s, *x, *y);
     }
 }
 

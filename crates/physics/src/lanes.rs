@@ -320,7 +320,7 @@ impl Default for Lanes {
 impl PartialEq for Lanes {
     #[inline(always)]
     fn eq(&self, o: &Lanes) -> bool {
-        self.above(*o) | o.above(*self) == 0
+        self.array() == o.array()
     }
 }
 impl Add for Lanes {

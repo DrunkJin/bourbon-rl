@@ -166,6 +166,19 @@ fn nearest_to_box(p: V3, q: V3, h: V3) -> Option<f64> {
         v3(x.x - x.x.clamp(-h.x, h.x), x.y - x.y.clamp(-h.y, h.y), x.z - x.z.clamp(-h.z, h.z))
     };
     let slope = |t: f64| outside(t).dot(d);
+    // Between entering and leaving all three pairs of sides it is inside.
+    let (mut into, mut out) = (0.0f64, 1.0f64);
+    for (p, d, h) in [(p.x, d.x, h.x), (p.y, d.y, h.y), (p.z, d.z, h.z)] {
+        if d != 0.0 {
+            let (a, b) = ((-h - p) / d, (h - p) / d);
+            (into, out) = (into.max(a.min(b)), out.min(a.max(b)));
+        } else if p.abs() > h {
+            out = -1.0;
+        }
+    }
+    if into <= out {
+        return None;
+    }
     let tiny = 1e-12 * d.dot(d);
     let (first, last) = (slope(0.0), slope(1.0));
     let t = if first > tiny {
@@ -244,8 +257,8 @@ fn capsule_box(a: &Pose, r: f64, half: f64, b: &Pose, h: V3, margin: f64, out: &
         gap
     };
     let ends = point(0.0, 0).min(point(1.0, 1));
-    // No use where an end is as close.
-    if t > 0.02 && t < 0.98 && box_sdf(lp + (lq - lp) * t, h).0 - r < ends - 1e-9 {
+    // No use where an end is as close, or almost there and touches.
+    if (t > 0.02 && t < 0.98 || ends >= margin) && box_sdf(lp + (lq - lp) * t, h).0 - r < ends - 1e-9 {
         point(t, 2);
     }
 }
