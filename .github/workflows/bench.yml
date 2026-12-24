@@ -1,0 +1,40 @@
+name: bench
+on:
+  push:
+    branches: [bench-x86]
+permissions:
+  contents: read
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: pip install numpy mujoco
+      - run: |
+          grep -m1 "model name" /proc/cpuinfo; nproc
+          b() { cargo build --release -p bourbon-core --target-dir "$2" 2>&1 | tail -1; mkdir -p libs/$1; cp $2/release/libbourbon_core.so libs/$1/; ls -l libs/$1; }
+          b sse2 target/a
+          export RUSTFLAGS="-C target-cpu=x86-64-v3"
+          b v3-8 target/b
+          sed -i 's/^const REGISTERS: usize = 2;/const REGISTERS: usize = 1;/' crates/physics/src/lanes.rs && grep -n "^const REGISTERS" crates/physics/src/lanes.rs
+          b v3-4 target/b
+          git checkout crates; unset RUSTFLAGS
+          git checkout -q f0a63ea -- crates Cargo.toml && b old target/c; git checkout -q HEAD -- crates Cargo.toml
+      - run: |
+          cat > one.py <<'PY'
+          import sys; sys.path.insert(0, "benchmarks")
+          import speed
+          for name, scene in speed.scenes().items():
+              run = speed.theirs if sys.argv[1] == "mujoco" else speed.ours
+              steps = max(50, min(2000, int(run(scene, 1, 50) / speed.COPIES) // speed.HOLD * speed.HOLD))
+              print(f"{name:34}{max(run(scene, 1, steps) for _ in range(5)):12,.0f}", flush=True)
+          PY
+          for r in 1 2; do for l in old sse2 v3-4 v3-8 mujoco; do echo "== $l"; PYTHONPATH=python BOURBON_LIBRARY=$PWD/libs/$( [ $l = mujoco ] && echo sse2 || echo $l)/libbourbon_core.so python one.py $l; done; done
