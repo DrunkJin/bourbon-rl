@@ -24,6 +24,8 @@ video encoder are written from scratch in Rust. It needs no GPU, and can use one
 
 [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DrunkJin/bourbon-rl/blob/main/examples/colab.ipynb) Train your first policy in the browser, with nothing to install.
 
+[![Open in Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://www.kaggle.com/code/cocoyachi/bourbon-rl-build-train-and-test-a-simulator) A longer tour: a game, a robot that learns to run, tests against MuJoCo, and an NVIDIA GPU.
+
 ## Install
 
 For Windows (x86-64), Linux (x86-64 and ARM), and Macs with Apple chips, with Python 3.9 or newer:
@@ -217,7 +219,8 @@ Physics steps per second on an Apple M1, 256 copies of each scene, 4 ms time ste
 | Start of Python to first step, without Python and numpy | 0.02 s | 0.06 s |
 
 MuJoCo is still faster on piles of touching objects: about 1.3 times for the tower of five, and
-twice for a tower of ten. Measure it yourself: `PYTHONPATH=python python benchmarks/speed.py --mujoco`.
+twice for a tower of ten. It is also faster, about 3 times for the robot of
+[hound.py](examples/hound.py), when parts of one robot can collide with each other. Measure it yourself: `PYTHONPATH=python python benchmarks/speed.py --mujoco`.
 
 ### On the graphics chip
 
@@ -242,7 +245,14 @@ Physics steps per second on the same M1, 16,384 copies:
 | Four-legged robot on the ground | 638,000 | **1,437,000** | 2.3x |
 | Tower of five loose boxes | 588,000 | **928,000** | 1.6x |
 
-Seconds per training iteration of a four-legged robot (24 steps per environment, 128 x 128 network):
+On a Kaggle machine with an NVIDIA Tesla T4, the robot of [hound.py](examples/hound.py) holding its start pose:
+
+| Copies | 4 CPU threads | T4 (CUDA) | |
+|---|---|---|---|
+| 1,024 | 84,000 | **1,587,000** | 19x |
+| 16,384 | 83,000 | **3,627,000** | 44x |
+
+Seconds per training iteration of a four-legged robot on the M1 (24 steps per environment, 128 x 128 network):
 
 | Environments | All on the CPU | Only learning on the GPU | All on the GPU |
 |---|---|---|---|
@@ -257,10 +267,10 @@ Seconds per training iteration of a four-legged robot (24 steps per environment,
   still move a policy by some percent: PPO cuts off samples at a sharp edge, and one may fall on the other side.
 - It runs `@bourbon.task` classes with everything they can do, except `integrator="rk4"`. Built-in tasks
   run on the CPU.
-- **Tested on an Apple M1 only.** The CUDA kernels pass the same tests when compiled for the CPU, but have
-  not run on an NVIDIA chip yet. Vulkan and Direct3D 12 pass the same tests on drivers that imitate a chip on the
-  processor, but have not run on a real one. There is no comparison with
-  other GPU simulators yet.
+- **Tested on an Apple M1 and, through CUDA, on an NVIDIA Tesla T4.** On the T4 only the checks of the
+  [Kaggle notebook](https://www.kaggle.com/code/cocoyachi/bourbon-rl-build-train-and-test-a-simulator)
+  ran, not the whole test suite. Vulkan and Direct3D 12 pass the tests on drivers that imitate a chip on the
+  processor, but have not run on a real one. There is no comparison with other GPU simulators yet.
 
 ## Accuracy
 

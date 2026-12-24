@@ -22,6 +22,8 @@ run.show()                                              # 학습된 결과 보�
 
 [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DrunkJin/bourbon-rl/blob/main/examples/colab.ipynb) 설치 없이 브라우저에서 첫 학습을 해볼 수 있습니다.
 
+[![Open in Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://www.kaggle.com/code/cocoyachi/bourbon-rl-build-train-and-test-a-simulator) 게임 만들기, 달리기를 배우는 로봇, MuJoCo와의 비교 시험, NVIDIA GPU까지 한 번에 봅니다(영어).
+
 ## 설치
 
 Windows(x86-64), Linux(x86-64, ARM), Apple 칩 Mac에서 됩니다. Python 3.9 이상이 필요합니다.
@@ -176,7 +178,7 @@ Apple M1에서 장면마다 256개를 동시에 계산한 초당 물리 스텝�
 | 상자 5개 탑 | 116,000 | **147,000** | 552,000 | **709,000** |
 
 설치 크기는 numpy를 빼고 7.2 MB(GPU 부분을 빼면 1.8 MB, MuJoCo 43.5 MB), 시작부터 첫 스텝까지는 0.02초(MuJoCo 0.06초)입니다.
-여러 물체가 서로 맞닿아 쌓인 장면은 아직 MuJoCo가 빠릅니다. 상자 5개 탑은 약 1.3배, 10개 탑은 약 2배입니다.
+여러 물체가 서로 맞닿아 쌓인 장면은 아직 MuJoCo가 빠릅니다. 상자 5개 탑은 약 1.3배, 10개 탑은 약 2배입니다. 로봇의 몸끼리 부딪힐 수 있을 때도 MuJoCo가 빠릅니다. [hound.py](examples/hound.py) 로봇에서 약 3배입니다.
 직접 재려면 `PYTHONPATH=python python benchmarks/speed.py --mujoco`를 실행하세요.
 
 ### GPU에서 돌리기
@@ -202,7 +204,14 @@ bb.train(Walk, num_envs=8192, device="gpu")     # make, evaluate, to_gym, bb.Sim
 | 땅 위의 네 발 로봇 | 638,000 | **1,437,000** | 2.3배 |
 | 상자 5개 탑 | 588,000 | **928,000** | 1.6배 |
 
-네 발 로봇의 학습 반복 한 번에 걸린 초입니다(환경마다 24스텝, 128 x 128 신경망).
+Kaggle의 NVIDIA Tesla T4에서 [hound.py](examples/hound.py) 로봇이 시작 자세로 서 있을 때입니다.
+
+| 동시에 계산한 수 | CPU 스레드 4개 | T4 (CUDA) | |
+|---|---|---|---|
+| 1,024 | 84,000 | **1,587,000** | 19배 |
+| 16,384 | 83,000 | **3,627,000** | 44배 |
+
+M1에서 네 발 로봇의 학습 반복 한 번에 걸린 초입니다(환경마다 24스텝, 128 x 128 신경망).
 
 | 환경 수 | 전부 CPU | 학습만 GPU | 전부 GPU |
 |---|---|---|---|
@@ -214,7 +223,7 @@ bb.train(Walk, num_envs=8192, device="gpu")     # make, evaluate, to_gym, bb.Sim
 - 과제 코드(`observe`, `reward` 등)는 CPU에서 돕니다.
 - 단정밀도로 계산하고, 강한 충돌은 CPU보다 적은 반복으로 풉니다. 학습은 CPU와 같은 단계를 밟습니다. 다만 PPO가 표본을 경계에서 딱 잘라내므로, 반올림만 달라도 정책이 몇 퍼센트 달라질 수 있습니다.
 - `@bourbon.task`의 기능은 `integrator="rk4"`만 빼고 모두 됩니다. 내장 과제는 CPU에서만 돕니다.
-- **Apple M1에서만 시험했습니다.** CUDA 커널은 CPU용으로 컴파일해 같은 시험을 통과했지만, 실제 NVIDIA 칩에서는 아직 돌려보지 않았습니다. Vulkan과 Direct3D 12는 CPU로 GPU를 흉내 내는 드라이버에서 같은 시험을 통과했고, 실제 칩에서는 돌려보지 않았습니다. 다른 GPU 시뮬레이터와도 아직 비교하지 않았습니다.
+- **Apple M1과, CUDA로 NVIDIA Tesla T4에서 시험했습니다.** T4에서는 전체 시험이 아니라 [Kaggle 노트북](https://www.kaggle.com/code/cocoyachi/bourbon-rl-build-train-and-test-a-simulator)의 확인 항목만 돌렸습니다. Vulkan과 Direct3D 12는 CPU로 GPU를 흉내 내는 드라이버에서 시험을 통과했고, 실제 칩에서는 돌려보지 않았습니다. 다른 GPU 시뮬레이터와도 아직 비교하지 않았습니다.
 
 ## 물리
 
