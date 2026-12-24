@@ -20,53 +20,6 @@ fn edge(s: Solid, i: u32) -> vec4u {
 /// Distance from the center to the nearest face.
 fn inner(s: Solid) -> f32 { return tf[s.planes - 1u]; }
 
-// Contacts that could be, of which only a few are kept.
-var<private> spots: u32;
-var<private> spot: array<vec4f, SPOTS>;
-var<private> spot_n: array<vec3f, SPOTS>;
-var<private> spot_key: array<u32, SPOTS>;
-var<private> away: array<f32, SPOTS>;
-
-fn add(p: vec3f, n: vec3f, gap: f32, feature: u32) {
-    if gap >= MARGIN || spots >= SPOTS { return; }
-    spot[spots] = vec4f(p, gap);
-    spot_n[spots] = n;
-    spot_key[spots] = feature;
-    spots += 1u;
-}
-/// Those closer than `apart` of the largest distance (squared) say the same twice.
-fn keep(apart: f32) {
-    if spots == 0u { return; }
-    var chosen = 0u;
-    var deepest = 1e30; var best = -1e30;
-    for (var i = 0u; i < spots; i++) { deepest = min(deepest, spot[i].w); away[i] = 1e30; }
-    let t = tangent(spot_n[0]);
-    let o = spot[0].xyz;
-    for (var i = 0u; i < spots; i++) {
-        let x = dot(spot[i].xyz - o, t);
-        if spot[i].w < deepest + 1e-4 && x > best + 1e-6 { chosen = i; best = x; }
-    }
-    var least = 1e-12;
-    let all = spots <= select(KEPT, 2u, apart > 0.0);
-    for (var k = 0u; k < KEPT; k++) {
-        if all { chosen = k; }
-        let s = spot[chosen];
-        hit(s.xyz, spot_n[chosen], s.w, spot_key[chosen]);
-        if all {
-            if k + 1u == spots { return; }
-            continue;
-        }
-        var far = least;
-        for (var i = 0u; i < spots; i++) {
-            let d = spot[i].xyz - s.xyz;
-            away[i] = min(away[i], dot(d, d));
-            if away[i] > far * 1.000001 { far = away[i]; chosen = i; }
-        }
-        if far <= least { return; }
-        if k == 0u { least = max(apart * far, least); }
-    }
-}
-
 fn plane_hull(pp: vec3f, pq: vec4f, b: u32) {
     let n = rot(pq, vec3f(0.0, 0.0, 1.0));
     let s = solid(b);
@@ -77,7 +30,7 @@ fn plane_hull(pp: vec3f, pq: vec4f, b: u32) {
         let gap = d + dot(local, p);
         if gap < MARGIN { add(gp[b] + rot(gq[b], p) - n * (0.5 * gap), n, gap, i); }
     }
-    keep(0.12);
+    keep();
 }
 
 /// Normal toward a point in the frame of a hull, and its signed distance.
@@ -185,7 +138,7 @@ fn capsule_hull(c: vec3f, d: vec3f, r: f32, b: u32) {
             add(mix(p, q, to.w) + m * (r + 0.5 * (dist - r)), m, dist - r, 2u);
         }
     }
-    keep(0.12);
+    keep();
 }
 
 // Corners of each solid in the frame of the other one.
@@ -290,7 +243,7 @@ fn hull_hull(ga: u32, gb: u32) {
         let p = mix(in_b[e.x], in_b[e.y], x.w) + 0.5 * x.xyz;
         add(gp[gb] + rb * p, rb * bn, best, (1u << 19u) | (bi * 192u + bk));
     }
-    keep(0.12);
+    keep();
 }
 
 /// Cut the facing side of the other solid to the shape of a face, in the frame of its owner.

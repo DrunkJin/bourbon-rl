@@ -2,6 +2,7 @@
 
 use crate::hull::Hull;
 use crate::math::*;
+use crate::tree::Tree;
 use crate::terrain::Terrain;
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ pub enum JointKind {
     Slide,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Joint {
     pub kind: JointKind,
     pub body: usize,
@@ -152,7 +153,7 @@ impl Shape {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Geom {
     pub body: usize,
     pub shape: Shape,
@@ -218,7 +219,7 @@ impl Geom {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Body {
     pub parent: usize,
     /// Pose in the parent frame when all joints are zero.
@@ -231,7 +232,7 @@ pub struct Body {
     pub explicit_mass: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Drive {
     /// force = gear * ctrl
     Force { gear: f64 },
@@ -239,7 +240,7 @@ pub enum Drive {
     Position { kp: f64 },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Actuator {
     pub joint: usize,
     pub drive: Drive,
@@ -256,7 +257,7 @@ pub enum Integrator {
     Rk4,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub dt: f64,
     pub gravity: V3,
@@ -278,9 +279,24 @@ pub struct Model {
     pub dof_body: Vec<usize>,
     /// Range (start, length) of coordinates that can influence each coordinate.
     pub(crate) dof_block: Vec<(usize, usize)>,
+    /// For each coordinate, itself and its ancestors from the root outward: `row_dofs` between
+    /// `row_at[d]` and `row_at[d + 1]`. The mass matrix has its entries at the same places.
+    pub(crate) row_at: Vec<usize>,
+    pub(crate) row_dofs: Vec<u32>,
+    /// Coordinates of the joints with dry friction, which always take part in the solver. Then where
+    /// the row of each starts if they are stored one after the other, and the coordinates there. At
+    /// last how many ancestors, or they themselves, each two of them have in common.
+    pub(crate) dry: Vec<usize>,
+    pub(crate) dry_at: Vec<usize>,
+    pub(crate) dry_dofs: Vec<u32>,
+    pub(crate) dry_shared: Vec<usize>,
     pub pairs: Vec<(usize, usize)>,
     /// Friction of each entry of `pairs`.
     pub pair_friction: Vec<f64>,
+    /// Square of the distance between the centers beyond which the pair cannot touch.
+    pub(crate) pair_reach: Vec<f64>,
+    /// Geoms that can touch something and move.
+    pub(crate) live_geoms: Vec<usize>,
     pub nq: usize,
     pub nv: usize,
 }
@@ -317,8 +333,16 @@ impl Model {
             dof_parent: vec![],
             dof_body: vec![],
             dof_block: vec![],
+            row_at: vec![],
+            row_dofs: vec![],
+            dry: vec![],
+            dry_at: vec![],
+            dry_dofs: vec![],
+            dry_shared: vec![],
             pairs: vec![],
             pair_friction: vec![],
+            pair_reach: vec![],
+            live_geoms: vec![],
             nq: 0,
             nv: 0,
         }
@@ -392,6 +416,11 @@ impl Model {
         let flat = |g: usize| matches!(self.geoms[g].shape, Shape::Plane | Shape::Terrain);
         assert!(!(flat(a) && flat(b)), "planes and terrain do not collide with each other");
         self.own_pairs.get_or_insert_default().push((a.min(b), a.max(b), friction));
+    }
+
+    /// Coordinates that move `body`, from the root outward.
+    pub(crate) fn chain(&self, body: usize) -> &[u32] {
+        self.body_last_dof[body].map_or(&[], |d| &self.row_dofs[self.row_at[d]..self.row_at[d + 1]])
     }
 
     pub fn root_of(&self, mut b: usize) -> usize {
@@ -470,6 +499,26 @@ impl Model {
             self.body_last_dof[b] = last;
         }
 
+        self.row_at = vec![0];
+        self.row_dofs.clear();
+        for d in 0..self.nv {
+            if let Some(p) = self.dof_parent[d] {
+                self.row_dofs.extend_from_within(self.row_at[p]..self.row_at[p + 1]);
+            }
+            self.row_dofs.push(d as u32);
+            self.row_at.push(self.row_dofs.len());
+        }
+        let rubs = |j: &&Joint| j.kind != JointKind::Free && j.friction > 0.0;
+        self.dry = self.joints.iter().filter(rubs).map(|j| j.vadr).collect();
+        (self.dry_at, self.dry_dofs) = (vec![0], vec![]);
+        for &d in &self.dry {
+            self.dry_dofs.extend_from_slice(&self.row_dofs[self.row_at[d]..self.row_at[d + 1]]);
+            self.dry_at.push(self.dry_dofs.len());
+        }
+        let row = |i: usize| self.dry_dofs[self.dry_at[i]..self.dry_at[i + 1]].iter();
+        let n = self.dry.len();
+        self.dry_shared = (0..n * n).map(|k| row(k / n).zip(row(k % n)).take_while(|(a, b)| a == b).count()).collect();
+
         // Trees whose coordinates interleave share one block: a block starts where no later
         // coordinate belongs to an earlier tree.
         let mut root: Vec<usize> = (0..self.nv).collect();
@@ -498,6 +547,13 @@ impl Model {
             let ok = subtree[j.body] > 0.0 || (j.armature > 0.0 && j.kind != JointKind::Free);
             assert!(ok, "body {} moves but has no mass; give a geom mass or call set_mass", j.body);
         }
+        if let Some(d) = Tree::<f64>::idle_coordinate(&self) {
+            panic!(
+                "body {} has a joint that moves nothing on its own; remove a joint that repeats another, or give the \
+                 body some inertia or the joint armature",
+                self.dof_body[d]
+            );
+        }
         self.pairs.clear();
         self.pair_friction.clear();
         if let Some(own) = &mut self.own_pairs {
@@ -505,6 +561,7 @@ impl Model {
             own.dedup_by_key(|p| (p.0, p.1));
             self.pairs.extend(own.iter().map(|p| (p.0, p.1)));
             self.pair_friction.extend(own.iter().map(|p| p.2));
+            self.find_reach();
             return self;
         }
         for a in 0..self.geoms.len() {
@@ -529,6 +586,18 @@ impl Model {
                 self.pair_friction.push((ga.friction * gb.friction).sqrt());
             }
         }
+        self.find_reach();
         self
+    }
+
+    fn find_reach(&mut self) {
+        let radius = |g: usize| self.geoms[g].shape.bounding_radius();
+        self.pair_reach =
+            self.pairs.iter().map(|&(a, b)| (radius(a) + radius(b) + crate::sim::MARGIN).powi(2)).collect();
+        let mut live: Vec<usize> = self.pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+        live.retain(|&g| self.geoms[g].body != WORLD);
+        live.sort_unstable();
+        live.dedup();
+        self.live_geoms = live;
     }
 }

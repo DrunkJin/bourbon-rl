@@ -601,6 +601,23 @@ pub unsafe extern "C" fn rl_sim_read(
     })
 }
 
+/// Rotate the rows of `v` (x, y, z) by the quaternions `q` (w, x, y, z), or back if `back` is not 0.
+#[no_mangle]
+pub unsafe extern "C" fn rl_rotate(q: *const f64, q_len: usize, v: *mut f64, v_len: usize, back: c_int) -> c_int {
+    guard(|| {
+        if !v_len.is_multiple_of(3) {
+            return Err(format!("vectors need 3 values each, got {v_len} in total"));
+        }
+        let q = input(q, q_len, v_len / 3 * 4, "quaternions")?;
+        for (q, v) in q.chunks_exact(4).zip(output(v, v_len, v_len, "vectors")?.chunks_exact_mut(3)) {
+            let q = Quat { w: q[0], v: v3(q[1], q[2], q[3]) };
+            let turned = (if back != 0 { q.conj() } else { q }).rotate(v3(v[0], v[1], v[2]));
+            v.copy_from_slice(&[turned.x, turned.y, turned.z]);
+        }
+        Ok(())
+    })
+}
+
 /// Force on `body` from `other`, averaged over the last step, world frame: count x 3.
 #[no_mangle]
 pub unsafe extern "C" fn rl_sim_contact(

@@ -18,6 +18,8 @@ pub struct Drone {
     body: usize,
     hover: f64,
     thrust: [f64; 4],
+    /// Last actions.
+    command: [f64; 4],
     target: V3,
     steps: usize,
 }
@@ -48,6 +50,7 @@ impl Drone {
             body: b,
             hover,
             thrust: [hover; 4],
+            command: [0.0; 4],
             target: V3::ZERO,
             steps: 0,
         }
@@ -79,16 +82,15 @@ impl Env for Drone {
         self.sim.v.copy_from_slice(&[lin.x, lin.y, lin.z, ang.x, ang.y, ang.z]);
         self.sim.forward();
     }
-    fn step(&mut self, a: &[f32], _: &mut Rng) -> Outcome {
+    fn act(&mut self, a: &[f32]) {
+        self.command = std::array::from_fn(|i| (a[i] as f64).clamp(-1.0, 1.0));
+    }
+    fn advance(&mut self) {
         let dt = self.sim.model.dt;
-        let mut effort = 0.0;
-        for _ in 0..4 {
+        for _ in 0..self.substeps() {
             let (mut f, mut t) = (V3::ZERO, V3::ZERO);
-            effort = 0.0;
             for (i, (x, y, spin)) in ROTORS.into_iter().enumerate() {
-                let u = (a[i] as f64).clamp(-1.0, 1.0);
-                effort += u * u;
-                let command = self.hover * (1.0 + 0.9 * u);
+                let command = self.hover * (1.0 + 0.9 * self.command[i]);
                 self.thrust[i] += (command - self.thrust[i]) * dt / MOTOR_LAG;
                 let lift = v3(0.0, 0.0, self.thrust[i]);
                 f += lift;
@@ -100,7 +102,14 @@ impl Env for Drone {
             self.sim.xfrc[self.body] = (q.rotate(f) + drag, q.rotate(t) + spin_drag);
             self.sim.step();
         }
+    }
+    /// Thrust and drag change with every physics step.
+    fn plain(&self) -> bool {
+        false
+    }
+    fn finish(&mut self, _: &mut Rng) -> Outcome {
         self.steps += 1;
+        let effort = self.command.iter().fold(0.0, |sum, u| sum + u * u);
         let d = self.error().norm();
         let q = self.sim.pose[self.body].q;
         let up = q.rotate(V3::Z).z;
@@ -132,6 +141,12 @@ impl Env for Drone {
     }
     fn sim(&self) -> &Sim {
         &self.sim
+    }
+    fn sim_mut(&mut self) -> &mut Sim {
+        &mut self.sim
+    }
+    fn substeps(&self) -> usize {
+        4
     }
     fn control_dt(&self) -> f64 {
         0.02

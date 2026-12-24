@@ -42,17 +42,14 @@ impl<'a> Solid<'a> {
     }
 }
 
+/// This far above the deepest contact (m), another one counts half as far from the rest.
+const HIGH: f64 = 3e-4;
 const NOWHERE: Hit = Hit { p: V3::ZERO, n: V3::ZERO, gap: 0.0, feature: 0 };
 
-/// Contacts closer to each other than this part of the largest distance (squared) say the same
-/// twice, and keep the solver busy. Eight around a circle are just far enough apart.
-const APART: f64 = 0.12;
-/// On terrain even close ones have different directions.
-pub const ANYWHERE: f64 = 0.0;
-
-/// Keep contacts that are deep and far from each other.
-pub fn keep(spots: &[Hit], apart: f64, out: &mut Vec<Hit>) {
-    if spots.len() <= if apart > 0.0 { 2 } else { KEPT } {
+/// Keep the deepest contact and those far from each other, if there are too many. Fewer are all
+/// kept: one left out sinks in unseen, and being pushed out again keeps a body rocking for ever.
+pub fn keep(spots: &[Hit], out: &mut Vec<Hit>) {
+    if spots.len() <= KEPT {
         out.extend_from_slice(spots);
         return;
     }
@@ -62,28 +59,23 @@ pub fn keep(spots: &[Hit], apart: f64, out: &mut Vec<Hit>) {
     let (mut chosen, mut best) = (0, f64::MIN);
     for (i, s) in spots.iter().enumerate() {
         let x = (s.p - o).dot(t);
-        if s.gap < deepest + 1e-4 && x > best + 1e-6 {
+        if s.gap < deepest + 1e-6 && x > best + 1e-6 {
             (chosen, best) = (i, x);
         }
     }
     debug_assert!(spots.len() <= CLIPPED);
     let mut away = [f64::MAX; CLIPPED];
-    let mut least = 1e-12;
-    for k in 0..KEPT {
+    for _ in 0..KEPT {
         out.push(spots[chosen]);
         let o = spots[chosen].p;
-        let mut far = least;
+        let mut far = 0.0;
         for (i, s) in spots.iter().enumerate() {
             away[i] = away[i].min((s.p - o).dot(s.p - o));
-            if away[i] > far * (1.0 + 1e-6) {
-                (far, chosen) = (away[i], i);
+            // What is higher touches later.
+            let worth = away[i] / (1.0 + (s.gap - deepest) / HIGH).powi(2);
+            if worth > far * (1.0 + 1e-6) {
+                (far, chosen) = (worth, i);
             }
-        }
-        if far <= least {
-            break;
-        }
-        if k == 0 {
-            least = (apart * far).max(least);
         }
     }
 }
@@ -102,7 +94,7 @@ pub fn plane_hull(plane: &Pose, hull: &Hull, pose: &Pose, margin: f64, out: &mut
             count += 1;
         }
     }
-    keep(&spots[..count], APART, out);
+    keep(&spots[..count], out);
 }
 
 fn on_segment(p: V3, q: V3, x: V3) -> V3 {
@@ -428,5 +420,5 @@ pub fn hull_hull(a: &Solid, pa: &Pose, b: &Solid, pb: &Pose, margin: f64, out: &
         // The solids pass each other beside the face, so only edges can touch.
         return edges_touch(out);
     }
-    keep(&spots[..found], APART, out);
+    keep(&spots[..found], out);
 }

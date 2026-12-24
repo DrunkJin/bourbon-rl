@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bourbon-rl"
-version = "0.1.4"
+version = "0.1.5"
 description = "Easy 3D and 2D reinforcement learning simulator: physics, training, and live viewing in one package"
 license = { text = "MIT OR Apache-2.0" }
 requires-python = ">=3.9"

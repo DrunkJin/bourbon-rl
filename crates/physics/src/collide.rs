@@ -39,8 +39,8 @@ pub fn collide(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, margin: f64, out: &mu
             capsule_capsule(a, *ra, *ha, b, *rb, *hb, out)
         }
         (Sphere { r }, Box { half }) => point_box(a.p, *r, b, *half, 0, out),
-        (Capsule { r, half: h }, Box { half }) => capsule_box(a, *r, *h, b, *half, out),
-        (Box { half: ha }, Box { half: hb }) => box_box(a, *ha, b, *hb, out),
+        (Capsule { r, half: h }, Box { half }) => capsule_box(a, *r, *h, b, *half, margin, out),
+        (Box { half: ha }, Box { half: hb }) => box_box(a, *ha, b, *hb, margin, out),
         (Plane, Hull(h)) => convex::plane_hull(a, h, b, margin, out),
         (Sphere { r }, Hull(h)) => convex::ball_hull(a.p, *r, h, b, 0, out),
         (Capsule { r, half }, Hull(h)) => {
@@ -152,29 +152,115 @@ fn point_box(c: V3, r: f64, b: &Pose, h: V3, feature: u32, out: &mut Vec<Hit>) {
     out.push(Hit { p: c + n * (r + 0.5 * gap), n, gap, feature });
 }
 
-fn capsule_box(a: &Pose, r: f64, half: f64, b: &Pose, h: V3, out: &mut Vec<Hit>) {
-    let (p, q) = segment(a, half);
-    let (lp, lq) = (b.inverse_apply(p), b.inverse_apply(q));
-    // Signed distance to a convex set is convex along the segment: ternary search is exact.
-    let (mut lo, mut hi) = (0.0f64, 1.0f64);
-    let f = |t: f64| box_sdf(lp + (lq - lp) * t, h).0;
-    for _ in 0..32 {
-        let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
-        if f(m1) <= f(m2) {
-            hi = m2;
-        } else {
-            lo = m1;
+/// Where the segment from `p` to `q` comes closest to the box, as a fraction of its length.
+/// None if it passes through the box.
+///
+/// Half the squared distance has the slope g(t) = sum of d_i e_i(t), where e_i says how far
+/// coordinate i is outside the box. It never falls, and it is straight between the at most six
+/// places where a coordinate enters or leaves the box. So look at it there, and then draw one
+/// line. All points between the ends of a stretch without slope are equally close: take the middle.
+fn nearest_to_box(p: V3, q: V3, h: V3) -> Option<f64> {
+    let d = q - p;
+    let outside = |t: f64| {
+        let x = p + d * t;
+        v3(x.x - x.x.clamp(-h.x, h.x), x.y - x.y.clamp(-h.y, h.y), x.z - x.z.clamp(-h.z, h.z))
+    };
+    let slope = |t: f64| outside(t).dot(d);
+    // Between entering and leaving all three pairs of sides it is inside.
+    let (mut into, mut out) = (0.0f64, 1.0f64);
+    for (p, d, h) in [(p.x, d.x, h.x), (p.y, d.y, h.y), (p.z, d.z, h.z)] {
+        if d != 0.0 {
+            let (a, b) = ((-h - p) / d, (h - p) / d);
+            (into, out) = (into.max(a.min(b)), out.min(a.max(b)));
+        } else if p.abs() > h {
+            out = -1.0;
         }
     }
-    let t = 0.5 * (lo + hi);
-    if f(t) < 0.0 {
-        deep_capsule_box(lp, lq, r, t, b, h, out);
+    if into <= out {
+        return None;
+    }
+    let tiny = 1e-12 * d.dot(d);
+    let (first, last) = (slope(0.0), slope(1.0));
+    let t = if first > tiny {
+        0.0
+    } else if last < -tiny {
+        1.0
+    } else {
+        // The slope is negative up to `lo.0` and positive from `hi.0` on, or zero at an end.
+        let (mut lo, mut hi) = ((0.0, first), (1.0, last));
+        // Stretch where it is zero.
+        let mut flat = (f64::INFINITY, f64::NEG_INFINITY);
+        for (p, d, h) in [(p.x, d.x, h.x), (p.y, d.y, h.y), (p.z, d.z, h.z)] {
+            if d == 0.0 {
+                continue;
+            }
+            for t in [(-h - p) / d, (h - p) / d] {
+                if t <= lo.0 || t >= hi.0 {
+                    continue;
+                }
+                let g = slope(t);
+                if g < -tiny {
+                    lo = (t, g);
+                } else if g > tiny {
+                    hi = (t, g);
+                } else {
+                    flat = (flat.0.min(t), flat.1.max(t));
+                }
+            }
+        }
+        for (t, g) in [lo, hi] {
+            if g.abs() <= tiny {
+                flat = (flat.0.min(t), flat.1.max(t));
+            }
+        }
+        if flat.0 <= flat.1 {
+            0.5 * (flat.0 + flat.1)
+        } else {
+            lo.0 - lo.1 * (hi.0 - lo.0) / (hi.1 - lo.1)
+        }
+    };
+    let e = outside(t);
+    (e.dot(e) > 1e-20).then_some(t)
+}
+
+fn capsule_box(a: &Pose, r: f64, half: f64, b: &Pose, h: V3, margin: f64, out: &mut Vec<Hit>) {
+    // In the axes of the box, does even a box around the capsule stay away?
+    let (center, d) = (b.inverse_apply(a.p), b.q.conj().rotate(a.q.rotate(V3::Z)) * half);
+    let away = |c: f64, d: f64, h: f64| (c.abs() - d.abs() - h).max(0.0);
+    let away = v3(away(center.x, d.x, h.x), away(center.y, d.y, h.y), away(center.z, d.z, h.z));
+    if away.dot(away) > (r + margin) * (r + margin) {
         return;
     }
-    point_box(p, r, b, h, 0, out);
-    point_box(q, r, b, h, 1, out);
-    if t > 0.02 && t < 0.98 {
-        point_box(p + (q - p) * t, r, b, h, 2, out);
+    let (lp, lq) = (center - d, center + d);
+    let Some(t) = nearest_to_box(lp, lq, h) else {
+        // Signed distance to a convex set is convex along the segment: ternary search is exact.
+        let (mut lo, mut hi) = (0.0f64, 1.0f64);
+        let f = |t: f64| box_sdf(lp + (lq - lp) * t, h).0;
+        for _ in 0..32 {
+            let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+            if f(m1) <= f(m2) {
+                hi = m2;
+            } else {
+                lo = m1;
+            }
+        }
+        deep_capsule_box(lp, lq, r, 0.5 * (lo + hi), b, h, out);
+        return;
+    };
+    let mut point = |t: f64, feature: u32| {
+        let local = lp + (lq - lp) * t;
+        let (d, n) = box_sdf(local, h);
+        let (n, gap) = (-b.q.rotate(n), d - r);
+        if gap < margin {
+            out.push(Hit { p: b.apply(local) + n * (r + 0.5 * gap), n, gap, feature });
+        }
+        gap
+    };
+    let ends = point(0.0, 0).min(point(1.0, 1));
+    // No use where an end is as close, or almost there and touches as well.
+    let gap = box_sdf(lp + (lq - lp) * t, h).0 - r;
+    if gap < ends - 1e-9 && (t > 0.02 && t < 0.98 || gap < ends - 1e-4) {
+        point(t, 2);
     }
 }
 
@@ -215,8 +301,19 @@ fn deep_capsule_box(lp: V3, lq: V3, r: f64, t: f64, b: &Pose, h: V3, out: &mut V
         push(lp + (lq - lp) * t, gap, 3);
     } else {
         let extent = n.x.abs() * h.x + n.y.abs() * h.y + n.z.abs() * h.z;
-        push(lp, lp.dot(n) - extent - r, 0);
-        push(lq, lq.dot(n) - extent - r, 1);
+        // The face holds only the part above it, not what sticks out over its edges.
+        let (d, mut from, mut to) = (lq - lp, 0.0f64, 1.0f64);
+        for (p, d, h, n) in [(lp.x, d.x, h.x, n.x), (lp.y, d.y, h.y, n.y), (lp.z, d.z, h.z, n.z)] {
+            if n == 0.0 && d != 0.0 {
+                let (a, b) = ((-h - p) / d, (h - p) / d);
+                (from, to) = (from.max(a.min(b)), to.min(a.max(b)));
+            }
+        }
+        // Rounding may leave nothing where the capsule only just passes a corner.
+        let (from, to) = if from <= to { (from, to) } else { (t, t) };
+        let (p, q) = (lp + d * from, lp + d * to);
+        push(p, p.dot(n) - extent - r, 0);
+        push(q, q.dot(n) - extent - r, 1);
     }
 }
 
@@ -228,38 +325,58 @@ struct Corner {
     out: u32,
 }
 
-fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, out: &mut Vec<Hit>) {
+fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, margin: f64, out: &mut Vec<Hit>) {
     let (ra, rb) = (a.q.matrix(), b.q.matrix());
     let d = b.p - a.p;
-    let extent = |r: &M3, h: V3, n: V3| {
-        r.c[0].dot(n).abs() * h.x + r.c[1].dot(n).abs() * h.y + r.c[2].dot(n).abs() * h.z
-    };
-    let separation = |n: V3| d.dot(n).abs() - extent(&ra, ha, n) - extent(&rb, hb, n);
-
-    // Separating axis test: 6 face axes, then 9 edge pairs.
+    // Separating axis test: 6 face axes, then 9 edge pairs. In the axes of A and B, everything
+    // follows from the center distance `t` and the cosines `c` between the axes.
+    let t = ra.c.map(|x| x.dot(d));
+    let c = ra.c.map(|x| rb.c.map(|y| x.dot(y)));
+    let size = c.map(|r| r.map(f64::abs));
+    let (ha3, hb3) = (ha.array(), hb.array());
     let mut face = (f64::NEG_INFINITY, 0usize);
     for i in 0..6 {
-        let n = if i < 3 { ra.c[i] } else { rb.c[i - 3] };
-        let s = separation(n);
+        let s = if i < 3 {
+            let r = size[i];
+            t[i].abs() - ha3[i] - (r[0] * hb3[0] + r[1] * hb3[1] + r[2] * hb3[2])
+        } else {
+            let j = i - 3;
+            let along = t[0] * c[0][j] + t[1] * c[1][j] + t[2] * c[2][j];
+            along.abs() - hb3[j] - (size[0][j] * ha3[0] + size[1][j] * ha3[1] + size[2][j] * ha3[2])
+        };
         // Small bias keeps the reference face stable between steps.
         if s > face.0 + 1e-6 {
             face = (s, i);
         }
+        if s >= margin {
+            return;
+        }
     }
     let mut edge = (f64::NEG_INFINITY, 0usize, 0usize, V3::Z);
     for i in 0..3 {
+        let (i1, i2) = ((i + 1) % 3, (i + 2) % 3);
         for j in 0..3 {
-            let c = ra.c[i].cross(rb.c[j]);
-            let len = c.norm();
-            if len < 1e-3 {
+            // Length of the cross product of the two axes, squared.
+            let square = 1.0 - c[i][j] * c[i][j];
+            if square < 1e-6 {
                 continue;
             }
-            let n = c * (1.0 / len);
-            let s = separation(n);
-            if s > edge.0 {
-                edge = (s, i, j, n);
+            let (j1, j2) = ((j + 1) % 3, (j + 2) % 3);
+            let s = (t[i2] * c[i1][j] - t[i1] * c[i2][j]).abs()
+                - (ha3[i1] * size[i2][j] + ha3[i2] * size[i1][j])
+                - (hb3[j1] * size[i][j2] + hb3[j2] * size[i][j1]);
+            let len = square.sqrt();
+            // Only edges that beat the faces count, see below.
+            if s > edge.0.max(face.0 + 1e-3) * len {
+                edge = (s / len, i, j, V3::Z);
             }
         }
+    }
+    if edge.0 >= margin {
+        return;
+    }
+    if edge.0 > f64::NEG_INFINITY {
+        edge.3 = ra.c[edge.1].cross(rb.c[edge.2]).unit_or(V3::Z);
     }
     // Edge contact must be clearly better, since a face gives a full manifold.
     if edge.0 > face.0 + 1e-3 {
@@ -362,6 +479,48 @@ fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, out: &mut Vec<Hit>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Contacts of a capsule from `p` to `q` with a box at the origin.
+    fn capsule_from(p: V3, q: V3, r: f64, half: V3) -> Vec<Hit> {
+        let d = q - p;
+        let (axis, w) = (V3::Z.cross(d), d.norm() + d.z);
+        let size = (w * w + axis.dot(axis)).sqrt();
+        let a = Pose { p: (p + q) * 0.5, q: Quat { w: w / size, v: axis * (1.0 / size) } };
+        let mut hits = vec![];
+        capsule_box(&a, r, 0.5 * d.norm(), &Pose { p: V3::ZERO, q: Quat::IDENTITY }, half, 0.005, &mut hits);
+        hits
+    }
+
+    #[test]
+    fn a_long_capsule_touches_near_its_end() {
+        // The nearest point lies in the first hundredth of the capsule, yet its end is far away.
+        let hits = capsule_from(v3(-0.04, 1.009, 0.0), v3(3.96, 1.009, 0.0), 0.01, v3(0.01, 1.0, 1.0));
+        assert!(hits.iter().any(|h| (h.gap + 0.001).abs() < 1e-9), "{} contacts", hits.len());
+    }
+
+    #[test]
+    fn a_capsule_end_that_only_comes_near_does_not_hide_the_contact() {
+        let hits = capsule_from(v3(-0.02, 1.009, 0.0), v3(1.98, 1.009, 0.0), 0.01, v3(0.01, 1.0, 1.0));
+        assert!(hits.iter().any(|h| (h.gap + 0.001).abs() < 1e-9), "{} contacts", hits.len());
+    }
+
+    #[test]
+    fn a_box_holds_a_long_bar_only_where_it_is() {
+        let hits = capsule_from(v3(-2.0, 0.0, 0.09), v3(2.0, 0.0, 0.09), 0.02, v3(0.1, 0.1, 0.1));
+        assert_eq!(hits.len(), 2);
+        for h in hits {
+            assert!((h.gap + 0.03).abs() < 1e-9 && (h.p.x.abs() - 0.1).abs() < 1e-9, "{:?}", h.p);
+        }
+    }
+
+    #[test]
+    fn a_capsule_with_hardly_any_slope_touches() {
+        let hits = capsule_from(v3(-0.5, 1.0 + 8e-7, 0.0), v3(0.5, 1.0 - 2e-7, 0.0), 0.01, v3(1.0, 1.0, 1.0));
+        assert!(!hits.is_empty());
+        for h in hits {
+            assert!((h.gap + 0.01).abs() < 1e-5 && h.n.y.abs() > 0.999, "gap {}, {:?}", h.gap, h.n);
+        }
+    }
 
     #[test]
     fn equal_boxes_keep_four_named_contacts_while_they_turn() {

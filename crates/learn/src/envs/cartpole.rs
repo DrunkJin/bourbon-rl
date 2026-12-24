@@ -48,12 +48,11 @@ impl Env for CartPole {
         self.sim.v[1] = rng.range(-0.3, 0.3);
         self.sim.forward();
     }
-    fn step(&mut self, a: &[f32], _: &mut Rng) -> Outcome {
-        let u = (a[0] as f64).clamp(-1.0, 1.0);
-        self.sim.ctrl[0] = u;
-        for _ in 0..4 {
-            self.sim.step();
-        }
+    fn act(&mut self, a: &[f32]) {
+        self.sim.ctrl[0] = (a[0] as f64).clamp(-1.0, 1.0);
+    }
+    fn finish(&mut self, _: &mut Rng) -> Outcome {
+        let u = self.sim.ctrl[0];
         self.steps += 1;
         let (x, th) = (self.sim.q[0], self.sim.q[1]);
         let failed = x.abs() > 2.4 || th.abs() > 0.6;
@@ -71,6 +70,12 @@ impl Env for CartPole {
     }
     fn sim(&self) -> &Sim {
         &self.sim
+    }
+    fn sim_mut(&mut self) -> &mut Sim {
+        &mut self.sim
+    }
+    fn substeps(&self) -> usize {
+        4
     }
     fn control_dt(&self) -> f64 {
         0.02

@@ -77,6 +77,7 @@ _SIGNATURES = {
     "rl_sim_create_gpu": [_P, _S, _P, _P],
     "rl_sim_step": [_P, _P, _S, _S],
     "rl_sim_read": [_P, _I, _P, _S],
+    "rl_rotate": [_P, _S, _P, _S, C.c_int],
     "rl_sim_contact": [_P, _S, _S, _P, _S],
     "rl_sim_impact": [_P, _S, _S, _P, _S],
     "rl_sim_place": [_P, _P, _S, _S, _P, _S],

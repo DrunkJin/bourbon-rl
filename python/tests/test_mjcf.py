@@ -270,13 +270,13 @@ def test_dry_friction_holds_and_slows_down():
     s.write([1, 1, 1], np.zeros((3, 2)), [[0, 0], [0, 0], [1, 3]])
     s.step([[.39], [.6], [0]], 100)
     t, x, v = .2, s.read("q")[:, 0], s.read("v")[:, 0]
-    assert x[0] == 0 and v[0] == 0
+    assert abs(x[0]) < 1e-15 and abs(v[0]) < 1e-15  # Nothing but rounding.
     assert v[1] == pytest.approx((6 - 4) / 2 * t)
     assert v[2] == pytest.approx(1 - 4 / 2 * t)
     turning = .5 / (3 * .2 ** 2 / 6)
-    assert s.read("v")[2, 1] == 0 and s.read("q")[2, 1] == pytest.approx(9 / 2 / turning, rel=.02)
+    assert abs(s.read("v")[2, 1]) < 1e-15 and s.read("q")[2, 1] == pytest.approx(9 / 2 / turning, rel=.02)
     s.step(substeps=400)
-    assert s.read("v")[2, 0] == 0 and s.read("q")[2, 0] == pytest.approx(1 / 4, rel=.01)
+    assert abs(s.read("v")[2, 0]) < 1e-15 and s.read("q")[2, 0] == pytest.approx(1 / 4, rel=.01)
 
 
 def test_springs_pull_to_their_rest():

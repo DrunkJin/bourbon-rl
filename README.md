@@ -211,18 +211,18 @@ Physics steps per second on an Apple M1, 256 copies of each scene, 4 ms time ste
 
 | | bourbon, 1 thread | MuJoCo 4.2.0, 1 thread | bourbon, 8 threads | MuJoCo, 8 threads |
 |---|---|---|---|---|
-| Arm with 7 joints | **652,000** | 504,000 | **2,804,000** | 2,521,000 |
-| Four-legged robot on the ground | 142,000 | 139,000 | 627,000 | 651,000 |
-| Tower of five loose boxes | 116,000 | **147,000** | 552,000 | **709,000** |
+| Arm with 7 joints | **1,924,000** | 502,000 | **5,581,000** | 2,451,000 |
+| Four-legged robot on the ground | **273,000** | 136,000 | **1,001,000** | 577,000 |
+| Tower of five loose boxes | **198,000** | 144,000 | **727,000** | 600,000 |
 
 | | bourbon | MuJoCo |
 |---|---|---|
-| Installed size, without numpy | 7.2 MB (1.8 MB without the GPU part) | 43.5 MB |
+| Installed size, without numpy | 7.4 MB (2.1 MB without the GPU part) | 43.5 MB |
 | Start of Python to first step, without Python and numpy | 0.02 s | 0.06 s |
 
-MuJoCo is still faster on piles of touching objects: about 1.3 times for the tower of five, and
-twice for a tower of ten. It is also faster, about 3 times for the robot of
-[hound.py](examples/hound.py), when parts of one robot can collide with each other. Measure it yourself: `PYTHONPATH=python python benchmarks/speed.py --mujoco`.
+More scenes on one thread, bourbon against MuJoCo: the robot of [hound.py](examples/hound.py), whose own parts can
+collide, with random motor commands 248,000 and 151,000 steps; a tower of ten boxes at rest 97,000 and 89,000. MuJoCo
+is faster when many bodies are crammed together: 19,000 against 17,000 for 20 bodies dropped between four walls. Measure it yourself: `PYTHONPATH=python python benchmarks/speed.py --mujoco`.
 
 ### On the graphics chip
 
@@ -243,24 +243,24 @@ Physics steps per second on the same M1, 16,384 copies:
 
 | | 8 CPU threads | M1 GPU | |
 |---|---|---|---|
-| Arm with 7 joints | 2,854,000 | **30,888,000** | 10.8x |
-| Four-legged robot on the ground | 638,000 | **1,437,000** | 2.3x |
-| Tower of five loose boxes | 588,000 | **928,000** | 1.6x |
+| Arm with 7 joints | 7,675,000 | **30,410,000** | 4.0x |
+| Four-legged robot on the ground | 1,342,000 | **1,458,000** | 1.1x |
+| Tower of five loose boxes | 646,000 | **897,000** | 1.4x |
 
-On a Kaggle machine with an NVIDIA Tesla T4, the robot of [hound.py](examples/hound.py) holding its start pose:
+On a Kaggle machine with an NVIDIA Tesla T4, the robot of [hound.py](examples/hound.py) holding its start pose (version 0.1.4):
 
 | Copies | 4 CPU threads | T4 (CUDA) | |
 |---|---|---|---|
 | 1,024 | 84,000 | **1,587,000** | 19x |
 | 16,384 | 83,000 | **3,627,000** | 44x |
 
-Seconds per training iteration of a four-legged robot on the M1 (24 steps per environment, 128 x 128 network):
+Seconds per training iteration of [hound.py](examples/hound.py) on the M1 (128 x 128 network):
 
 | Environments | All on the CPU | Only learning on the GPU | All on the GPU |
 |---|---|---|---|
-| 1,024 | 0.69 | **0.60** | 1.09 |
-| 4,096 | 2.73 | 2.29 | **2.00** |
-| 8,192 | 6.16 | 4.99 | **2.67** |
+| 1,024 | 0.71 | **0.66** | 1.47 |
+| 4,096 | 3.12 | **2.74** | 2.88 |
+| 8,192 | 6.93 | 5.82 | **5.15** |
 
 - With few environments, keep the physics on the CPU: `bb.train(bb.make(Walk, 1024), device="gpu")`.
 - Your task code (`observe`, `reward`, ...) stays on the CPU.
@@ -282,8 +282,8 @@ Error against textbook answers with a 4 ms time step:
 |---|---|---|---|
 | Distance slid down a slope | 0.2% | 1e-11% | 0.2% |
 | Creep of a box resting on a slope, 10 s | 0 mm | 0 mm | 8.9 mm |
-| Ten-box tower, drift in 20 s | 0.003 mm | 0.0005 mm | 6.1 mm |
-| 100 kg box on a 1 kg box | 0.008 mm | 0.00001 mm | 9.9 mm |
+| Ten-box tower, drift in 20 s | 0.0003 mm | 0.0003 mm | 6.1 mm |
+| 100 kg box on a 1 kg box | 0.00000002 mm | 0.00000002 mm | 9.9 mm |
 
 These answers assume perfectly rigid bodies, while MuJoCo softens contacts on purpose, so the
 comparison favors bourbon. Method, all results, and limits: [docs/accuracy.md](docs/accuracy.md) (Korean).

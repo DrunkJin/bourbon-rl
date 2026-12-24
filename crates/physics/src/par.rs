@@ -4,6 +4,7 @@ use std::cell::{Cell, UnsafeCell};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// A call in progress: helpers run `work` until its queue is empty.
 struct Call {
@@ -17,6 +18,10 @@ struct Call {
 struct Pool {
     calls: Mutex<Vec<Call>>,
     wake: Condvar,
+    /// Counts calls, so that helpers notice a new one without the lock.
+    posted: AtomicUsize,
+    /// Helpers asleep; changes under the lock only.
+    asleep: AtomicUsize,
     helpers: AtomicUsize,
 }
 
@@ -26,9 +31,14 @@ thread_local! {
     static IS_HELPER: Cell<bool> = const { Cell::new(false) };
 }
 
+/// How long a helper looks out for more work before it goes to sleep. Training calls again and
+/// again with little in between, and waking a thread takes longer than many a call.
+const PATIENCE: Duration = Duration::from_micros(100);
+
 fn help(pool: &'static Pool) {
     IS_HELPER.set(true);
     let mut calls = pool.calls.lock().unwrap();
+    let mut tired = None;
     loop {
         if let Some(c) = calls.iter_mut().find(|c| c.seats > 0) {
             c.seats -= 1;
@@ -38,8 +48,21 @@ fn help(pool: &'static Pool) {
             work();
             running.fetch_sub(1, Release);
             calls = pool.calls.lock().unwrap();
+            tired = None;
+        } else if *tired.get_or_insert_with(|| Instant::now() + PATIENCE) > Instant::now() {
+            let seen = pool.posted.load(Relaxed);
+            drop(calls);
+            let mut spins = 0u32;
+            while pool.posted.load(Relaxed) == seen && (spins % 64 != 0 || tired.unwrap() > Instant::now()) {
+                std::hint::spin_loop();
+                spins += 1;
+            }
+            calls = pool.calls.lock().unwrap();
         } else {
+            pool.asleep.fetch_add(1, Relaxed);
             calls = pool.wake.wait(calls).unwrap();
+            pool.asleep.fetch_sub(1, Relaxed);
+            tired = None;
         }
     }
 }
@@ -80,6 +103,8 @@ pub fn parallel<T: Send, R: Send>(
         let pool = POOL.get_or_init(|| Pool {
             calls: Mutex::new(vec![]),
             wake: Condvar::new(),
+            posted: AtomicUsize::new(0),
+            asleep: AtomicUsize::new(0),
             helpers: AtomicUsize::new(0),
         });
         let work: &(dyn Fn() + Sync) = &work;
@@ -91,8 +116,10 @@ pub fn parallel<T: Send, R: Send>(
             std::thread::spawn(move || help(pool));
         }
         calls.push(Call { work, seats, running: running.clone() });
+        pool.posted.fetch_add(1, Relaxed);
+        let asleep = pool.asleep.load(Relaxed);
         drop(calls);
-        (0..seats).for_each(|_| pool.wake.notify_one());
+        (0..seats.min(asleep)).for_each(|_| pool.wake.notify_one());
     }
     work();
     if seats > 0 {

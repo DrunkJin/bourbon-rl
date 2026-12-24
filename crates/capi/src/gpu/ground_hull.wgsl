@@ -2,7 +2,6 @@
 fn ground_hull(g: u32) {
     let s = solid(g);
     let p = gp[g]; let r = matrix(gq[g]);
-    var deepest = MARGIN;
     var lo = p; var hi = p;
     spots = 0u;
     for (var k = 0u; k < s.nv; k++) {
@@ -11,10 +10,11 @@ fn ground_hull(g: u32) {
         let h = surface(c.xy);
         let n = up(h);
         let gap = (c.z - h.x) * n.z;
-        if gap < MARGIN { deepest = min(deepest, gap); add(c - n * (0.5 * gap), n, gap, k); }
+        if gap < MARGIN { add(c - n * (0.5 * gap), n, gap, k); }
     }
-    keep(0.0);
-    // Peaks poking into a downward face between the corners.
+    keep();
+    // Peaks that may touch a downward face between the corners.
+    spots = 0u;
     let above = vec3f(r[0].z, r[1].z, r[2].z);
     let first = max(vec2i(ceil((lo.xy - vec2f(GX, GY)) / CELL)), vec2i());
     let last = min(vec2i(floor((hi.xy - vec2f(GX, GY)) / CELL)), vec2i(TX - 1, TY - 1));
@@ -31,10 +31,11 @@ fn ground_hull(g: u32) {
                     if gap > below.w { below = vec4f(n.xyz, gap); }
                 } else if gap > 0.0 { inside = false; break; }
             }
-            if inside && below.w > -1e29 && below.w < deepest - 1e-3 {
+            if inside && below.w > -1e29 && below.w < MARGIN && ridge(i, j) {
                 let n = -(r * below.xyz);
-                hit(at + n * (0.5 * below.w), n, below.w, 64u + u32(j * TX + i));
+                peak(at + n * (0.5 * below.w), n, below.w, 64u + u32(j * TX + i));
             }
         }
     }
+    keep();
 }

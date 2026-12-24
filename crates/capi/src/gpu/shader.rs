@@ -68,6 +68,7 @@ fn kind(s: &Shape) -> u32 {
 
 /// Contacts of two flat sides that are kept, as on the CPU.
 const KEPT: usize = physics::KEPT;
+const PEAKS: usize = physics::PEAKS;
 
 /// Most contacts one pair of shapes can have.
 fn most_contacts(a: &Shape, b: &Shape) -> usize {
@@ -76,11 +77,11 @@ fn most_contacts(a: &Shape, b: &Shape) -> usize {
         (0, 3) => 2,
         (1, 2) => 2,
         (1, 3) => 6,
-        (1, 4) => 12,
+        (1, 4) => 8 + KEPT,
         (3, 3) => 2,
         (3, 4) => 3,
         (4, 4) => 8,
-        (1, 5) => KEPT + 4,
+        (1, 5) => 2 * KEPT,
         (3, 5) => 3,
         (0 | 4 | 5, 5) => KEPT,
         _ => 1,
@@ -271,6 +272,11 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         (13 * still.len()).max(1),
     ).unwrap();
     s.push_str(include_str!("step.wgsl"));
+    if m.terrain.is_some() || corners > 0 {
+        let spots = if m.terrain.is_some() { spots.max(PEAKS) } else { spots.max(1) };
+        writeln!(s, "const SPOTS = {spots}u;\nconst KEPT = {KEPT}u;\nconst PEAKS = {}u;", PEAKS.min(spots)).unwrap();
+        s.push_str(include_str!("keep.wgsl"));
+    }
     if m.terrain.is_some() {
         let t = m.terrain.as_ref().unwrap();
         writeln!(
@@ -283,7 +289,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     if corners > 0 {
         writeln!(
             s,
-            "const HULLS = {hulls}u;\nconst CORNERS = {corners}u;\nconst EDGES = {edges}u;\nconst SPOTS = {spots}u;\nconst KEPT = {KEPT}u;"
+            "const HULLS = {hulls}u;\nconst CORNERS = {corners}u;\nconst EDGES = {edges}u;"
         ).unwrap();
         s.push_str(include_str!("hull.wgsl"));
         if m.terrain.is_some() {
