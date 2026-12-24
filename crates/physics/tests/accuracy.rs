@@ -374,7 +374,7 @@ fn bounces_in_a_chain_gain_no_energy() {
 }
 
 /// Thin rods that tumble and hit each other. The momentum of a turned rod with the same angular velocity is another one:
-/// that once made the energy ten times as large in one step.
+/// that can make the energy many times as large in one step.
 #[test]
 fn hits_of_tumbling_rods_keep_momentum_and_gain_no_energy() {
     let half = v3(0.15, 0.004, 0.004);

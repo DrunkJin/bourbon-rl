@@ -714,7 +714,7 @@ impl Writer<'_> {
             let (a, d) = (j.qadr, j.vadr);
             let spin = m.spins.iter().position(|s| s.joint == i);
             if let Some(n) = spin {
-                writeln!(s, "    if land_free {{ land({n}u, {a}u, {d}u, {}); }} else {{", v3s(m.spins[n].com)).unwrap();
+                writeln!(s, "    if land_free {{ land({n}u, {a}u, {d}u, {}, {}, {}); }} else {{", quat(m.spins[n].axes), v3s(m.spins[n].rates), v3s(m.spins[n].com)).unwrap();
             }
             if j.kind == JointKind::Free {
                 for k in 0..3 {
