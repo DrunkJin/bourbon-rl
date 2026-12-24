@@ -158,3 +158,31 @@ fn separate_objects_do_not_depend_on_joint_order() {
         assert!((p - q).norm() < 1e-6, "{p:?} vs {q:?}");
     }
 }
+
+/// A spinning body without forces keeps its energy and its momentum, and its center of mass moves straight on.
+#[test]
+fn a_free_body_keeps_what_it_has() {
+    for (offset, spin) in [(V3::ZERO, v3(3.0, 2.0, 5.0)), (v3(0.3, 0.0, 0.1), v3(30.0, -20.0, 50.0))] {
+        let mut m = Model::new();
+        (m.dt, m.gravity) = (0.004, V3::ZERO);
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        let mut plank = Geom::new(Shape::Box { half: v3(0.025, 0.05, 0.2) }, 1.0);
+        plank.local = Pose { p: offset, q: Quat::axis_angle(V3::Y, 0.4) };
+        m.geom(b, plank);
+        // A welded part belongs to it.
+        let part = m.body(b, v3(0.1, 0.1, 0.0));
+        m.geom(part, Geom::new(Shape::Sphere { r: 0.05 }, 0.5));
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        s.v[..3].copy_from_slice(&[1.0, 0.5, -0.25]);
+        s.v[3..].copy_from_slice(&spin.array());
+        s.forward();
+        let (energy, (p, l)) = (s.energy(), s.momentum());
+        for _ in 0..15_000 {
+            s.step();
+        }
+        let (p1, l1) = s.momentum();
+        assert!((s.energy() / energy - 1.0).abs() < 1e-10, "{} after {energy}", s.energy());
+        assert!((p1 - p).norm() < 1e-10 * p.norm() && (l1 - l).norm() < 1e-8 * l.norm(), "{l1:?} after {l:?}");
+    }
+}

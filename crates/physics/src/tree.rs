@@ -186,14 +186,19 @@ impl<T: Real> Tree<T> {
         }
     }
 
-    /// Bias forces (Coriolis, gravity, external wrenches): M qdd + bias = tau.
-    pub(crate) fn compute_bias(&mut self, model: &Model) {
+    /// Bias forces (Coriolis, gravity, external wrenches): M qdd + bias = tau. With `drifts`, those that `drift`
+    /// takes care of are left out.
+    pub(crate) fn compute_bias(&mut self, model: &Model, drifts: bool) {
         let zero = V3::ZERO.all::<T>();
         let gravity = Sv { a: zero, l: (-model.gravity).all() };
         for b in 1..model.bodies.len() {
             let i = &self.inertia[b];
             let v = self.body_v[b];
-            let mut f = i.apply(self.body_a[b] + gravity) + v.cross_force(i.apply(v));
+            let mut f = if drifts && model.spinning[b] {
+                i.apply(gravity)
+            } else {
+                i.apply(self.body_a[b] + gravity) + v.cross_force(i.apply(v))
+            };
             let (force, torque) = self.xfrc[b];
             if (force, torque) != (zero, zero) {
                 let com = self.pose[b].apply(model.bodies[b].com.all());
@@ -307,7 +312,7 @@ impl<T: Real> Tree<T> {
 
     /// Velocities after a step without contacts. Leaves the factored mass matrix.
     pub(crate) fn predict(&mut self, model: &Model) {
-        self.compute_bias(model);
+        self.compute_bias(model, model.integrator == Integrator::SemiImplicit);
         self.compute_mass(model);
         // Applied forces. Damping and springs are implicit, so stiff gains stay stable.
         let dt = model.dt;
@@ -374,26 +379,101 @@ impl<T: Real> Tree<T> {
 
     /// Move `q` along velocity `v` for `dt`.
     pub(crate) fn advance(q: &mut [T], v: &[T], model: &Model, dt: f64) {
-        for j in &model.joints {
-            let (qa, va) = (j.qadr, j.vadr);
-            if j.kind == JointKind::Free {
-                for k in 0..3 {
-                    q[qa + k] += T::of(dt) * v[va + k];
-                }
-                let mut new = [Quat::IDENTITY; 8];
-                for (i, new) in new[..T::N].iter_mut().enumerate() {
-                    let w = v3(v[va + 3], v[va + 4], v[va + 5]).lane(i);
-                    let q = &q[qa + 3..qa + 7];
-                    let old = Quat { w: q[0], v: v3(q[1], q[2], q[3]) }.lane(i);
-                    *new = (Quat::from_rotvec(w * dt) * old).normalized();
-                }
-                q[qa + 3] = T::from_lanes(|i| new[i].w);
-                q[qa + 4] = T::from_lanes(|i| new[i].v.x);
-                q[qa + 5] = T::from_lanes(|i| new[i].v.y);
-                q[qa + 6] = T::from_lanes(|i| new[i].v.z);
-            } else {
-                q[qa] += T::of(dt) * v[va];
+        model.joints.iter().for_each(|j| Tree::advance_joint(q, v, j, dt));
+    }
+
+    #[inline(always)]
+    fn advance_joint(q: &mut [T], v: &[T], j: &Joint, dt: f64) {
+        let (qa, va) = (j.qadr, j.vadr);
+        if j.kind != JointKind::Free {
+            q[qa] += T::of(dt) * v[va];
+            return;
+        }
+        for k in 0..3 {
+            q[qa + k] += T::of(dt) * v[va + k];
+        }
+        let mut new = [Quat::IDENTITY; 8];
+        for (i, new) in new[..T::N].iter_mut().enumerate() {
+            let w = v3(v[va + 3], v[va + 4], v[va + 5]).lane(i);
+            let q = &q[qa + 3..qa + 7];
+            let old = Quat { w: q[0], v: v3(q[1], q[2], q[3]) }.lane(i);
+            *new = (Quat::from_rotvec(w * dt) * old).normalized();
+        }
+        q[qa + 3] = T::from_lanes(|i| new[i].w);
+        q[qa + 4] = T::from_lanes(|i| new[i].v.x);
+        q[qa + 5] = T::from_lanes(|i| new[i].v.y);
+        q[qa + 6] = T::from_lanes(|i| new[i].v.z);
+    }
+
+    /// Move `q` along `v` for a time step, for the default integrator. A free body moves as it would by itself, with
+    /// the speed that forces and contacts left it: its spin turns with it while its momentum stays.
+    ///
+    /// Euler's equations are solved by the midpoint rule, x = w + h/2 (I x) x x / I, which keeps energy
+    /// and momentum of the spin to the last bits: for x = (w + w') / 2 it says I w' - I w = h (I x) x x, whose
+    /// products with x and with I x are zero. The turn that goes with it has the quaternion (1, h x / 2).
+    /// Any h will do, so take the one with which a body that spins about one axis turns by exactly dt w.
+    pub(crate) fn drift(&mut self, model: &Model) {
+        let dt = model.dt;
+        for j in model.joints.iter().filter(|j| !(j.kind == JointKind::Free && model.spinning[j.body])) {
+            Tree::advance_joint(&mut self.q, &self.v, j, dt);
+        }
+        for spin in &model.spins {
+            let j = &model.joints[spin.joint];
+            let (q, v) = (&mut self.q[j.qadr..j.qadr + 7], &mut self.v[j.vadr..j.vadr + 6]);
+            let one = T::of(1.0);
+            let (at, speed, turning) = (v3(q[0], q[1], q[2]), v3(v[0], v[1], v[2]), v3(v[3], v[4], v[5]));
+            let pose = Quat { w: q[3], v: v3(q[4], q[5], q[6]) };
+            let old = pose * spin.axes.all();
+            let w = old.conj().rotate(turning);
+            // h / 2 = tan(z) / |w| with z = dt |w| / 2. Newton's method below needs z up to 0.8, so what spins
+            // faster than 400 rad/s in steps of 4 ms falls behind, but still keeps its energy.
+            let (mut y, most) = (w.dot(w) * T::of(0.25 * dt * dt), T::of(0.64));
+            let mut half = T::of(0.5 * dt);
+            if y.above(most) != 0 {
+                half = half * (most * y.recip()).clamp(T::of(0.0), one).root();
+                y = y.clamp(T::of(0.0), most);
             }
+            let over = T::of(10395.0) - y * (T::of(4725.0) - y * (T::of(210.0) - y));
+            half = half * (T::of(10395.0) - y * (T::of(1260.0) - y * T::of(21.0))) * over.recip();
+            let mut x = w;
+            let round = spin.rates == V3::ZERO;
+            if !round {
+                let a = spin.rates.all() * half;
+                for _ in 0..3 {
+                    let f = v3(w.x + a.x * x.y * x.z - x.x, w.y + a.y * x.z * x.x - x.y, w.z + a.z * x.x * x.y - x.z);
+                    // Newton's method: rows of the matrix are (1, -p.z, -p.y), (-q.z, 1, -q.x), (-r.y, -r.x, 1).
+                    let (p, q, r) = (x * a.x, x * a.y, x * a.z);
+                    let c = v3(one - q.x * r.x, q.z + q.x * r.y, q.z * r.x + r.y);
+                    let inv = (c.x - p.z * c.y - p.y * c.z).recip();
+                    let d = v3(
+                        f.x * c.x + f.y * (p.z + p.y * r.x) + f.z * (p.y + p.z * q.x),
+                        f.x * c.y + f.y * (one - p.y * r.y) + f.z * (q.x + p.y * q.z),
+                        f.x * c.z + f.y * (r.x + p.z * r.y) + f.z * (one - p.z * q.z),
+                    );
+                    x += d * inv;
+                }
+            }
+            let turn = x * half;
+            let size = (one + turn.dot(turn)).root().recip();
+            let turn = Quat { w: size, v: turn * size };
+            let new = (old * turn * spin.axes.conj().all()).normalized();
+            let mut after = turning;
+            if !round {
+                let m = spin.moments;
+                let l = turn.conj().rotate(v3(w.x * T::of(m.x), w.y * T::of(m.y), w.z * T::of(m.z)));
+                let w = v3(l.x * T::of(1.0 / m.x), l.y * T::of(1.0 / m.y), l.z * T::of(1.0 / m.z));
+                after = (new * spin.axes.all()).rotate(w);
+            }
+            let (mut p, mut u) = (at + speed * T::of(dt), speed);
+            if spin.com != V3::ZERO {
+                // The center of mass moves straight on.
+                let (arm, arm_after) = (pose.rotate(spin.com.all()), new.rotate(spin.com.all()));
+                let whole = speed + turning.cross(arm);
+                p = at + whole * T::of(dt) + arm - arm_after;
+                u = whole - after.cross(arm_after);
+            }
+            q.copy_from_slice(&[p.x, p.y, p.z, new.w, new.v.x, new.v.y, new.v.z]);
+            v.copy_from_slice(&[u.x, u.y, u.z, after.x, after.y, after.z]);
         }
     }
 

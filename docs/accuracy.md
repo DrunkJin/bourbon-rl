@@ -1,6 +1,6 @@
 # 접촉 정확도 비교
 
-교과서 공식으로 정답을 알 수 있는 장면 여섯 개를 이 시뮬레이터와 MuJoCo 4.2.0에서 똑같이 계산했습니다.
+교과서 공식으로 정답을 알 수 있는 장면 일곱 개를 이 시뮬레이터와 MuJoCo 4.2.0에서 똑같이 계산했습니다.
 측정 환경은 Apple M1, 스레드 1개입니다. 값은 오차이고 작을수록 정확합니다.
 
 ```sh
@@ -42,7 +42,7 @@ MuJoCo strict friction       1.49e-03     1.99e-03     2.99e-03     5.00e-03
 
 skid: A ball thrown at 5 m/s skids until it rolls at 5/7 of that: relative speed error.
 time step                        1 ms         2 ms         4 ms         8 ms
-bourbon                      1.39e-14     1.08e-14     6.09e-15     1.52e-14
+bourbon                      1.47e-14     6.71e-15     5.84e-15     2.49e-16
 bourbon rk4                  1.45e-14     1.39e-14     7.96e-15     1.33e-14
 MuJoCo default               5.93e-04     7.19e-04     1.16e-03     1.16e-03
 MuJoCo strict friction       6.19e-04     7.43e-04     1.87e-03     5.99e-03
@@ -61,11 +61,18 @@ bourbon rk4                  7.17e-13     2.82e-12     1.82e-11     4.28e-08
 MuJoCo default               9.91e-03     9.91e-03     9.91e-03     9.91e-03
 MuJoCo strict friction       9.91e-03     9.91e-03     9.91e-03     9.91e-03
 
+tumble: A 5 x 10 x 40 cm box spins 10 s in weightless space, first at 6 rad/s: relative change of its energy.
+time step                        1 ms         2 ms         4 ms         8 ms
+bourbon                      8.82e-13     3.90e-13     2.38e-13     1.40e-13
+bourbon rk4                  2.82e-12     7.03e-11     1.94e-09     5.69e-08
+MuJoCo default               1.93e-01     4.29e-01     1.07e+00     3.57e+00
+MuJoCo strict friction       1.93e-01     4.29e-01     1.07e+00     3.57e+00
+
 speed: steps per second of the ten-box stack, one thread
-bourbon                         94442
-bourbon rk4                     78574
-MuJoCo default                  87541
-MuJoCo strict friction          25587
+bourbon                         99462
+bourbon rk4                     79466
+MuJoCo default                  88419
+MuJoCo strict friction          25378
 ```
 
 ## 계산 방법
@@ -73,5 +80,8 @@ MuJoCo strict friction          25587
 - 접촉과 마찰은 투영 가우스-자이델 반복에 비선형 켤레 기울기 가속을 더해 풉니다(Silcowitz 등, 2010).
   접촉이 적으면 접촉 상태가 두 번 이어서 같을 때 연립방정식을 바로 풀고, 오차가 줄지 않으면 되돌립니다.
   물체끼리 쌓여 있으면 모든 접촉을 한꺼번에 푸는 뉴턴 단계를 섞고, 효과가 없으면 반복 계산만 씁니다.
+- 관절이 달리지 않은 자유 물체는, 힘과 접촉이 속도를 바꾼 다음 힘 없이 도는 운동을 따로 계산합니다. 오일러 방정식을 중점 규칙으로 풀어서
+  각운동량과 회전 에너지가 반올림 오차 안에서 그대로 남습니다(`tumble`). MuJoCo의 기본 적분기는 같은 장면에서 에너지가 늘고,
+  `integrator="implicitfast"`는 4 ms에서 10초 동안 48 %를 잃었습니다. 관절이 있는 로봇의 몸통에는 아직 적용하지 않았습니다.
 - `rk4`는 접촉이 없을 때 4차 룽게-쿠타를 씁니다. 접촉이 있어도 충돌이 없는 구간에서는 처음과 끝 속도의 평균으로 움직여 위치가 2차로 정확합니다.
 - 충돌하는 순간은 두 적분기 모두 1차입니다. 충돌이 중요하면 `dt`를 줄이세요.

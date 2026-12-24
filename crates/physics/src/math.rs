@@ -166,6 +166,28 @@ impl M3 {
     pub fn rotated(self, r: M3) -> M3 {
         r * self * r.transpose()
     }
+    /// Principal axes and moments of an inertia: a rotation `q` and `d` such that `diag(d)` rotated by `q`
+    /// is this symmetric matrix (Jacobi's method).
+    pub fn principal(self) -> (Quat, V3) {
+        let (mut q, mut m) = (Quat::IDENTITY, self);
+        let size = m.c.iter().map(|c| c.dot(*c)).sum::<f64>();
+        for sweep in 0..16 {
+            if (0..3).all(|k| m.c[k].get((k + 1) % 3).powi(2) <= 1e-32 * size) {
+                break;
+            }
+            // Turn about axis `k` so that the entry of the other two vanishes.
+            for k in (0..3).map(|k| (k + sweep) % 3) {
+                let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+                let angle = 0.5 * (2.0 * m.c[j].get(i)).atan2(m.c[i].get(i) - m.c[j].get(j));
+                // The smaller of the turns that do so keeps the order of the axes.
+                let angle = angle - std::f64::consts::FRAC_PI_2 * (angle / std::f64::consts::FRAC_PI_2).round();
+                let turn = Quat::axis_angle([V3::X, V3::Y, V3::Z][k], angle);
+                q = (q * turn).normalized();
+                m = self.rotated(q.conj().matrix());
+            }
+        }
+        (q, v3(m.c[0].x, m.c[1].y, m.c[2].z))
+    }
 }
 impl<T: Real> Mul<V3<T>> for M3<T> {
     type Output = V3<T>;

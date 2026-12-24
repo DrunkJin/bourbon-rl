@@ -257,6 +257,19 @@ pub enum Integrator {
     Rk4,
 }
 
+/// A free body that carries no joints.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spin {
+    pub joint: usize,
+    pub com: V3,
+    /// Principal axes of its inertia, and its moments about them.
+    pub axes: Quat,
+    pub moments: V3,
+    /// Change of each speed per product of the other two (Euler's equations): (I2 - I3) / I1, and so on. Zero
+    /// where all moments are equal.
+    pub rates: V3,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub dt: f64,
@@ -289,6 +302,9 @@ pub struct Model {
     pub(crate) trees: usize,
     /// Free joints of bodies that carry no other joint.
     pub loose: Vec<usize>,
+    /// How those bodies turn by themselves, and which bodies are parts of them.
+    pub spins: Vec<Spin>,
+    pub spinning: Vec<bool>,
     /// Coordinates of the joints with dry friction, which always take part in the solver. Then where
     /// the row of each starts if they are stored one after the other, and the coordinates there. At
     /// last how many ancestors, or they themselves, each two of them have in common.
@@ -343,6 +359,8 @@ impl Model {
             dof_tree: vec![],
             trees: 0,
             loose: vec![],
+            spins: vec![],
+            spinning: vec![],
             row_dofs: vec![],
             dry: vec![],
             dry_at: vec![],
@@ -520,6 +538,8 @@ impl Model {
         self.loose = (0..self.joints.len())
             .filter(|&i| self.joints[i].kind == JointKind::Free && !self.dof_parent.contains(&Some(self.joints[i].vadr + 5)))
             .collect();
+        self.spinning = vec![false; self.bodies.len()];
+        self.spins = self.loose.clone().into_iter().filter_map(|i| self.find_spin(i)).collect();
         let rubs = |j: &&Joint| j.kind != JointKind::Free && j.friction > 0.0;
         self.dry = self.joints.iter().filter(rubs).map(|j| j.vadr).collect();
         (self.dry_at, self.dry_dofs) = (vec![0], vec![]);
@@ -606,6 +626,32 @@ impl Model {
         }
         self.find_reach();
         self
+    }
+
+    fn find_spin(&mut self, joint: usize) -> Option<Spin> {
+        let j = self.joints[joint];
+        let mut parts = vec![(j.body, Pose::default())];
+        let mut at = 0;
+        while let Some(&(b, pose)) = parts.get(at) {
+            let below = (b + 1..self.bodies.len()).filter(|&c| self.bodies[c].parent == b);
+            parts.extend(below.map(|c| (c, pose * self.bodies[c].local)));
+            at += 1;
+        }
+        let mass: f64 = parts.iter().map(|(b, _)| self.bodies[*b].mass).sum();
+        let com = parts.iter().fold(V3::ZERO, |s, (b, p)| s + p.apply(self.bodies[*b].com) * self.bodies[*b].mass) * (1.0 / mass);
+        let inertia = parts.iter().fold(M3::default(), |s, (b, p)| {
+            let b = &self.bodies[*b];
+            s + b.inertia.rotated(p.q.matrix()) + M3::point_inertia(b.mass, p.apply(b.com) - com)
+        });
+        let (axes, m) = inertia.principal();
+        let (least, most) = (m.x.min(m.y).min(m.z), m.x.max(m.y).max(m.z));
+        if !(j.armature == 0.0 && least > 1e-9 * most && com.dot(com).is_finite()) {
+            return None;
+        }
+        parts.iter().for_each(|(b, _)| self.spinning[*b] = true);
+        let rates = v3((m.y - m.z) / m.x, (m.z - m.x) / m.y, (m.x - m.y) / m.z);
+        let round = most - least <= 1e-9 * most;
+        Some(Spin { joint, com, axes, moments: m, rates: if round { V3::ZERO } else { rates } })
     }
 
     fn find_reach(&mut self) {

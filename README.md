@@ -295,6 +295,7 @@ Error against textbook answers with a 4 ms time step:
 | Creep of a box resting on a slope, 10 s | 0 mm | 0 mm | 8.9 mm |
 | Ten-box tower, drift in 20 s | 0.0009 mm | 0.0009 mm | 6.1 mm |
 | 100 kg box on a 1 kg box | 0.00000002 mm | 0.00000002 mm | 9.9 mm |
+| Box spinning freely, change of energy in 10 s | 2e-11% | 2e-7% | 107% |
 
 These answers assume perfectly rigid bodies, while MuJoCo softens contacts on purpose, so the
 comparison favors bourbon. Method, all results, and limits: [docs/accuracy.md](docs/accuracy.md) (Korean).

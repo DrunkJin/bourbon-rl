@@ -536,11 +536,17 @@ impl Writer<'_> {
                 writeln!(s, "    let r{b} = matrix(q{b});").unwrap();
                 writeln!(s, "    var i{b} = offset(m{b}, com{b}) + r{b} * mat3x3f({}, {}, {}) * transpose(r{b});", v3s(i[0]), v3s(i[1]), v3s(i[2])).unwrap();
             }
-            writeln!(s, "    let ga{b} = al{b} - {};", v3s(m.gravity)).unwrap();
+            // Free bodies turn by themselves in `drift`.
+            let still = m.spinning[b];
+            writeln!(s, "    let ga{b} = {} - {};", if still { "vec3f()".into() } else { format!("al{b}") }, v3s(m.gravity)).unwrap();
             writeln!(s, "    let na{b} = i{b} * va{b} + cross(h{b}, vl{b});").unwrap();
             writeln!(s, "    let nl{b} = m{b} * vl{b} + cross(va{b}, h{b});").unwrap();
-            writeln!(s, "    var fa{b} = i{b} * aa{b} + cross(h{b}, ga{b}) + cross(va{b}, na{b}) + cross(vl{b}, nl{b});").unwrap();
-            writeln!(s, "    var fl{b} = m{b} * ga{b} + cross(aa{b}, h{b}) + cross(va{b}, nl{b});").unwrap();
+            if still {
+                writeln!(s, "    var fa{b} = cross(h{b}, ga{b});\n    var fl{b} = m{b} * ga{b};").unwrap();
+            } else {
+                writeln!(s, "    var fa{b} = i{b} * aa{b} + cross(h{b}, ga{b}) + cross(va{b}, na{b}) + cross(vl{b}, nl{b});").unwrap();
+                writeln!(s, "    var fl{b} = m{b} * ga{b} + cross(aa{b}, h{b}) + cross(va{b}, nl{b});").unwrap();
+            }
             if self.extras.wrench {
                 let at = |k: usize| format!("inp[{}u * par.n + env]", wrench_at + 6 * b + k);
                 writeln!(s, "    let xf{b} = vec3f({}, {}, {});", at(0), at(1), at(2)).unwrap();
@@ -686,9 +692,13 @@ impl Writer<'_> {
             }
             writeln!(s, ";\n    v[{k}] = v{k};").unwrap();
         }
-        s.push_str("}\nfn move_joints() {\n");
-        for j in &m.joints {
+        s.push_str("}\nfn move_joints(last: bool) {\n");
+        for (i, j) in m.joints.iter().enumerate() {
             let (a, d) = (j.qadr, j.vadr);
+            if let Some(spin) = m.spins.iter().find(|s| s.joint == i) {
+                writeln!(s, "    if last {{ drift({a}u, {d}u, {}, {}, {}, {}); }} else {{", quat(spin.axes), v3s(spin.moments),
+                    v3s(spin.rates), v3s(spin.com)).unwrap();
+            }
             if j.kind == JointKind::Free {
                 for k in 0..3 {
                     writeln!(s, "    q[{}] += DT * v[{}];", a + k, d + k).unwrap();
@@ -696,6 +706,9 @@ impl Writer<'_> {
                 writeln!(s, "    let t{d} = normalize(qmul(rotvec(DT * vec3f(v[{}], v[{}], v[{}])), vec4f(q[{}], q[{}], q[{}], q[{}])));",
                     d + 3, d + 4, d + 5, a + 4, a + 5, a + 6, a + 3).unwrap();
                 writeln!(s, "    q[{}] = t{d}.w; q[{}] = t{d}.x; q[{}] = t{d}.y; q[{}] = t{d}.z;", a + 3, a + 4, a + 5, a + 6).unwrap();
+                if m.spins.iter().any(|s| s.joint == i) {
+                    s.push_str("    }\n");
+                }
             } else {
                 writeln!(s, "    q[{a}] += DT * v[{d}];").unwrap();
             }
@@ -709,7 +722,7 @@ impl Writer<'_> {
             writeln!(s, "        let turn{i} = rotvec(DT * vec3f(v[{}], v[{}], v[{}]));", d + 3, d + 4, d + 5).unwrap();
             writeln!(s, "        let arm{i} = rot(vec4f(q[{}], q[{}], q[{}], q[{}]), {});", a + 4, a + 5, a + 6, a + 3, v3s(com)).unwrap();
         }
-        s.push_str("        move_joints();\n        w = true_w;\n        velocities();\n");
+        s.push_str("        move_joints(false);\n        w = true_w;\n        velocities();\n");
         for (i, j) in loose() {
             let d = j.vadr;
             writeln!(s, "        let spin{i} = vec3f(v[{}], v[{}], v[{}]);", d + 3, d + 4, d + 5).unwrap();
@@ -719,7 +732,7 @@ impl Writer<'_> {
                 writeln!(s, "        v[{}] += lag{i}.{x}; v[{}] = new{i}.{x};", d + k, d + 3 + k).unwrap();
             }
         }
-        s.push_str("    } else {\n        velocities();\n    }\n    move_joints();\n");
+        s.push_str("    } else {\n        velocities();\n    }\n    move_joints(true);\n");
         if self.extras.bases {
             s.push_str(
                 "    for (var i = 0u; i < NBASE; i += 13u) {\n\

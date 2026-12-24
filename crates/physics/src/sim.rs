@@ -713,6 +713,13 @@ impl Sim {
             self.limits.clear();
             self.joint_held.fill(Default::default());
         }
+        if model.integrator == Integrator::SemiImplicit {
+            self.tree.drift(model);
+            self.advance_bases(dt);
+            self.time += dt;
+            self.forward();
+            return;
+        }
         let v = std::mem::take(&mut self.tree.v);
         match start {
             Some(v0) if self.is_smooth(&v0, &v) => {
@@ -759,7 +766,7 @@ impl Sim {
     /// Constraint-free acceleration at the current state. Expects fresh kinematics.
     fn acceleration(&mut self) -> Vec<f64> {
         let model = self.shared_model();
-        self.tree.compute_bias(model);
+        self.tree.compute_bias(model, false);
         self.tree.compute_mass(model);
         let mut f: Vec<f64> = self.tree.qfrc.iter().zip(&self.tree.bias).map(|(a, b)| a - b).collect();
         for j in &self.model.joints {
@@ -2156,13 +2163,14 @@ impl Team {
             if sims.iter().any(|s| s.shifted) {
                 gather(&mut t.q, sims, |s| &s.q);
             }
-            Tree::advance(&mut t.q, &t.v, model, model.dt);
+            t.drift(model);
             t.forward(model, None);
         }
         for (i, s) in sims.iter_mut().enumerate() {
             let to = &mut s.tree;
             let sv = |x: Sv<Lanes>| Sv { a: x.a.lane(i), l: x.l.lane(i) };
             scatter(&mut to.q, &t.q, |x| x.lane(i));
+            scatter(&mut to.v, &t.v, |x| x.lane(i));
             scatter(&mut to.pose, &t.pose, |x| x.lane(i));
             scatter(&mut to.turn, &t.turn, |x| M3 { c: x.c.map(|c| c.lane(i)) });
             scatter(&mut to.s, &t.s, sv);

@@ -65,6 +65,21 @@ def test_free_motion_agrees():
     assert s[1].device == "gpu"
 
 
+def test_free_bodies_tumble_the_same():
+    w = bb.World(dt=.004, gravity=(0, 0, 0), ground=False)
+    w.body("plank", at=(0, 0, 0), free=True).box((.05, .1, .4), mass=1)
+    w.body("hammer", at=(5, 0, 0), free=True).box((.05, .1, .4), mass=1, at=(.2, 0, .1), rotation=bb.euler(.3, .5, 0))
+    sims = [bb.Sim(w, 4, device=d) for d in ("cpu", "gpu")]
+    for s in sims:
+        v = s.read("v")
+        v[:, 3:6] = v[:, 9:12] = (3, 2, 5)
+        s.write(np.ones(4, bool), s.read("q"), v)
+        s.step(substeps=500)
+    for field in ("q", "v"):
+        a, b = (s.read(field) for s in sims)
+        assert np.abs(a - b).max() < 1e-3
+
+
 def legged(**options):
     w = bb.World(dt=.004, solver_iterations=5000, **options)  # Solve every impact fully.
     base = w.body("base", at=(0, 0, .43), free=True).box((.4, .2, .1), mass=5)
