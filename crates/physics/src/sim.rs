@@ -189,7 +189,7 @@ impl Touch {
     /// was added to the old ones.
     #[inline(always)]
     fn update(&mut self, speed: [f64; 4]) -> [f64; 4] {
-        let normal = (self.lambda[0] + (self.target[0] - speed[0]) * self.inv_diag[0]).max(0.0);
+        let mut normal = (self.lambda[0] + (self.target[0] - speed[0]) * self.inv_diag[0]).max(0.0);
         let dn = normal - self.lambda[0];
         // Friction: solve both tangents, then project onto the cone.
         let mut t1 = self.lambda[1] + (self.target[1] - speed[1] - self.cross[0] * dn) * self.inv_diag[1];
@@ -199,14 +199,33 @@ impl Touch {
             // It slides. Friction then acts against the velocity, so both tangents need the same
             // scale: with their own, the direction would depend on where the tangents point.
             let k = self.slide;
-            t1 = self.lambda[1] + (self.target[1] - speed[1] - self.cross[0] * dn) * k;
-            t2 = self.lambda[2] + (self.target[2] - speed[2] - self.cross[1] * dn) * k;
-            let square = t1 * t1 + t2 * t2;
+            let tangents = |normal: f64| {
+                let dn = normal - self.lambda[0];
+                let t1 = self.lambda[1] + (self.target[1] - speed[1] - self.cross[0] * dn) * k;
+                let t2 = self.lambda[2] + (self.target[2] - speed[2] - self.cross[1] * dn) * k;
+                (t1, t2, t1 * t1 + t2 * t2)
+            };
+            let mut square;
+            (t1, t2, square) = tangents(normal);
+            // Friction grows with the normal impulse, and also acts along the normal: it presses the foot of
+            // a leaning leg into the ground, or lifts it. If it lifts more than the normal impulse itself, the
+            // two chase each other forever, even for a single contact. So where it lifts by at least half
+            // as much, look for the normal impulse with the friction that comes with it.
+            if square > 0.0 {
+                let along = (self.cross[0] * t1 + self.cross[1] * t2) / square.sqrt();
+                let felt = self.diag[0] + self.friction * along;
+                if felt > 1.5 * self.diag[0] {
+                    let had = self.diag[0] * self.lambda[0] + self.cross[0] * self.lambda[1] + self.cross[1] * self.lambda[2];
+                    normal = ((self.target[0] - speed[0] + had) / felt).max(0.0);
+                    (t1, t2, square) = tangents(normal);
+                }
+            }
+            let max = self.friction * normal;
             let s = if square > max * max { max / square.sqrt() } else { 1.0 };
             t1 *= s;
             t2 *= s;
         }
-        self.step = [dn, t1 - self.lambda[1], t2 - self.lambda[2], 0.0];
+        self.step = [normal - self.lambda[0], t1 - self.lambda[1], t2 - self.lambda[2], 0.0];
         self.lambda = [normal, t1, t2, 0.0];
         self.step
     }
@@ -2451,6 +2470,34 @@ mod tests {
         }
         assert!((s.pose[base].q.rotate(V3::X) - v3(4.5f64.cos(), 4.5f64.sin(), 0.0)).norm() < 1e-6);
         *s.q.last().unwrap()
+    }
+
+    /// Friction that lifts a sliding foot more than its normal impulse does.
+    #[test]
+    fn normal_impulse_and_friction_do_not_chase_each_other() {
+        let a = [[1.0, 1.2, 0.0], [1.2, 3.0, 0.0], [0.0, 0.0, 3.0]];
+        let mut t = Touch {
+            at: 0,
+            len: 0,
+            friction: 1.0,
+            lambda: [0.0; 4],
+            target: [0.0; 4],
+            diag: [1.0, 3.0, 3.0, 0.0],
+            inv_diag: [1.0, 1.0 / 3.0, 1.0 / 3.0, 0.0],
+            slide: 1.0 / 3.0,
+            cross: [1.2, 0.0],
+            step: [0.0; 4],
+            search: [0.0; 4],
+        };
+        let mut speed = [-0.3, -5.0, 0.0, 0.0];
+        for _ in 0..20 {
+            let d = t.update(speed);
+            for (s, a) in speed.iter_mut().zip(a) {
+                *s += a[0] * d[0] + a[1] * d[1] + a[2] * d[2];
+            }
+        }
+        assert!(speed[0].abs() < 1e-12 && (t.lambda[0] - 0.3 / 2.2).abs() < 1e-12, "{speed:?} {:?}", t.lambda);
+        assert!((t.lambda[1] - t.lambda[0]).abs() < 1e-12 && speed[1] < 0.0);
     }
 
     /// What was learned from quiet steps says nothing about a load that is new.
