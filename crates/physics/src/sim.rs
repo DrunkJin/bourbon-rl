@@ -100,6 +100,10 @@ pub struct Sim {
     touches: Vec<Touch>,
     packed: Vec<[f64; 4]>,
     packed_dof: Vec<u32>,
+    /// For contacts that share bodies and normal: rows of the relative turning, and where the rows of the
+    /// first contact are and its point.
+    turn: Vec<[f64; 4]>,
+    anchor: (usize, V3),
     /// Impulses of the last step on each joint: dry friction, lower limit, upper limit.
     joint_impulse: Vec<[f64; 3]>,
     /// Velocities as the solver sees them, see `solve_constraints`. Then their conjugate search
@@ -332,6 +336,8 @@ impl Sim {
             touches: vec![],
             packed: vec![],
             packed_dof: vec![],
+            turn: vec![],
+            anchor: (0, V3::ZERO),
             joint_impulse: vec![[0.0; 3]; model.joints.len()],
             w: vec![0.0; nv],
             search_w: vec![0.0; nv],
@@ -676,13 +682,15 @@ impl Sim {
         }
     }
 
-    /// Append what an impulse at the point `p` of `body` along `dirs` does to the solver's
-    /// velocities. It only reaches the coordinates that move the body.
-    fn pack(&mut self, body: usize, p: V3, dirs: &[V3; 3], sign: f64) {
+    /// Append what an impulse on `body` along `dirs` does to the solver's velocities. `part` tells which
+    /// velocity it acts on, from the motion of the body by each coordinate. Only the coordinates that
+    /// move the body are reached.
+    #[inline(always)]
+    fn pack(&mut self, body: usize, part: impl Fn(Sv) -> V3, dirs: &[V3; 3], sign: f64) {
         let model = self.shared_model();
         let (chain, at) = (model.chain(body), self.packed.len());
         for &d in chain {
-            let v = self.tree.s[d as usize].velocity_at(p) * sign;
+            let v = part(self.tree.s[d as usize]) * sign;
             self.packed.push([dirs[0].dot(v), dirs[1].dot(v), dirs[2].dot(v), 0.0]);
         }
         self.packed_dof.extend_from_slice(chain);
@@ -699,13 +707,13 @@ impl Sim {
         }
     }
 
-    /// Append the rows for the relative velocity of B against A along `dirs` at `p`. Returns
-    /// the part of that velocity that comes from moving bases, which the rows do not see.
-    fn touch(&mut self, body_a: usize, body_b: usize, p: V3, dirs: [V3; 3], friction: f64, impulse: [f64; 3]) -> [f64; 3] {
+    /// `pack` for the velocity of B against A.
+    #[inline(always)]
+    fn pack_pair(&mut self, body_a: usize, body_b: usize, part: impl Fn(Sv) -> V3, dirs: &[V3; 3]) {
         let at = self.packed.len();
-        self.pack(body_a, p, &dirs, -1.0);
+        self.pack(body_a, &part, dirs, -1.0);
         let middle = self.packed.len();
-        self.pack(body_b, p, &dirs, 1.0);
+        self.pack(body_b, &part, dirs, 1.0);
         // Bodies of one tree share the coordinates nearest to its root.
         let (a, b) = self.packed_dof[at..].split_at(middle - at);
         let shared = a.iter().zip(b).take_while(|(a, b)| a == b).count();
@@ -718,6 +726,44 @@ impl Sim {
             }
             self.packed.drain(middle..middle + shared);
             self.packed_dof.drain(middle..middle + shared);
+        }
+    }
+
+    /// Append the rows for the relative velocity of B against A along `dirs` at `p`. Returns
+    /// the part of that velocity that comes from moving bases, which the rows do not see.
+    /// `same` counts the contacts before this one between the same bodies with the same `dirs`, and
+    /// `more` those after it.
+    fn touch(
+        &mut self,
+        (body_a, body_b): (usize, usize),
+        p: V3,
+        dirs: [V3; 3],
+        friction: f64,
+        impulse: [f64; 3],
+        (same, more): (usize, usize),
+    ) -> [f64; 3] {
+        let at = self.packed.len();
+        if same + more < 2 {
+            self.pack_pair(body_a, body_b, |s| s.velocity_at(p), &dirs);
+        } else if same == 0 {
+            // The velocity at another point is that at this one plus a turn times the way between them.
+            self.pack_pair(body_a, body_b, |s| s.a, &dirs);
+            self.turn.clear();
+            self.turn.extend_from_slice(&self.packed[at..]);
+            self.packed.truncate(at);
+            self.packed_dof.truncate(at);
+            self.pack_pair(body_a, body_b, |s| s.velocity_at(p), &dirs);
+            self.anchor = (at, p);
+        } else {
+            let (first, from) = self.anchor;
+            let (n, way) = (self.turn.len(), dirs.map(|d| d.dot(p - from)));
+            self.packed.extend_from_within(first..first + n);
+            self.packed_dof.extend_from_within(first..first + n);
+            for (x, b) in self.packed[at..].iter_mut().zip(&self.turn) {
+                x[0] = madd(b[1], way[2], madd(-b[2], way[1], x[0]));
+                x[1] = madd(b[2], way[0], madd(-b[0], way[2], x[1]));
+                x[2] = madd(b[0], way[1], madd(-b[1], way[0], x[2]));
+            }
         }
         let (mut diag, mut cross) = ([0.0; 4], [0.0; 2]);
         for x in &self.packed[at..] {
@@ -846,11 +892,22 @@ impl Sim {
             return;
         }
         self.w.copy_from_slice(&self.tree.free_w);
+        // Contacts between the same bodies with the same normal follow each other.
+        let (mut same, mut more) = (0, 0);
         for i in 0..self.contacts.len() {
             let c = self.contacts[i];
             let (a, b) = (model.geoms[c.geom_a].body, model.geoms[c.geom_b].body);
+            if more > 0 {
+                (same, more) = (same + 1, more - 1);
+            } else {
+                same = 0;
+                more = self.contacts[i + 1..]
+                    .iter()
+                    .take_while(|o| (o.geom_a, o.geom_b, o.n) == (c.geom_a, c.geom_b, c.n))
+                    .count();
+            }
             let (t1, t2) = c.n.tangents();
-            let drift = self.touch(a, b, c.p, [c.n, t1, t2], c.friction, c.impulse)[0];
+            let drift = self.touch((a, b), c.p, [c.n, t1, t2], c.friction, c.impulse, (same, more))[0];
             let t = &mut self.touches[i];
             t.target[0] += target(c.gap);
             let speed = t.velocity(&self.packed, &self.packed_dof, &self.w)[0] + drift;
