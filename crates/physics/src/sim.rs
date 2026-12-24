@@ -1424,7 +1424,7 @@ impl Sim {
             }
             // They pass each other so closely for so long that they count as touching.
             looks += 1;
-            if looks == 256 {
+            if looks == 128 {
                 meet = true;
             }
             // They cannot meet before they came as much closer along any direction as they are apart there.
