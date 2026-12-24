@@ -31,6 +31,7 @@ pub fn data(r: &Recording) -> String {
     let mut geoms = String::new();
     let mut plane = false;
     for g in &r.model.geoms {
+        let mut solid = String::new();
         let (kind, size) = match g.shape {
             Shape::Plane => {
                 plane = true;
@@ -40,11 +41,17 @@ pub fn data(r: &Recording) -> String {
             Shape::Sphere { r } => ("sphere", [r, r, r]),
             Shape::Capsule { r, half } => ("capsule", [r, r, half]),
             Shape::Box { half } => ("box", half.array()),
+            Shape::Hull(ref h) => {
+                let points: Vec<f32> = h.points.iter().flat_map(|p| p.array()).map(|x| x as f32).collect();
+                let faces: Vec<&[usize]> = (0..h.planes.len()).map(|f| h.face(f)).collect();
+                solid = format!(",\"v\":{points:?},\"f\":{faces:?}");
+                ("hull", [1.0; 3])
+            }
         };
         let (p, q, c) = (g.local.p, g.local.q, g.color);
         write!(
             geoms,
-            "{}{{\"k\":\"{kind}\",\"b\":{},\"s\":{size:?},\"p\":{:?},\"q\":[{},{},{},{}],\"c\":{c:?}}}",
+            "{}{{\"k\":\"{kind}\",\"b\":{},\"s\":{size:?},\"p\":{:?},\"q\":[{},{},{},{}],\"c\":{c:?}{solid}}}",
             if geoms.is_empty() { "" } else { "," }, g.body, p.array(), q.v.x, q.v.y, q.v.z, q.w
         )
         .unwrap();

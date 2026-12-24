@@ -186,6 +186,18 @@ fn stiff_position_drive_tracks() {
     assert!((s.joint_q(j) - 0.7).abs() < 1e-3);
 }
 
+/// A stone with 40 corners.
+fn pebble() -> Hull {
+    let points: Vec<V3> = (0..40)
+        .map(|i| {
+            let (z, a) = ((i as f64 + 0.5) / 20.0 - 1.0, 2.4 * i as f64);
+            let r = (1.0 - z * z).sqrt();
+            v3(0.12 * r * a.cos(), 0.1 * r * a.sin(), 0.08 * z)
+        })
+        .collect();
+    Hull::new(&points, 64).unwrap().0
+}
+
 /// Every pair type: overlapping shapes must separate, with the normal from A to B.
 #[test]
 fn all_primitive_pairs_separate() {
@@ -193,9 +205,10 @@ fn all_primitive_pairs_separate() {
         Shape::Sphere { r: 0.1 },
         Shape::Capsule { r: 0.07, half: 0.1 },
         Shape::Box { half: v3(0.1, 0.12, 0.08) },
+        Shape::Hull(Arc::new(pebble())),
     ];
-    for a in shapes {
-        for b in shapes {
+    for a in &shapes {
+        for b in &shapes {
             for k in 0..20 {
                 let t = k as f64;
                 let dir = v3(t.sin(), (1.3 * t).cos(), (0.7 * t).sin()).unit_or(V3::X);
@@ -204,7 +217,7 @@ fn all_primitive_pairs_separate() {
                 for (i, shape) in [a, b].into_iter().enumerate() {
                     let body = m.body(WORLD, dir * (0.1 * i as f64));
                     m.joint(body, Joint::free());
-                    m.geom(body, Geom::new(shape, 1.0));
+                    m.geom(body, Geom::new(shape.clone(), 1.0));
                 }
                 let mut s = sim(m);
                 let spin = Quat::from_rotvec(v3(t, 0.5 * t, -t));

@@ -726,10 +726,10 @@ impl Sim {
                 }
             }
             self.hits.clear();
-            match (&model.terrain, ga.shape, gb.shape) {
-                (Some(t), Shape::Terrain, other) => t.collide(&other, &pb, MARGIN, &mut self.hits),
+            match (&model.terrain, &ga.shape, &gb.shape) {
+                (Some(t), Shape::Terrain, other) => t.collide(other, &pb, MARGIN, &mut self.hits),
                 (Some(t), other, Shape::Terrain) => {
-                    t.collide(&other, &pa, MARGIN, &mut self.hits);
+                    t.collide(other, &pa, MARGIN, &mut self.hits);
                     self.hits.iter_mut().for_each(|h| h.n = -h.n);
                 }
                 _ => collide(&ga.shape, &pa, &gb.shape, &pb, MARGIN, &mut self.hits),

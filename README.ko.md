@@ -65,15 +65,17 @@ run = bb.train(Balance, live=True)
 - **3D**: `world.body("body", free=True)`
 - **고정된 벽과 발판**: `world.fixed.box(...)`
 - **튕김**: 도형에 `bounce=0.8`
+- **메시**: `.mesh("part.stl", mass=1, scale=.001)`. STL, OBJ, MSH 파일이나 점 배열을 받습니다. 꼭짓점이 최대 64개인 볼록 껍질로 부딪히므로
+  오목한 곳은 메워집니다. 속이 빈 물체는 여러 메시로 나누어 주세요. 끝이 평평한 원기둥은 `.cylinder(시작, 끝, radius=r)`입니다.
 - **선택하는 행동**: 과제에 `choices = {"move": ["left", "stay", "right"]}`를 적고 `s.chose("move", "left")`로 읽습니다.
 - **모터 없이 밀기**: `control`에서 `s.push("player", force)`
 - **여러 에이전트**: `@bb.task(world, agents=2)`. 신경망 하나가 모든 에이전트를 맡아 자기 자신과 겨룹니다.
 - **역할별 신경망**: `@bb.task(world, roles={"tagger": 1, "runner": 2})`. 역할마다 관측, 행동, 보상, 신경망이 따로입니다. 예제: [examples/tag.py](examples/tag.py)
 - **지형**: `world.terrain(heights, cell=0.1)`
-- **URDF**: `bb.load_urdf("robot.urdf")`. 지원하지 않는 요소를 만나면 무시하지 않고 오류를 냅니다.
+- **URDF**: `bb.load_urdf("robot.urdf")`. 충돌 메시와 `package://` 경로도 읽습니다. 지원하지 않는 요소를 만나면 무시하지 않고 오류를 냅니다.
 - **MuJoCo 파일**: `bb.load_mjcf("robot.xml", keyframe="home")`. 모터와 접촉 규칙, 키프레임까지 가져옵니다. 행동 -1~1은 모터의 조종 범위
   전체이고, 0이면 서보가 시작 자세를 지킵니다. Gymnasium의 Ant, Half Cheetah, Hopper, Walker, Humanoid 파일로 질량, 자세, 관절 가속도,
-  부딪히는 도형 쌍이 MuJoCo와 같은지 시험했습니다. 충돌 메시, 텐던, 볼 관절, equality처럼 지원하지 않는 요소는 한 번에 모아 오류로
+  부딪히는 도형 쌍이 MuJoCo와 같은지 시험했습니다. 메시는 MuJoCo처럼 볼록 껍질로 부딪힙니다. 텐던, 볼 관절, equality처럼 지원하지 않는 요소는 한 번에 모아 오류로
   알려 주고, `strict=False`면 빼고 불러옵니다. 접촉은 여기서는 단단하고 MuJoCo에서는 무르므로, 접촉이 있는 움직임은 비슷하지만 같지는
   않습니다. 바닥이 없는 파일에는 `ground=True`로 바닥을 깝니다. 예제: [examples/hound.py](examples/hound.py)
 - **관절의 마찰과 스프링**: `.hinge("knee", friction=.1, stiffness=20, rest=.3)`. `friction`보다 작은 토크로는 관절이 움직이지 않습니다.
@@ -235,7 +237,7 @@ MuJoCo는 접촉을 일부러 부드럽게 다루므로 단단한 물체를 정�
 
 - Apple M1에서 시험했고, CI가 Windows(x86-64), Linux(x86-64, ARM), macOS에서도 시험을 돌립니다. CI에는 GPU가 없습니다.
 - 같은 시드라도 CPU 종류가 다르면 학습 결과가 조금 달라집니다.
-- 메시 충돌, 닫힌 고리 관절, 유연체, 카메라 영상 관측은 지원하지 않습니다.
+- 메시는 볼록 껍질로만 부딪힙니다. 닫힌 고리 관절, 유연체, 카메라 영상 관측은 지원하지 않습니다.
 - 학습 알고리즘은 PPO 하나입니다. 한 과제에서 연속값 행동과 선택 행동을 섞을 수 없습니다.
 - 여러 에이전트의 한 판은 모두 함께 끝납니다. 상대는 항상 최신 정책이며, 과거 정책과 섞어 겨루는 기능은 아직 없습니다.
 - MP4는 H.264 형식입니다. 나라와 용도에 따라 특허 사용 조건이 적용될 수 있습니다. HTML 리플레이에는 해당하지 않습니다.

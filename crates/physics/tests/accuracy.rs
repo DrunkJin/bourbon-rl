@@ -81,10 +81,10 @@ fn on_plane(dt: f64, integrator: Integrator, mu: f64, tilt: f64, bodies: &[(Shap
     m.gravity = v3(9.81 * tilt.sin(), 0.0, -9.81 * tilt.cos());
     let ground = m.ground();
     m.geoms[ground].friction = mu;
-    for &(shape, mass, z) in bodies {
-        let b = m.body(WORLD, v3(0.0, 0.0, z));
+    for (shape, mass, z) in bodies {
+        let b = m.body(WORLD, v3(0.0, 0.0, *z));
         m.joint(b, Joint::free());
-        m.geom(b, Geom::new(shape, mass).friction(mu));
+        m.geom(b, Geom::new(shape.clone(), *mass).friction(mu));
     }
     Sim::new(Arc::new(m.finalize()))
 }
@@ -109,8 +109,8 @@ fn rk4_slides_and_rolls_exactly_under_constant_force() {
 #[test]
 fn stacks_and_heavy_loads_stand_at_large_steps() {
     let cube = Shape::Box { half: v3(0.1, 0.1, 0.1) };
-    let tower: Vec<_> = (0..10).map(|i| (cube, 1.0, 0.1 + 0.2 * i as f64)).collect();
-    let heavy = vec![(cube, 1.0, 0.1), (cube, 100.0, 0.3)];
+    let tower: Vec<_> = (0..10).map(|i| (cube.clone(), 1.0, 0.1 + 0.2 * i as f64)).collect();
+    let heavy = vec![(cube.clone(), 1.0, 0.1), (cube, 100.0, 0.3)];
     for bodies in [tower, heavy] {
         for integrator in [Integrator::SemiImplicit, Integrator::Rk4] {
             let mut s = on_plane(0.008, integrator, 0.8, 0.0, &bodies);
@@ -140,11 +140,11 @@ fn separate_objects_do_not_depend_on_joint_order() {
         };
         for body in [a, b] {
             m.joint(body, Joint::free());
-            m.geom(body, ball);
+            m.geom(body, ball.clone());
         }
         for body in [a.max(b) + 1, a.max(b) + 2] {
             m.joint(body, Joint::hinge(V3::Y).limit(-1.0, 1.0));
-            m.geom(body, ball);
+            m.geom(body, ball.clone());
         }
         let mut s = Sim::new(Arc::new(m.finalize()));
         s.v[3] = 1.0;

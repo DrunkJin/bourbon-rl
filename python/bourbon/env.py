@@ -174,7 +174,8 @@ class Sim:
         at, reach = self.read("position")[0], 0.3
         for b in self.world.bodies[1:]:
             for s in b.shapes:
-                size = np.linalg.norm(s[1]) + np.linalg.norm(s[2])
+                # A mesh is given by its points, the others by up to three lengths.
+                size = np.linalg.norm(s[1], axis=-1).max() + np.linalg.norm(s[2])
                 reach = max(reach, np.linalg.norm(at[b.index] - at[1]) + size)
         return min(max(2.5 * reach, 1.5), 25)
 

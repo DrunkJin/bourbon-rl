@@ -1,6 +1,8 @@
 //! Static height field on a regular grid, with each cell split into two triangles.
 
 use crate::collide::Hit;
+use crate::convex::{keep, ANYWHERE};
+use crate::hull::{Hull, MAX_CORNERS};
 use crate::math::*;
 use crate::model::Shape;
 
@@ -91,6 +93,7 @@ impl Terrain {
                 }
             }
             Shape::Box { half } => self.cuboid(half, pose, margin, out),
+            Shape::Hull(ref h) => self.hull(h, pose, margin, out),
             Shape::Plane | Shape::Terrain => {}
         }
     }
@@ -147,6 +150,62 @@ impl Terrain {
         }
     }
 
+    fn hull(&self, hull: &Hull, pose: &Pose, margin: f64, out: &mut Vec<Hit>) {
+        let mut spots = [Hit { p: V3::ZERO, n: V3::Z, gap: 0.0, feature: 0 }; MAX_CORNERS];
+        let (mut count, mut deepest) = (0, margin);
+        let (mut lo, mut hi) = (pose.p, pose.p);
+        for (k, p) in hull.points.iter().enumerate() {
+            let p = pose.apply(*p);
+            lo = v3(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+            let (h, n) = self.sample(p.x, p.y);
+            let gap = (p.z - h) * n.z;
+            if gap < margin {
+                deepest = deepest.min(gap);
+                spots[count] = Hit { p: p - n * (0.5 * gap), n, gap, feature: k as u32 };
+                count += 1;
+            }
+        }
+        keep(&spots[..count], ANYWHERE, out);
+        // Terrain peaks poking into a downward face between the corners.
+        let up = pose.q.conj().rotate(V3::Z);
+        for j in self.nodes(lo.y, hi.y, self.origin.1, self.ny) {
+            for i in self.nodes(lo.x, hi.x, self.origin.0, self.nx) {
+                let p = self.node(i, j);
+                if p.z < lo.z - margin {
+                    continue;
+                }
+                let x = pose.inverse_apply(p);
+                let (mut below, mut inside) = ((f64::MIN, V3::Z), true);
+                for (n, d) in &hull.planes {
+                    let gap = n.dot(x) - d;
+                    if n.dot(up) < -0.5 {
+                        if gap > below.0 {
+                            below = (gap, *n);
+                        }
+                    } else if gap > 0.0 {
+                        inside = false;
+                        break;
+                    }
+                }
+                let (gap, n) = below;
+                // Nodes level with the corners add nothing to them.
+                if inside && gap > f64::MIN && gap < deepest - 1e-3 {
+                    let n = -pose.q.rotate(n);
+                    let feature = (MAX_CORNERS + j * self.nx + i) as u32;
+                    out.push(Hit { p: p + n * (0.5 * gap), n, gap, feature });
+                }
+            }
+        }
+    }
+
+    /// Numbers of the grid lines between two coordinates.
+    fn nodes(&self, lo: f64, hi: f64, origin: f64, n: usize) -> std::ops::Range<usize> {
+        let first = ((lo - origin) / self.cell).ceil().max(0.0) as usize;
+        let last = ((hi - origin) / self.cell).floor().min((n - 1) as f64);
+        first..(last + 1.0).max(0.0) as usize
+    }
+
     fn cuboid(&self, half: V3, pose: &Pose, margin: f64, out: &mut Vec<Hit>) {
         let mut deepest = margin;
         let (mut lo, mut hi) = (pose.p, pose.p);
@@ -172,13 +231,8 @@ impl Terrain {
         }
         let up = r.c[axis] * r.c[axis].z.signum();
         let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-        let nodes = |lo: f64, hi: f64, origin: f64, n: usize| {
-            let first = ((lo - origin) / self.cell).ceil().max(0.0) as usize;
-            let last = ((hi - origin) / self.cell).floor().min((n - 1) as f64);
-            first..(last + 1.0).max(0.0) as usize
-        };
-        for j in nodes(lo.y, hi.y, self.origin.1, self.ny) {
-            for i in nodes(lo.x, hi.x, self.origin.0, self.nx) {
+        for j in self.nodes(lo.y, hi.y, self.origin.1, self.ny) {
+            for i in self.nodes(lo.x, hi.x, self.origin.0, self.nx) {
                 let p = self.node(i, j);
                 if p.z < lo.z - margin {
                     continue;

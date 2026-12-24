@@ -4,12 +4,14 @@ MJCF files are read in mjcf.py.
 """
 import ctypes as C
 import math
+import os
 import warnings
 import xml.etree.ElementTree as ET
 
 import numpy as np
 
 from ._lib import Handle, array, lib, vec
+from .mesh import load_mesh
 
 AXES = {"x": (1, 0, 0), "y": (0, 1, 0), "z": (0, 0, 1),
         "-x": (-1, 0, 0), "-y": (0, -1, 0), "-z": (0, 0, -1)}
@@ -17,7 +19,7 @@ COLORS = {"red": (.85, .25, .2), "green": (.25, .7, .35), "blue": (.2, .45, .85)
           "yellow": (.92, .75, .2), "orange": (.93, .5, .15), "white": (.9, .9, .9),
           "gray": (.5, .52, .55), "black": (.15, .16, .18)}
 FREE, HINGE, SLIDE = 0, 1, 2
-PLANE, SPHERE, CAPSULE, BOX = 0, 1, 2, 3
+PLANE, SPHERE, CAPSULE, BOX, HULL = 0, 1, 2, 3, 4
 GROUND = (0, -1)  # Stands for the ground or terrain among (body, shape) numbers.
 
 
@@ -62,6 +64,13 @@ def _between(a, b):
     q = np.array([1 + d[2], -d[1], d[0], 0.0])  # Shortest rotation from z to d.
     q = np.array([0, 1.0, 0, 0]) if np.linalg.norm(q) < 1e-9 else q / np.linalg.norm(q)
     return (a + b) / 2, q, n / 2
+
+
+def _prism(radius, half):
+    """Points of a cylinder along z, which is a prism with 32 sides."""
+    a = np.arange(32) * (math.pi / 16)
+    ring = np.stack([radius * np.cos(a), radius * np.sin(a), np.full(32, half)], 1)
+    return np.concatenate([ring, ring * (1, 1, -1)])
 
 
 class Body:
@@ -143,6 +152,31 @@ class Body:
         center, q, half = _between(start, end)
         return self._shape(CAPSULE, (radius, half, 0), center, q, mass, friction, color, collide,
                            bounce)
+
+    def cylinder(self, start, end, radius, mass=0.0, friction=0.8, color=None, collide=True,
+                 bounce=0.0):
+        """Cylinder with flat ends from `start` to `end`. It collides as a prism with 32 sides.
+
+        A capsule is faster, and rolls more smoothly.
+        """
+        center, q, half = _between(start, end)
+        return self._shape(HULL, _prism(radius, half), center, q, mass, friction, color, collide,
+                           bounce)
+
+    def mesh(self, source, mass=0.0, at=(0, 0, 0), rotation=None, scale=1.0, friction=0.8,
+             color=None, collide=True, bounce=0.0):
+        """Convex hull of a mesh: an STL, OBJ, or MSH file, or an array of points (n, 3).
+
+        The hull is what a tight sheet around the mesh would enclose, so holes and hollows are
+        filled. Give a hollow thing as several meshes. The hull gets at most 64 corners, and
+        leaves out details smaller than 0.2 % of its size. `scale` is one factor or three; use
+        0.001 for files in millimeters.
+        """
+        points = load_mesh(source)[0] if isinstance(source, (str, os.PathLike)) else np.array(source, float)
+        if points.ndim != 2 or points.shape[1] != 3:
+            raise ValueError(f"the points of a mesh must have shape (n, 3), not {points.shape}")
+        return self._shape(HULL, points * np.asarray(scale, float), at, rotation, mass, friction, color,
+                           collide, bounce)
 
     def inertial(self, mass, com=(0, 0, 0), inertia=(1e-3, 1e-3, 1e-3, 0, 0, 0)):
         """Set mass properties directly: inertia is (xx, yy, zz, xy, xz, yz) about `com`."""
@@ -256,9 +290,13 @@ class World:
                 shape, size, at, q, mass, friction, color, collide, bounce = s
                 if self._contacts:
                     collide = (b.index, k) in used
-                lib.rl_model_geom(model, b.index, shape, vec(size, 3, "size"), vec(at, 3, "at"),
-                                  vec(q, 4, "rotation"), mass, friction, bounce, _color(color),
-                                  collide, C.byref(i))
+                place = vec(at, 3, "at"), vec(q, 4, "rotation")
+                rest = mass, friction, bounce, _color(color), collide, C.byref(i)
+                if shape == HULL:
+                    points = array(size, np.float64, np.shape(size), "points")
+                    lib.rl_model_hull(model, b.index, points.ctypes.data, len(points), 0, *place, *rest)
+                else:
+                    lib.rl_model_geom(model, b.index, shape, vec(size, 3, "size"), *place, *rest)
                 geoms[b.index, k] = i.value
             if b.mass_properties:
                 mass, com, inertia = b.mass_properties
@@ -297,8 +335,32 @@ def quadruped():
 
 # URDF -------------------------------------------------------------------------
 
+def _mesh_file(name, folder):
+    """Where a mesh of a URDF file is. Packages are looked for in the folders above the file."""
+    name = name.removeprefix("file://")
+    package = name.startswith("package://")
+    if package:
+        name = name.removeprefix("package://")
+    if os.path.isabs(name):
+        return name
+    if folder is None:
+        raise ValueError(f"the mesh {name!r} is not an absolute path; pass the name of the URDF file "
+                         "instead of its text")
+    if not package:
+        return os.path.join(folder, name)
+    up = folder
+    while True:
+        # The folder of the package may have another name than the package.
+        for path in (os.path.join(up, name), os.path.join(up, *name.split("/")[1:])):
+            if os.path.isfile(path):
+                return path
+        if os.path.dirname(up) == up:
+            raise ValueError(f"package://{name} is not in the folders above {folder}")
+        up = os.path.dirname(up)
+
+
 def load_urdf(source, floating=True, at=(0, 0, 0), skip_meshes=False, cylinders="capsule", **options):
-    """Load links, joints, inertia, and box/sphere/cylinder/capsule collision shapes.
+    """Load links, joints, inertia, and collision shapes.
 
     `source` is a file, or the XML text itself. URDF names no motors, so add them:
 
@@ -306,8 +368,10 @@ def load_urdf(source, floating=True, at=(0, 0, 0), skip_meshes=False, cylinders=
         for joint, effort in robot.efforts.items():
             robot.motor(joint, force=effort)        # or servo(...)
 
-    Anything that would silently change the physics raises an error. Collision meshes are not
-    supported: `skip_meshes=True` leaves them out. Cylinders become capsules of equal length.
+    Anything that would silently change the physics raises an error. Meshes (STL, OBJ) collide as
+    their convex hulls; `skip_meshes=True` leaves them out. `package://` is looked for around the
+    file. Cylinders become capsules of equal length, unless they are wider than long or you ask for
+    `cylinders="hull"`: a prism with 32 sides, slower but with flat ends.
     `robot.efforts` holds the effort limit of each joint that has one. A floating base is a free
     body: s.q starts with its position (3) and quaternion (4), then one value per joint.
     `options` go to World.
@@ -316,8 +380,9 @@ def load_urdf(source, floating=True, at=(0, 0, 0), skip_meshes=False, cylinders=
     root = ET.fromstring(source) if text else ET.parse(source).getroot()
     if root.tag != "robot":
         raise ValueError(f"{'the text' if text else source} is not URDF")
-    if cylinders != "capsule":
-        raise ValueError("cylinders can only be approximated as 'capsule'")
+    if cylinders not in ("capsule", "hull"):
+        raise ValueError("cylinders must be 'capsule' or 'hull'")
+    folder = None if text else os.path.dirname(os.path.abspath(source))
     numbers = lambda text: [float(x) for x in text.split()]
 
     def origin(e):
@@ -355,18 +420,23 @@ def load_urdf(source, floating=True, at=(0, 0, 0), skip_meshes=False, cylinders=
                 b.sphere(float(g.get("radius")), at=p)
             elif g.tag in ("cylinder", "capsule"):
                 radius, half = float(g.get("radius")), float(g.get("length")) / 2
+                if g.tag == "cylinder" and (cylinders == "hull" or half - radius < 1e-3):
+                    b._shape(HULL, _prism(radius, half), p, q, 0.0, 0.8, None, True)
+                    continue
                 if g.tag == "cylinder":
                     half -= radius  # Keep the overall length.
                     warnings.warn(f"link {b.name!r}: cylinder approximated by a capsule")
-                if half < 1e-3:
-                    raise ValueError(f"link {b.name!r}: cylinder is too short for a capsule")
                 b._shape(CAPSULE, (radius, half, 0), p, q, 0.0, 0.8, None, True)
             elif g.tag == "mesh" and skip_meshes:
                 warnings.warn(f"link {b.name!r}: collision mesh skipped")
+            elif g.tag == "mesh":
+                try:
+                    path = _mesh_file(g.get("filename"), folder)
+                    b.mesh(path, at=p, rotation=q, scale=numbers(g.get("scale", "1 1 1")))
+                except (OSError, ValueError) as e:
+                    raise ValueError(f"link {b.name!r}: {e}; skip_meshes=True leaves out all meshes") from None
             else:
-                raise ValueError(f"link {b.name!r}: collision <{g.tag}> is not supported"
-                                 + ("; pass skip_meshes=True to leave it out"
-                                    if g.tag == "mesh" else ""))
+                raise ValueError(f"link {b.name!r}: collision <{g.tag}> is not supported")
         i = link.find("inertial")
         if i is not None:
             com, q = origin(i)

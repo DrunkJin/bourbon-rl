@@ -81,9 +81,9 @@ impl<'a> Scene<'a> {
 
     fn items(&self, frame: usize) -> Items {
         let mut items = vec![];
-        let mut add = |shape: Shape, pose: Pose, color: [f32; 3]| {
+        let mut add = |shape: &Shape, pose: Pose, color: [f32; 3]| {
             items.push(Item {
-                shape,
+                shape: shape.clone(),
                 pose,
                 inv: pose.q.conj(),
                 bound: shape.bounding_radius(),
@@ -92,11 +92,11 @@ impl<'a> Scene<'a> {
         };
         for g in &self.rec.model.geoms {
             if !matches!(g.shape, Shape::Plane | Shape::Terrain) {
-                add(g.shape, self.rec.frames[frame][g.body] * g.local, g.color);
+                add(&g.shape, self.rec.frames[frame][g.body] * g.local, g.color);
             }
         }
         if let Some(p) = self.rec.goals[frame] {
-            add(Shape::Sphere { r: 0.03 }, Pose { p, q: Quat::IDENTITY }, [0.2, 0.9, 0.35]);
+            add(&Shape::Sphere { r: 0.03 }, Pose { p, q: Quat::IDENTITY }, [0.2, 0.9, 0.35]);
         }
         let n = items.len().max(1) as f64;
         let center = items.iter().fold(V3::ZERO, |s, i| s + i.pose.p) * (1.0 / n);
@@ -345,6 +345,10 @@ impl Item {
             return None;
         }
         match self.shape {
+            Shape::Hull(ref h) => {
+                let (o, d) = (self.inv.rotate(-c), self.inv.rotate(d));
+                hull(o, d, h).map(|(t, n)| (t, self.pose.q.rotate(n)))
+            }
             Shape::Sphere { r } => sphere(-c, d, r).map(|(t, n)| (t, n)),
             Shape::Capsule { r, half } => {
                 let (o, d) = (self.inv.rotate(-c), self.inv.rotate(d));
@@ -385,6 +389,26 @@ fn capsule(o: V3, d: V3, r: f64, half: f64) -> Option<(f64, V3)> {
     }
     let ends = [-half, half].map(|z| sphere(o - V3::Z * z, d, r));
     ends.into_iter().flatten().min_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+fn hull(o: V3, d: V3, h: &Hull) -> Option<(f64, V3)> {
+    let (mut near, mut far, mut normal) = (f64::NEG_INFINITY, f64::INFINITY, V3::Z);
+    for &(n, top) in &h.planes {
+        let (toward, above) = (n.dot(d), n.dot(o) - top);
+        if toward.abs() < 1e-12 {
+            if above > 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let t = -above / toward;
+        if toward > 0.0 {
+            far = far.min(t);
+        } else if t > near {
+            (near, normal) = (t, n);
+        }
+    }
+    (near <= far && near > 0.0).then_some((near, normal))
 }
 
 fn cuboid(o: V3, d: V3, h: V3) -> Option<(f64, V3)> {

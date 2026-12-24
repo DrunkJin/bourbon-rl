@@ -71,6 +71,11 @@ int rl_model_geom(rl_model *, size_t body, int shape, const double size[3],
                   const double position[3] /* or NULL */, const double quaternion[4] /* or NULL */,
                   double mass, double friction, double bounce /* 0..1 */, const float color[3] /* or NULL */, int collide,
                   size_t *id);
+/* Convex hull of points (x, y, z each): what a mesh collides as. corners: 4 to 64, 0 means 64. */
+int rl_model_hull(rl_model *, size_t body, const double *points, size_t count, size_t corners,
+                  const double position[3] /* or NULL */, const double quaternion[4] /* or NULL */,
+                  double mass, double friction, double bounce /* 0..1 */, const float color[3] /* or NULL */, int collide,
+                  size_t *id);
 /* Let two geoms collide. After the first call, only pairs given this way do. */
 int rl_model_pair(rl_model *, size_t geom_a, size_t geom_b, double friction);
 int rl_model_terrain(rl_model *, size_t nx, size_t ny, double cell, double x, double y,
