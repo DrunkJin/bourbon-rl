@@ -554,7 +554,8 @@ fn instances(sim: &Sim, goal: Option<V3>) -> (Vec<Vec<Instance>>, bool) {
             color,
         });
     };
-    for (g, &pose) in sim.model.geoms.iter().zip(&sim.geom_pose) {
+    for g in &sim.model.geoms {
+        let pose = sim.pose[g.body] * g.local;
         match g.shape {
             Shape::Plane => has_ground |= g.body == WORLD,
             Shape::Terrain => {}

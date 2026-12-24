@@ -40,7 +40,7 @@ pub fn collide(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, margin: f64, out: &mu
         }
         (Sphere { r }, Box { half }) => point_box(a.p, *r, b, *half, 0, out),
         (Capsule { r, half: h }, Box { half }) => capsule_box(a, *r, *h, b, *half, margin, out),
-        (Box { half: ha }, Box { half: hb }) => box_box(a, *ha, b, *hb, out),
+        (Box { half: ha }, Box { half: hb }) => box_box(a, *ha, b, *hb, margin, out),
         (Plane, Hull(h)) => convex::plane_hull(a, h, b, margin, out),
         (Sphere { r }, Hull(h)) => convex::ball_hull(a.p, *r, h, b, 0, out),
         (Capsule { r, half }, Hull(h)) => {
@@ -300,38 +300,58 @@ struct Corner {
     out: u32,
 }
 
-fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, out: &mut Vec<Hit>) {
+fn box_box(a: &Pose, ha: V3, b: &Pose, hb: V3, margin: f64, out: &mut Vec<Hit>) {
     let (ra, rb) = (a.q.matrix(), b.q.matrix());
     let d = b.p - a.p;
-    let extent = |r: &M3, h: V3, n: V3| {
-        r.c[0].dot(n).abs() * h.x + r.c[1].dot(n).abs() * h.y + r.c[2].dot(n).abs() * h.z
-    };
-    let separation = |n: V3| d.dot(n).abs() - extent(&ra, ha, n) - extent(&rb, hb, n);
-
-    // Separating axis test: 6 face axes, then 9 edge pairs.
+    // Separating axis test: 6 face axes, then 9 edge pairs. In the axes of A and B, everything
+    // follows from the center distance `t` and the cosines `c` between the axes.
+    let t = ra.c.map(|x| x.dot(d));
+    let c = ra.c.map(|x| rb.c.map(|y| x.dot(y)));
+    let size = c.map(|r| r.map(f64::abs));
+    let (ha3, hb3) = (ha.array(), hb.array());
     let mut face = (f64::NEG_INFINITY, 0usize);
     for i in 0..6 {
-        let n = if i < 3 { ra.c[i] } else { rb.c[i - 3] };
-        let s = separation(n);
+        let s = if i < 3 {
+            let r = size[i];
+            t[i].abs() - ha3[i] - (r[0] * hb3[0] + r[1] * hb3[1] + r[2] * hb3[2])
+        } else {
+            let j = i - 3;
+            let along = t[0] * c[0][j] + t[1] * c[1][j] + t[2] * c[2][j];
+            along.abs() - hb3[j] - (size[0][j] * ha3[0] + size[1][j] * ha3[1] + size[2][j] * ha3[2])
+        };
         // Small bias keeps the reference face stable between steps.
         if s > face.0 + 1e-6 {
             face = (s, i);
         }
+        if s >= margin {
+            return;
+        }
     }
     let mut edge = (f64::NEG_INFINITY, 0usize, 0usize, V3::Z);
     for i in 0..3 {
+        let (i1, i2) = ((i + 1) % 3, (i + 2) % 3);
         for j in 0..3 {
-            let c = ra.c[i].cross(rb.c[j]);
-            let len = c.norm();
-            if len < 1e-3 {
+            // Length of the cross product of the two axes, squared.
+            let square = 1.0 - c[i][j] * c[i][j];
+            if square < 1e-6 {
                 continue;
             }
-            let n = c * (1.0 / len);
-            let s = separation(n);
-            if s > edge.0 {
-                edge = (s, i, j, n);
+            let (j1, j2) = ((j + 1) % 3, (j + 2) % 3);
+            let s = (t[i2] * c[i1][j] - t[i1] * c[i2][j]).abs()
+                - (ha3[i1] * size[i2][j] + ha3[i2] * size[i1][j])
+                - (hb3[j1] * size[i][j2] + hb3[j2] * size[i][j1]);
+            let len = square.sqrt();
+            // Only edges that beat the faces count, see below.
+            if s > edge.0.max(face.0 + 1e-3) * len {
+                edge = (s / len, i, j, V3::Z);
             }
         }
+    }
+    if edge.0 >= margin {
+        return;
+    }
+    if edge.0 > f64::NEG_INFINITY {
+        edge.3 = ra.c[edge.1].cross(rb.c[edge.2]).unit_or(V3::Z);
     }
     // Edge contact must be clearly better, since a face gives a full manifold.
     if edge.0 > face.0 + 1e-3 {

@@ -57,7 +57,10 @@ pub struct Sim {
     /// External world-frame (force, torque about the center of mass) per body.
     pub xfrc: Vec<(V3, V3)>,
     pub pose: Vec<Pose>,
-    pub geom_pose: Vec<Pose>,
+    /// Poses of the geoms that can touch something. All others are at `pose[g.body] * g.local`.
+    geom_pose: Vec<Pose>,
+    /// Rotation of each body as a matrix.
+    turn: Vec<M3>,
     /// Pose of each body in its parent when all joints are zero; starts as in the model.
     local: Vec<Pose>,
     /// Velocity (of the origin, angular) of still bodies that are being moved, now and wanted.
@@ -226,7 +229,8 @@ impl Sim {
             qfrc: vec![0.0; nv],
             xfrc: vec![(V3::ZERO, V3::ZERO); nb],
             pose: vec![Pose::default(); nb],
-            geom_pose: vec![Pose::default(); model.geoms.len()],
+            geom_pose: model.geoms.iter().map(|g| g.local).collect(),
+            turn: vec![Quat::IDENTITY.matrix(); nb],
             local: vec![Pose::default(); nb],
             glide: vec![(V3::ZERO, V3::ZERO); nb],
             glide_next: vec![(V3::ZERO, V3::ZERO); nb],
@@ -376,7 +380,13 @@ impl Sim {
         let model = &*self.model;
         for b in 1..model.bodies.len() {
             let body = &model.bodies[b];
-            let mut pose = self.pose[body.parent] * self.local[b];
+            let (parent, local) = (self.pose[body.parent], self.local[b]);
+            let mut turn = self.turn[body.parent];
+            let mut pose = Pose { p: parent.p + turn * local.p, q: parent.q };
+            if local.q != Quat::IDENTITY {
+                pose.q = parent.q * local.q;
+                turn = pose.q.matrix();
+            }
             let mut vel = self.body_v[body.parent];
             let mut acc = self.body_a[body.parent];
             if self.gliding && body.parent == WORLD {
@@ -393,6 +403,7 @@ impl Sim {
                             p: v3(q[0], q[1], q[2]),
                             q: Quat { w: q[3], v: v3(q[4], q[5], q[6]) }.normalized(),
                         };
+                        turn = pose.q.matrix();
                         for (k, e) in [V3::X, V3::Y, V3::Z].into_iter().enumerate() {
                             self.s[va + k] = Sv { a: V3::ZERO, l: e };
                             self.s[va + 3 + k] = Sv { a: e, l: pose.p.cross(e) };
@@ -403,10 +414,11 @@ impl Sim {
                         acc = acc + Sv { a: V3::ZERO, l: lin.cross(ang) };
                     }
                     JointKind::Hinge => {
-                        let anchor = pose.apply(j.anchor);
-                        let axis = pose.q.rotate(j.axis);
+                        let anchor = pose.p + turn * j.anchor;
+                        let axis = turn * j.axis;
                         pose.q = (pose.q * Quat::axis_angle(j.axis, self.q[qa])).normalized();
-                        pose.p = anchor - pose.q.rotate(j.anchor);
+                        turn = pose.q.matrix();
+                        pose.p = anchor - turn * j.anchor;
                         let s = Sv { a: axis, l: anchor.cross(axis) };
                         self.s[va] = s;
                         let sv = s * self.v[va];
@@ -414,7 +426,7 @@ impl Sim {
                         vel = vel + sv;
                     }
                     JointKind::Slide => {
-                        let axis = pose.q.rotate(j.axis);
+                        let axis = turn * j.axis;
                         pose.p += axis * self.q[qa];
                         let s = Sv { a: V3::ZERO, l: axis };
                         self.s[va] = s;
@@ -425,16 +437,22 @@ impl Sim {
                 }
             }
             self.pose[b] = pose;
+            self.turn[b] = turn;
             self.body_v[b] = vel;
             self.body_a[b] = acc;
             self.inertia[b] = SpatialInertia::new(
                 body.mass,
-                pose.apply(body.com),
-                S3::rotated(&body.inertia, &pose.q.matrix()),
+                pose.p + turn * body.com,
+                S3::rotated(&body.inertia, &turn),
             );
         }
-        for (g, out) in model.geoms.iter().zip(&mut self.geom_pose) {
-            *out = self.pose[g.body] * g.local;
+        for &g in &model.live_geoms {
+            let Geom { body, local, .. } = model.geoms[g];
+            let (pose, q) = (&self.pose[body], &local.q);
+            self.geom_pose[g] = Pose {
+                p: pose.p + self.turn[body] * local.p,
+                q: if *q == Quat::IDENTITY { pose.q } else { pose.q * *q },
+            };
         }
         self.seen.0.clone_from(&self.q);
         self.seen.1.clone_from(&self.v);
@@ -450,8 +468,10 @@ impl Sim {
             let v = self.body_v[b];
             let mut f = i.apply(self.body_a[b] + gravity) + v.cross_force(i.apply(v));
             let (force, torque) = self.xfrc[b];
-            let com = self.pose[b].apply(model.bodies[b].com);
-            f = f - Sv { a: torque + com.cross(force), l: force };
+            if (force, torque) != (V3::ZERO, V3::ZERO) {
+                let com = self.pose[b].apply(model.bodies[b].com);
+                f = f - Sv { a: torque + com.cross(force), l: force };
+            }
             self.force[b] = f;
         }
         for b in (1..model.bodies.len()).rev() {
@@ -994,13 +1014,17 @@ impl Sim {
         self.start_w.copy_from_slice(&self.w);
         let mut last_newton = f64::INFINITY;
         let mut helped = false;
+        let mut stuck = 0;
         // Number of sweeps at which the next Newton step comes.
         let mut due = if self.newton.useful && self.newton.rest == 0 { SWEEPS } else { usize::MAX };
         self.newton.rest = self.newton.rest.saturating_sub(1);
         for k in 0..model.solver_iterations {
             let (energy, change) = self.sweep();
+            // Nothing will come of constraints that contradict each other, like a body stuck in a gap
+            // that is too small: each sweep pushes as hard as the one before.
+            stuck = if (energy - last_energy).abs() < 1e-9 * energy { stuck + 1 } else { 0 };
             // The last operation must be a sweep, which leaves every impulse in its cone.
-            if change <= tolerance || k + 1 == model.solver_iterations {
+            if change <= tolerance || k + 1 == model.solver_iterations || stuck == 3 {
                 if helped && due != usize::MAX && change <= tolerance {
                     self.newton.failed = 0;
                 }

@@ -287,6 +287,8 @@ pub struct Model {
     pub pair_friction: Vec<f64>,
     /// Square of the distance between the centers beyond which the pair cannot touch.
     pub(crate) pair_reach: Vec<f64>,
+    /// Geoms that can touch something and move.
+    pub(crate) live_geoms: Vec<usize>,
     pub nq: usize,
     pub nv: usize,
 }
@@ -328,6 +330,7 @@ impl Model {
             pairs: vec![],
             pair_friction: vec![],
             pair_reach: vec![],
+            live_geoms: vec![],
             nq: 0,
             nv: 0,
         }
@@ -562,5 +565,10 @@ impl Model {
         let radius = |g: usize| self.geoms[g].shape.bounding_radius();
         self.pair_reach =
             self.pairs.iter().map(|&(a, b)| (radius(a) + radius(b) + crate::sim::MARGIN).powi(2)).collect();
+        let mut live: Vec<usize> = self.pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+        live.retain(|&g| self.geoms[g].body != WORLD);
+        live.sort_unstable();
+        live.dedup();
+        self.live_geoms = live;
     }
 }
