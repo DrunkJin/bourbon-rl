@@ -36,7 +36,9 @@ const SWEEPS: usize = 3;
 /// Most constraints for which it pays to work out how each acts on all others.
 const MOST_INFLUENCE: usize = 48;
 /// How hard contacts push back in Newton steps, relative to what stops one body.
-const STIFF: f64 = 1e6;
+const STIFF: f64 = 2.5e4;
+/// The same where Newton steps decide which contacts are open or slide.
+const JUDGE: f64 = 2.0;
 /// Newton steps begin when more sweeps are left than this many times the price of one.
 const NEWTON_PAYS: f64 = 3.0;
 /// The bodies are put in a better order where factors take this many times the work of the matrix.
@@ -466,8 +468,11 @@ struct Newton {
     first: Vec<usize>,
     /// Force and stiffness of the springs of contacts and limits.
     springs: Vec<[f64; 4]>,
-    limit_force: Vec<f64>,
+    limit_springs: Vec<f64>,
     stiff: Vec<[f64; 4]>,
+    /// Impulses on the way. They may pull, and leave the friction cones.
+    trial: Vec<[f64; 4]>,
+    limit_trial: Vec<f64>,
     /// Velocities on the way, before, and the step.
     x: Vec<f64>,
     old: Vec<f64>,
@@ -1315,7 +1320,13 @@ impl Sim {
         // Error before the last jump, until the next sweep judges it.
         let mut jumped = None;
         // Number of sweeps at which Newton steps are worth a try.
-        let mut due = if by_influence || self.newton.rest > 0 { usize::MAX } else { SWEEPS };
+        let faces = !by_influence && self.rests_on_faces();
+        let mut due = match () {
+            _ if by_influence => usize::MAX,
+            _ if faces => SWEEPS - 1,
+            _ if self.newton.rest > 0 => usize::MAX,
+            _ => SWEEPS,
+        };
         self.newton.rest = self.newton.rest.saturating_sub(1);
         // Sweeps that Newton steps may still cost.
         let mut budget = sweeps as f64;
@@ -1384,11 +1395,12 @@ impl Sim {
             }
             if k + 1 >= due {
                 // Worth its price only while each time takes most of the error away. Otherwise the
-                // contacts are changing state: leave them to the sweeps, for some time steps too.
+                // contacts are changing state: leave them to the sweeps, for some time steps too. In a stack
+                // of faces one failure says little about the next step.
                 let w = &mut self.newton;
                 if energy > 0.3 * last_newton || budget < 0.0 {
                     due = usize::MAX;
-                    w.failed = (2 * w.failed).clamp(1, 32);
+                    w.failed = if faces { 0 } else { (2 * w.failed).clamp(1, 32) };
                     w.rest = w.failed;
                     continue;
                 }
@@ -1425,6 +1437,14 @@ impl Sim {
             }
         }
         first
+    }
+
+    /// Do most bodies touch with whole faces, like boxes in a stack? Then sweeps take long, and Newton
+    /// steps mostly work.
+    fn rests_on_faces(&self) -> bool {
+        let same = |c: &[Contact]| (c[0].geom_a, c[0].geom_b) == (c[1].geom_a, c[1].geom_b) && c[0].n == c[1].n;
+        let n = self.contacts.len();
+        n >= 3 * self.model.trees && 3 * self.contacts.windows(2).filter(|c| same(c)).count() >= 2 * n
     }
 
     /// How many sweeps take about as long as one Newton step. Also finds the shape of its matrix.
@@ -1470,11 +1490,12 @@ impl Sim {
     /// Solve for all contacts together, for problems with many of them. Sweeps pass a load on from
     /// contact to contact, while this sees a whole stack at once.
     ///
-    /// As if springs held each contact to its target speed, `STIFF` times harder than needed to stop
-    /// one body, on top of the present impulses. With friction limited by the present normal
-    /// impulses, the velocities then minimize a convex function, whose second derivative jumps
-    /// where a contact opens or slides (the augmented Lagrangian). Newton steps with a line search
-    /// always go down there. The new impulses are those of the springs.
+    /// A primal-dual active set method. As if springs held each contact to its target speed, on top of the
+    /// impulses found so far, starting with the present ones: each step solves for the velocities, and what
+    /// the springs then push are the next impulses. So they need not be very hard, `STIFF` times what stops
+    /// one body. Which contacts are open or slide is judged at the scale of a single body, `JUDGE`: at that
+    /// of the springs, the smallest error of a speed would open contacts that carry a load. Friction is
+    /// limited by the normal impulse of the step before.
     ///
     /// Returns how many sweeps would have taken as long, at most little more than `budget`.
     #[inline(never)]
@@ -1492,6 +1513,10 @@ impl Sim {
         w.speed.extend(self.touches.iter().map(|t| (t.velocity(packed, dofs, &w.x), [0.0; 4])));
         w.limit_speed.clear();
         w.limit_speed.extend(self.limits.iter().map(|r| (r.velocity(column, column_dof, &w.x), 0.0)));
+        w.trial.clear();
+        w.trial.extend(self.touches.iter().map(|t| t.lambda));
+        w.limit_trial.clear();
+        w.limit_trial.extend(self.limits.iter().map(|r| r.lambda));
         for step in 0..NEWTON_STEPS {
             if step > 0 && spent > budget {
                 break;
@@ -1503,26 +1528,24 @@ impl Sim {
             w.stiff.resize(self.touches.len() + self.limits.len(), [f64::NAN; 4]);
             let (stiff, stiff_limits) = w.stiff.split_at_mut(self.touches.len());
             w.springs.clear();
-            for ((t, (speed, _)), old) in self.touches.iter().zip(&w.speed).zip(stiff) {
-                // At first go by the state after the sweeps: the springs are so hard that what is
-                // left of the error would open half of the contacts.
-                let spring = Spring::new(t, *speed, step == 0);
+            for (((t, (speed, _)), trial), old) in self.touches.iter().zip(&w.speed).zip(&w.trial).zip(stiff) {
+                let spring = Spring::new(t, *trial, *speed);
                 let [k11, k12, k22] = spring.tangent;
-                let now = if spring.force == [0.0; 4] { [0.0; 4] } else { [spring.normal, k11, k12, k22] };
+                let now = [spring.normal, k11, k12, k22];
                 same &= now == *old;
                 *old = now;
                 w.springs.push(spring.force);
             }
-            w.limit_force.clear();
-            for ((r, (speed, _)), old) in self.limits.iter().zip(&w.limit_speed).zip(stiff_limits) {
-                let k = STIFF * r.inv_diag;
-                let wanted = r.lambda - k * (speed - r.target);
-                let force = r.clip(wanted);
-                let holds = if step == 0 { r.holds() } else { force == wanted };
-                let now = [if holds { k } else { 0.0 }, 0.0, 0.0, 0.0];
+            w.limit_springs.clear();
+            for (((r, (speed, _)), trial), old) in self.limits.iter().zip(&w.limit_speed).zip(&w.limit_trial).zip(stiff_limits) {
+                let off = r.inv_diag * (speed - r.target);
+                let judged = trial - JUDGE * off;
+                let most = r.clip(judged);
+                let holds = most == judged;
+                let now = [if holds { STIFF * r.inv_diag } else { 0.0 }, 0.0, 0.0, 0.0];
                 same &= now == *old;
                 *old = now;
-                w.limit_force.push(if step == 0 && holds { wanted } else { force });
+                w.limit_springs.push(if holds { trial - STIFF * off } else { most });
             }
             // It is the mass matrix, here the identity, and the springs.
             if !same {
@@ -1565,7 +1588,7 @@ impl Sim {
                     }
                 }
             }
-            for ((r, force), [k, ..]) in self.limits.iter().zip(&w.limit_force).zip(stiff_limits) {
+            for ((r, force), [k, ..]) in self.limits.iter().zip(&w.limit_springs).zip(stiff_limits) {
                 r.push(*force, column, column_dof, &mut w.d);
                 if same || *k == 0.0 {
                     continue;
@@ -1590,59 +1613,30 @@ impl Sim {
             for (r, (_, change)) in self.limits.iter().zip(&mut w.limit_speed) {
                 *change = r.velocity(column, column_dof, &w.d);
             }
-            // Slope of the function at a part of the step.
-            let (along, across) = (dot(&w.d, &w.d), dot(&w.d, &w.x) - dot(&w.d, &self.tree.free_w));
-            let slope = |part: f64| {
-                let mut sum = across + part * along;
-                for (t, (v, d)) in self.touches.iter().zip(&w.speed) {
-                    let f = Spring::new(t, std::array::from_fn(|k| v[k] + part * d[k]), false).force;
-                    sum -= d[0] * f[0] + d[1] * f[1] + d[2] * f[2];
-                }
-                for (r, (v, d)) in self.limits.iter().zip(&w.limit_speed) {
-                    sum -= d * r.clip(r.lambda - STIFF * r.inv_diag * (v + part * d - r.target));
-                }
-                sum
-            };
-            let mut part = 1.0;
-            if step > 0 {
-                let (mut low, mut high) = ((0.0, slope(0.0)), (1.0, slope(1.0)));
-                let enough = 0.1 * low.1.abs();
-                // It rises again before the end of the step: look for the lowest point.
-                if high.1 > enough {
-                    for _ in 0..8 {
-                        let split = low.0 - low.1 * (high.0 - low.0) / (high.1 - low.1);
-                        let margin = 0.1 * (high.0 - low.0);
-                        part = split.clamp(low.0 + margin, high.0 - margin);
-                        let s = slope(part);
-                        if s.abs() <= enough {
-                            break;
-                        }
-                        if s < 0.0 {
-                            low = (part, s);
-                        } else {
-                            high = (part, s);
-                        }
-                    }
-                }
-            }
-            axpy(part, &w.d, &mut w.x);
+            axpy(1.0, &w.d, &mut w.x);
             let mut most = 0.0f64;
-            for (v, d) in &mut w.speed {
+            // The springs give way as the speeds change. Impulses that pull are kept for now: with others,
+            // the velocities would not belong to them.
+            let changes = w.speed.iter_mut().zip(w.trial.iter_mut().zip(&w.springs)).zip(&w.stiff);
+            for (((v, d), (trial, f)), [kn, k11, k12, k22]) in changes {
+                *trial = [f[0] - kn * d[0], f[1] - k11 * d[1] - k12 * d[2], f[2] - k12 * d[1] - k22 * d[2], 0.0];
                 for k in 0..3 {
-                    v[k] += part * d[k];
+                    v[k] += d[k];
                     most = most.max(d[k].abs());
                 }
             }
-            for (v, d) in &mut w.limit_speed {
-                *v += part * *d;
+            let changes = w.limit_speed.iter_mut().zip(w.limit_trial.iter_mut().zip(&w.limit_springs));
+            for (((v, d), (trial, f)), [k, ..]) in changes.zip(&w.stiff[self.touches.len()..]) {
+                *trial = f - k * *d;
+                *v += *d;
                 most = most.max(d.abs());
             }
-            if !downhill.is_finite() || step > 0 && part == 1.0 && most < tolerance {
+            if !downhill.is_finite() || step > 0 && most < tolerance {
                 break;
             }
         }
 
-        // The impulses of the springs, and the velocities that belong to exactly those. `slope` and
+        // These impulses inside their cones, and the velocities that belong to exactly those. `slope` and
         // `curve` compare them with the old ones.
         self.w.copy_from_slice(&self.tree.free_w);
         let mut slope = 0.0;
@@ -1650,10 +1644,11 @@ impl Sim {
         w.kept.extend(self.touches.iter().map(|t| t.lambda));
         w.kept_limits.clear();
         w.kept_limits.extend(self.limits.iter().map(|r| r.lambda));
-        for ((t, old), (v, _)) in self.touches.iter_mut().zip(&w.kept).zip(&w.speed) {
-            let mut new = Spring::new(t, *v, false).force;
-            // Its friction was limited by the old normal impulse. Only within the cone of the new one
-            // is every mix of the two allowed.
+        for ((t, old), trial) in self.touches.iter_mut().zip(&w.kept).zip(&w.trial) {
+            let mut new = *trial;
+            new[0] = new[0].max(0.0);
+            // Its friction was limited by the normal impulse before. Only within the cone of the new one
+            // is every mix with the old impulse allowed.
             let (size, max) = ((new[1] * new[1] + new[2] * new[2]).sqrt(), t.friction * new[0]);
             if size > max {
                 (new[1], new[2]) = (new[1] * (max / size), new[2] * (max / size));
@@ -1666,14 +1661,14 @@ impl Sim {
                 t.push(new, packed, dofs, &mut self.w);
             }
         }
-        for (r, (v, _)) in self.limits.iter_mut().zip(&w.limit_speed) {
-            let new = r.clip(r.lambda - STIFF * r.inv_diag * (v - r.target));
+        for (r, trial) in self.limits.iter_mut().zip(&w.limit_trial) {
+            let new = r.clip(*trial);
             slope -= (new - r.lambda) * r.target;
             r.lambda = new;
             r.push(new, column, column_dof, &mut self.w);
         }
-        // Such hard springs turn a small error of the speeds into a large one of the impulses. But all
-        // impulses between the old and the new ones are allowed too, as friction cones are convex. Go
+        // The steps may end before the contacts have found their states, and the impulses are then far off. But
+        // all those between the old and the new ones are allowed too, as friction cones are convex. Go
         // as far as the energy that the impulses minimize keeps falling.
         let mut curve = 0.0;
         for (new, old) in self.w.iter().zip(&w.old) {
@@ -2175,7 +2170,7 @@ fn step_alone<S: BorrowMut<Sim>>(sims: &mut [S], steps: usize, mut after: impl F
     }
 }
 
-/// What holds a contact in `newton_steps`: its impulse at some speed, and how fast that falls with
+/// What holds a contact in `newton_steps`: its impulse at the present speed, and how fast that falls with
 /// the speed, for the normal and as a symmetric 2x2 matrix for the tangents.
 struct Spring {
     force: [f64; 4],
@@ -2184,26 +2179,29 @@ struct Spring {
 }
 
 impl Spring {
-    /// With `keep`, a contact stays open, sticking, or sliding as its present impulse says.
     #[inline(always)]
-    fn new(t: &Touch, speed: [f64; 4], keep: bool) -> Spring {
-        let normal = STIFF * t.inv_diag[0];
-        let k = STIFF * t.slide;
-        let push = t.lambda[0] - normal * (speed[0] - t.target[0]);
-        if if keep { t.lambda[0] <= 0.0 } else { push <= 0.0 } {
+    fn new(t: &Touch, impulse: [f64; 4], speed: [f64; 4]) -> Spring {
+        let [n, f1, f2, _] = impulse;
+        let [v, s1, s2, _] = std::array::from_fn(|i| speed[i] - t.target[i]);
+        if n - JUDGE * t.inv_diag[0] * v <= 0.0 {
             return Spring { force: [0.0; 4], normal: 0.0, tangent: [0.0; 3] };
         }
-        let (t1, t2) = (t.lambda[1] - k * (speed[1] - t.target[1]), t.lambda[2] - k * (speed[2] - t.target[2]));
-        let (size, max) = ((t1 * t1 + t2 * t2).sqrt(), t.friction * t.lambda[0].max(0.0));
-        if if keep { !t.slides() } else { size <= max } {
-            return Spring { force: [push, t1, t2, 0.0], normal, tangent: [k, 0.0, k] };
+        let (normal, k) = (STIFF * t.inv_diag[0], STIFF * t.slide);
+        let push = n - normal * v;
+        let (t1, t2) = (f1 - JUDGE * t.slide * s1, f2 - JUDGE * t.slide * s2);
+        let (size, max) = ((t1 * t1 + t2 * t2).sqrt(), t.friction * n.max(0.0));
+        if size <= max {
+            return Spring { force: [push, f1 - k * s1, f2 - k * s2, 0.0], normal, tangent: [k, 0.0, k] };
         }
-        // The force keeps its size and turns against the velocity.
-        let (u1, u2, turn) = (t1 / size.max(1e-300), t2 / size.max(1e-300), k * (max / size.max(1e-300)).min(1.0));
+        // It slides. Along the friction force nothing gives way. Across it the force turns: its projection on
+        // the cone has the derivative max / size, and a spring of stiffness k in series.
+        let (u1, u2) = (t1 / size, t2 / size);
+        let part = max / (max + STIFF / JUDGE * (size - max));
+        let turn = part * ((f1 - k * s1) * u2 - (f2 - k * s2) * u1);
         Spring {
-            force: [push, max * u1, max * u2, 0.0],
+            force: [push, max * u1 + turn * u2, max * u2 - turn * u1, 0.0],
             normal,
-            tangent: [turn * u2 * u2, -turn * u1 * u2, turn * u1 * u1],
+            tangent: [part * k * u2 * u2, -part * k * u1 * u2, part * k * u1 * u1],
         }
     }
 }
