@@ -281,13 +281,16 @@ fn box_box(pa: vec3f, qa: vec4f, ha: vec3f, pb: vec3f, qb: vec4f, hb: vec3f) {
 // Then one matrix Y = J L^-1 D^-1/2 both reads velocities and applies impulses, and it is only as
 // wide as the chain of joints behind the contact.
 var<private> y: array<vec3f, YSIZE>;
-var<private> len_a: array<u32, MAXC>;
-var<private> inv: array<vec3f, MAXC>;
-var<private> want: array<vec3f, MAXC>;
-var<private> cross_nt: array<vec2f, MAXC>;
+/// Bodies of each contact that move, and where the rows of the second one start.
+var<private> sides: array<vec3u, MAXC>;
+/// Wanted velocity, then the inverse of what the contact feels of its own impulse along the normal.
+var<private> want: array<vec4f, MAXC>;
+/// That inverse for both tangents, and what they feel of the normal impulse.
+var<private> across: array<vec4f, MAXC>;
 var<private> approach: array<f32, MAXC>;
-var<private> before: array<vec3f, MAXC>;
-var<private> search: array<vec3f, MAXC>;
+/// Last change of the impulse. Then the search direction, and the friction.
+var<private> change_of: array<vec3f, MAXC>;
+var<private> search: array<vec4f, MAXC>;
 var<private> search_w: array<f32, NW>;
 var<private> start_w: array<f32, NW>;
 /// Do bodies that sank into each other have to be moved apart? See move_apart().
@@ -324,32 +327,15 @@ fn side_rows(at: u32, body: u32, p: vec3f, dirs: mat3x3f, sign: f32) -> u32 {
     return len;
 }
 fn velocity(c: u32) -> vec3f {
-    let pair = PAIRS + 8u * cpair[c];
-    let la = len_a[c]; let at = c * WIDTH;
-    var s = vec3f();
-    let fa = ti[CHAIN + 2u * ti[pair + 2u]];
-    for (var k = 0u; k < la; k++) { s += y[at + k] * w[ti[fa + k]]; }
-    let fb = ti[CHAIN + 2u * ti[pair + 3u]]; let lb = ti[CHAIN + 2u * ti[pair + 3u] + 1u];
-    for (var k = 0u; k < lb; k++) { s += y[at + la + k] * w[ti[fb + k]]; }
+    let side = sides[c]; let at = c * WIDTH;
+    var s = speed_of(side.x, rows_at(at));
+    if TWO_SIDED && side.y != 0u { s += speed_of(side.y, rows_at(at + side.z)); }
     return s;
 }
 fn push(c: u32, d: vec3f) {
-    let pair = PAIRS + 8u * cpair[c];
-    let la = len_a[c]; let at = c * WIDTH;
-    let fa = ti[CHAIN + 2u * ti[pair + 2u]];
-    for (var k = 0u; k < la; k++) { w[ti[fa + k]] += dot(y[at + k], d); }
-    let fb = ti[CHAIN + 2u * ti[pair + 3u]]; let lb = ti[CHAIN + 2u * ti[pair + 3u] + 1u];
-    for (var k = 0u; k < lb; k++) { w[ti[fb + k]] += dot(y[at + la + k], d); }
-}
-fn normal_speed(c: u32) -> f32 {
-    let pair = PAIRS + 8u * cpair[c];
-    let la = len_a[c]; let at = c * WIDTH;
-    var s = 0.0;
-    let fa = ti[CHAIN + 2u * ti[pair + 2u]];
-    for (var k = 0u; k < la; k++) { s += y[at + k].x * w[ti[fa + k]]; }
-    let fb = ti[CHAIN + 2u * ti[pair + 3u]]; let lb = ti[CHAIN + 2u * ti[pair + 3u] + 1u];
-    for (var k = 0u; k < lb; k++) { s += y[at + la + k].x * w[ti[fb + k]]; }
-    return s;
+    let side = sides[c]; let at = c * WIDTH;
+    push_on(side.x, rows_at(at), d);
+    if TWO_SIDED && side.y != 0u { push_on(side.y, rows_at(at + side.z), d); }
 }
 fn build_rows() {
     pushed = false;
@@ -361,7 +347,7 @@ fn build_rows() {
         let at = c * WIDTH;
         let la = side_rows(at, a, cp[c], dirs, -1.0);
         let lb = side_rows(at + la, b, cp[c], dirs, 1.0);
-        len_a[c] = la;
+        sides[c] = select(vec3u(a, select(b, 0u, lb == 0u), la), vec3u(b, 0u, 0u), la == 0u);
         // Joints that carry both sides.
         for (var k = 0u; k < ti[pair + 4u]; k++) {
             y[at + la + k] += y[at + k];
@@ -373,11 +359,13 @@ fn build_rows() {
             diag += v * v;
             x += v.yz * v.x;
         }
-        inv[c] = select(vec3f(), 1.0 / diag, diag > vec3f(1e-12));
-        cross_nt[c] = x;
+        let inverse = select(vec3f(), 1.0 / diag, diag > vec3f(1e-12));
+        across[c] = vec4f(inverse.yz, x);
+        search[c] = vec4f(0.0, 0.0, 0.0, tf[PAIRF + 2u * cpair[c]]);
+        change_of[c] = vec3f();
         let drift = base_drift(a, b, cp[c]) * dirs;
         let speed = velocity(c).x + drift.x;
-        want[c] = vec3f(goal(cgap[c]), 0.0, 0.0) - drift;
+        want[c] = vec4f(vec3f(goal(cgap[c]), 0.0, 0.0) - drift, inverse.x);
         let open = apart(cgap[c]);
         need[c] = open - drift.x;
         pushed |= open > 0.0;
@@ -390,13 +378,15 @@ fn build_rows() {
 }
 fn solve_contacts() {
     for (var c = 0u; c < nc; c++) {
-        search[c] = vec3f();
         if lam[c].x != 0.0 { push(c, lam[c]); }
     }
     let limits = find_limits();
     if nc == 0u && !limits { return; }
-    for (var i = 0u; i < NV; i++) { search_w[i] = 0.0; start_w[i] = w[i]; }
+    start_search();
     var last = 1e30;
+    // Nonlinear conjugate gradient step between the sweeps. Each contact takes its part of it when the next
+    // sweep comes to it, so that its numbers are read once.
+    var beta = 0.0; var keep = 0.0;
     for (var it = 0u; it < ITERATIONS; it++) {
         var energy = 0.0; var change = 0.0;
         if limits {
@@ -404,52 +394,60 @@ fn solve_contacts() {
             energy = r.x; change = r.y;
         }
         for (var c = 0u; c < nc; c++) {
-            let friction = tf[PAIRF + 2u * cpair[c]];
-            let old = lam[c];
-            before[c] = old;
-            let e = want[c] - velocity(c);
-            let normal = max(old.x + e.x * inv[c].x, 0.0);
-            var t = old.yz + (e.yz - cross_nt[c] * (normal - old.x)) * inv[c].yz;
-            let most = friction * normal;
-            if length(t) > most {
+            let side = sides[c]; let at = c * WIDTH;
+            let goal_of = want[c]; let more = across[c]; let along = search[c];
+            let jump = beta * along.xyz;
+            let old = lam[c] + jump;
+            search[c] = vec4f(keep * (jump + change_of[c]), along.w);
+            let rows = rows_at(at);
+            var speed = speed_of(side.x, rows);
+            var rows2: array<vec3f, DEPTH>;
+            if TWO_SIDED && side.y != 0u {
+                rows2 = rows_at(at + side.z);
+                speed += speed_of(side.y, rows2);
+            }
+            let e = goal_of.xyz - speed;
+            var normal = max(old.x + e.x * goal_of.w, 0.0);
+            var t = old.yz + (e.yz - more.zw * (normal - old.x)) * more.xy;
+            if length(t) > along.w * normal {
                 // It slides: friction acts against the velocity, so both tangents need one scale. The
                 // smaller, unless that is 0 because nothing moves along one of them.
-                let slide = select(max(inv[c].y, inv[c].z), min(inv[c].y, inv[c].z), min(inv[c].y, inv[c].z) > 0.0);
-                t = old.yz + (e.yz - cross_nt[c] * (normal - old.x)) * slide;
-                let size = length(t);
+                let least = min(more.x, more.y);
+                let slide = select(max(more.x, more.y), least, least > 0.0);
+                t = old.yz + (e.yz - more.zw * (normal - old.x)) * slide;
+                var size = length(t);
+                // Friction that lifts the contact: solve for the normal impulse together with it, as on the CPU.
+                let lift = along.w * dot(more.zw, t) * goal_of.w;
+                if lift > 0.5 * size {
+                    let had = old.x + dot(more.zw, old.yz) * goal_of.w;
+                    normal = max((e.x * goal_of.w + had) / (1.0 + lift / size), 0.0);
+                    t = old.yz + (e.yz - more.zw * (normal - old.x)) * slide;
+                    size = length(t);
+                }
+                let most = along.w * normal;
                 if size > most { t *= most / size; }
             }
             let next = vec3f(normal, t);
             let d = next - old;
             lam[c] = next;
+            change_of[c] = d;
             if any(d != vec3f()) {
-                push(c, d);
-                let s = select(vec3f(), d / inv[c], inv[c] > vec3f());
+                push_on(side.x, rows, d);
+                if TWO_SIDED && side.y != 0u { push_on(side.y, rows2, d); }
+                let inverse = vec3f(goal_of.w, more.xy);
+                let s = select(vec3f(), d / inverse, inverse > vec3f());
                 energy += dot(d, s);
                 change = max(change, max(abs(s.x), max(abs(s.y), abs(s.z))));
             }
         }
         iterations += 1u;
         if change <= TOLERANCE || it + 1u == ITERATIONS { break; }
-        // Nonlinear conjugate gradient step between the sweeps.
-        var beta = energy / last;
+        beta = energy / last;
         last = energy;
         if it == 0u || !(beta <= 1.0) { beta = 0.0; }
-        let keep = f32(it == 0u || beta > 0.0);
-        for (var c = 0u; c < nc; c++) {
-            let jump = beta * search[c];
-            let step = lam[c] - before[c];
-            lam[c] += jump;
-            search[c] = keep * (jump + step);
-        }
+        keep = f32(it == 0u || beta > 0.0);
         jump_limits(beta, keep);
-        for (var i = 0u; i < NV; i++) {
-            let jump = beta * search_w[i];
-            let step = w[i] - start_w[i];
-            w[i] += jump;
-            search_w[i] = keep * (jump + step);
-            start_w[i] = w[i];
-        }
+        leap(beta, keep);
     }
 }
 
@@ -459,29 +457,30 @@ fn solve_contacts() {
 /// energy from nowhere. It is left in `w`, and the velocities in `true_w`.
 fn move_apart() {
     var largest = need_limits();
-    // What `before` holds here: the impulse, its last change, and the search direction.
+    // What `change_of` holds here: the impulse, its last change, and the search direction.
     for (var c = 0u; c < nc; c++) {
-        need[c] -= normal_speed(c);
+        need[c] -= velocity(c).x;
         largest = max(largest, need[c]);
-        before[c] = vec3f();
+        change_of[c] = vec3f();
     }
     let tolerance = max(PUSH_ERROR * largest, PUSH_LEAST / DT);
     pushed = largest > tolerance;
     if !pushed { return; }
-    for (var i = 0u; i < NV; i++) { true_w[i] = w[i]; w[i] = 0.0; search_w[i] = 0.0; start_w[i] = 0.0; }
+    set_aside();
+    start_search();
     var last = 1e30;
     for (var it = 0u; it < PUSH_ITERATIONS; it++) {
         let r = part_limits();
         var energy = r.x; var change = r.y;
         for (var c = 0u; c < nc; c++) {
-            let old = before[c].x;
-            let next = max(old + (need[c] - normal_speed(c)) * inv[c].x, 0.0);
+            let old = change_of[c].x;
+            let next = max(old + (need[c] - velocity(c).x) * want[c].w, 0.0);
             let d = next - old;
-            before[c].x = next; before[c].y = d;
+            change_of[c].x = next; change_of[c].y = d;
             if d != 0.0 {
                 push(c, vec3f(d, 0.0, 0.0));
-                energy += d * d / inv[c].x;
-                change = max(change, abs(d / inv[c].x));
+                energy += d * d / want[c].w;
+                change = max(change, abs(d / want[c].w));
             }
         }
         if change <= tolerance || it + 1u == PUSH_ITERATIONS { break; }
@@ -490,18 +489,12 @@ fn move_apart() {
         if it == 0u || !(beta <= 1.0) { beta = 0.0; }
         let keep = f32(it == 0u || beta > 0.0);
         for (var c = 0u; c < nc; c++) {
-            let jump = beta * before[c].z;
-            before[c].x += jump;
-            before[c].z = keep * (jump + before[c].y);
+            let jump = beta * change_of[c].z;
+            change_of[c].x += jump;
+            change_of[c].z = keep * (jump + change_of[c].y);
         }
         jump_limits(beta, keep);
-        for (var i = 0u; i < NV; i++) {
-            let jump = beta * search_w[i];
-            let step = w[i] - start_w[i];
-            w[i] += jump;
-            search_w[i] = keep * (jump + step);
-            start_w[i] = w[i];
-        }
+        leap(beta, keep);
     }
 }
 

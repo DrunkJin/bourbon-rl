@@ -230,6 +230,8 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     let inputs = move_at + if extras.bases { 6 * still.len() } else { 0 };
     let outputs = 13 * nb + 4 * touches.len() + 2 + m.nq + nv;
 
+    let deepest = chains.iter().map(Vec::len).max().unwrap_or(0).max(1);
+    let two = m.pairs.iter().any(|p| [p.0, p.1].iter().all(|g| !chains[m.geoms[*g].body].is_empty()));
     let mut s = String::from("struct Par { n: u32, steps: u32, more: u32, unused: u32 }\n");
     for (i, (space, name, of)) in [
         ("uniform", "par", "Par"),
@@ -242,6 +244,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     ].into_iter().enumerate() {
         writeln!(s, "@group(0) @binding({i}) var<{space}> {name}: {of};").unwrap();
     }
+    writeln!(s, "const TWO_SIDED = {two};").unwrap();
     let g = m.gravity.norm();
     for (name, x) in [
         ("DT", m.dt), ("ERP", 0.2), ("SLOP", 5e-4), ("MAX_PUSH", 1.0), ("BOUNCE_SPEED", 0.2), ("MARGIN", 0.01),
@@ -252,7 +255,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     }
     for (name, x) in [
         ("NQ", m.nq), ("NV", nv), ("NW", nv.max(1)), ("NPAIRS", m.pairs.len()), ("MAXC", most), ("WIDTH", width),
-        ("YSIZE", most * width), ("NBASE", 13 * still.len()), ("NTOUCH", touches.len()), ("CHAIN", 0),
+        ("YSIZE", most * width + deepest), ("DEPTH", deepest), ("NBASE", 13 * still.len()), ("NTOUCH", touches.len()), ("CHAIN", 0),
         ("LROW", lrow), ("PAIRS", pairs), ("PAIRF", 0), ("GEOMS", geom_at), ("COUNT", count_at),
         ("KEYS", key_at), ("BASES", bases_at), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb),
         ("PUSH_ITERATIONS", m.solver_iterations.div_ceil(4 * PASSES).max(1)),
@@ -326,6 +329,8 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     w.finish(&mut s);
     w.outputs(&mut s, touches.len());
     w.drift(&mut s);
+    let rows: Vec<&Joint> = limited.iter().chain(&dry).copied().collect();
+    w.solver(&mut s, &rows, limit_width);
     collisions(&mut s, &kinds);
     s.push_str(if limited.is_empty() && dry.is_empty() { NO_LIMITS } else { include_str!("limits.wgsl") });
     // Buffers and the terrain table may not be empty.
@@ -607,6 +612,66 @@ impl Writer<'_> {
             }
         }
         s.push_str("}\n");
+    }
+
+    /// What the contact solver does with the coordinates behind a body. Written out for each body, because
+    /// then the velocities stay in registers. Indexed by a table they would lie in the memory of the thread,
+    /// and waiting for that takes far longer than the sums.
+    fn solver(&self, s: &mut String, limits: &[&Joint], limit_width: usize) {
+        let deepest = self.chains.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        let list = (0..deepest).map(|k| format!("y[at + {k}u]")).collect::<Vec<_>>().join(", ");
+        writeln!(s, "fn rows_at(at: u32) -> array<vec3f, DEPTH> {{ return array<vec3f, DEPTH>({list}); }}").unwrap();
+        // Bodies that move with the same coordinates share a case.
+        let mut kinds: Vec<(&[usize], Vec<String>)> = vec![];
+        for (b, c) in self.chains.iter().enumerate().filter(|(_, c)| !c.is_empty()) {
+            match kinds.iter_mut().find(|(k, _)| *k == c.as_slice()) {
+                Some((_, bodies)) => bodies.push(format!("{b}u")),
+                None => kinds.push((c, vec![format!("{b}u")])),
+            }
+        }
+        let mut cases = |head: &str, line: &dyn Fn(&[usize]) -> String, end: &str| {
+            writeln!(s, "{head} {{\n    switch body {{").unwrap();
+            for (c, bodies) in &kinds {
+                writeln!(s, "        case {}: {{ {} }}", bodies.join(", "), line(c)).unwrap();
+            }
+            writeln!(s, "        default: {{ {end} }}\n    }}\n}}").unwrap();
+        };
+        cases("fn speed_of(body: u32, r: array<vec3f, DEPTH>) -> vec3f", &|c| {
+            let sum: Vec<String> = c.iter().enumerate().map(|(k, d)| format!("r[{k}] * w[{d}]")).collect();
+            format!("return {};", sum.join(" + "))
+        }, "return vec3f();");
+        cases("fn push_on(body: u32, r: array<vec3f, DEPTH>, d: vec3f)", &|c| {
+            c.iter().enumerate().map(|(k, d)| format!("w[{d}] += dot(r[{k}], d);")).collect::<Vec<_>>().join(" ")
+        }, "");
+        if !limits.is_empty() {
+            let list = (0..limit_width).map(|k| format!("ylim[at + {k}u]")).collect::<Vec<_>>().join(", ");
+            writeln!(s, "fn limit_row(at: u32) -> array<f32, LWIDTH> {{ return array<f32, LWIDTH>({list}); }}").unwrap();
+            let chain = |j: &Joint| -> Vec<usize> {
+                self.chains[j.body].iter().copied().take_while(|d| *d <= j.vadr).collect()
+            };
+            s.push_str("fn joint_speed(joint: u32, r: array<f32, LWIDTH>) -> f32 {\n    switch joint {\n");
+            for (i, j) in limits.iter().enumerate() {
+                let sum: Vec<String> = chain(j).iter().enumerate().map(|(k, d)| format!("r[{k}] * w[{d}]")).collect();
+                writeln!(s, "        case {i}u: {{ return {}; }}", sum.join(" + ")).unwrap();
+            }
+            s.push_str("        default: { return 0.0; }\n    }\n}\n");
+            s.push_str("fn push_joint(joint: u32, r: array<f32, LWIDTH>, d: f32) {\n    switch joint {\n");
+            for (i, j) in limits.iter().enumerate() {
+                let sum: Vec<String> = chain(j).iter().enumerate().map(|(k, d)| format!("w[{d}] += r[{k}] * d;")).collect();
+                writeln!(s, "        case {i}u: {{ {} }}", sum.join(" ")).unwrap();
+            }
+            s.push_str("        default: {}\n    }\n}\n");
+        }
+        let mut each = |head: &str, line: &dyn Fn(usize) -> String| {
+            writeln!(s, "fn {head} {{").unwrap();
+            (0..self.m.nv).for_each(|i| writeln!(s, "    {}", line(i)).unwrap());
+            s.push_str("}\n");
+        };
+        each("start_search()", &|i| format!("search_w[{i}] = 0.0; start_w[{i}] = w[{i}];"));
+        each("set_aside()", &|i| format!("true_w[{i}] = w[{i}]; w[{i}] = 0.0;"));
+        each("leap(beta: f32, keep: f32)", &|i| format!(
+            "let j{i} = beta * search_w[{i}]; search_w[{i}] = keep * (j{i} + w[{i}] - start_w[{i}]); w[{i}] += j{i}; start_w[{i}] = w[{i}];"
+        ));
     }
 
     /// Velocities from `w`, then positions.
