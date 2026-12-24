@@ -10,6 +10,7 @@ var<private> lwant: array<f32, ROWS>;
 var<private> llam: array<f32, ROWS>;
 var<private> lbefore: array<f32, ROWS>;
 var<private> lsearch: array<f32, ROWS>;
+var<private> lneed: array<f32, ROWS>;
 
 fn find_limits() -> bool {
     var found = false;
@@ -41,18 +42,30 @@ fn find_limits() -> bool {
         }
         linv[l] = 1.0 / diag;
         lwant[l] = select(goal(gap), 0.0, dry);
+        // Dry friction does not hold back what moves a joint into its range.
+        lneed[l] = select(apart(gap), -1e30, dry);
+        pushed |= lneed[l] > 0.0;
     }
     return found;
+}
+fn limit_speed(l: u32) -> f32 {
+    let t = table_of(l);
+    let first = ti[t]; let len = ti[t + 1u]; let at = l * LWIDTH;
+    var speed = 0.0;
+    for (var k = 0u; k < len; k++) { speed += ylim[at + k] * w[ti[first + k]]; }
+    return speed;
+}
+fn push_limit(l: u32, d: f32) {
+    let t = table_of(l);
+    let first = ti[t]; let len = ti[t + 1u]; let at = l * LWIDTH;
+    for (var k = 0u; k < len; k++) { w[ti[first + k]] += ylim[at + k] * d; }
 }
 /// Returns the energy and the largest speed that this pass changed.
 fn sweep_limits() -> vec2f {
     var out = vec2f();
     for (var l = 0u; l < ROWS; l++) {
         if lsign[l] == 0.0 { continue; }
-        let t = table_of(l);
-        let first = ti[t]; let len = ti[t + 1u]; let at = l * LWIDTH;
-        var speed = 0.0;
-        for (var k = 0u; k < len; k++) { speed += ylim[at + k] * w[ti[first + k]]; }
+        let speed = limit_speed(l);
         lbefore[l] = llam[l];
         let wanted = llam[l] + (lwant[l] - speed) * linv[l];
         // Limits only push; friction acts either way, up to its strength.
@@ -61,7 +74,32 @@ fn sweep_limits() -> vec2f {
         let d = next - llam[l];
         llam[l] = next;
         if d != 0.0 {
-            for (var k = 0u; k < len; k++) { w[ti[first + k]] += ylim[at + k] * d; }
+            push_limit(l, d);
+            out = vec2f(out.x + d * d / linv[l], max(out.y, abs(d / linv[l])));
+        }
+    }
+    return out;
+}
+/// The same for move_apart(). First how fast each limit still has to open, and the largest such speed.
+fn need_limits() -> f32 {
+    var largest = 0.0;
+    for (var l = 0u; l < ENDS; l++) {
+        if lsign[l] == 0.0 { continue; }
+        lneed[l] -= limit_speed(l);
+        largest = max(largest, lneed[l]);
+    }
+    for (var l = 0u; l < ROWS; l++) { llam[l] = 0.0; lbefore[l] = 0.0; lsearch[l] = 0.0; }
+    return largest;
+}
+fn part_limits() -> vec2f {
+    var out = vec2f();
+    for (var l = 0u; l < ENDS; l++) {
+        if lsign[l] == 0.0 { continue; }
+        lbefore[l] = llam[l];
+        llam[l] = max(llam[l] + (lneed[l] - limit_speed(l)) * linv[l], 0.0);
+        let d = llam[l] - lbefore[l];
+        if d != 0.0 {
+            push_limit(l, d);
             out = vec2f(out.x + d * d / linv[l], max(out.y, abs(d / linv[l])));
         }
     }

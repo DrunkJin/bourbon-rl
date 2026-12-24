@@ -120,8 +120,8 @@ def test_every_pair_of_shapes_collides_the_same(low, high):
     # Many corners share the load of a hull, and the GPU stops sooner. Let both finish, to see
     # whether the contacts are the same.
     w = bb.World(dt=.002, solver_iterations=500 if {low, high} & {"stone", "can"} else 50)
-    SHAPES[low](w.body("low", at=(0, 0, .11), free=True))
-    SHAPES[high](w.body("high", at=(.02, .01, .33), free=True))
+    SHAPES[low](w.body("low", at=(0, 0, .13), free=True))
+    SHAPES[high](w.body("high", at=(.02, .01, .38), free=True))
 
     def turned(q, v, rng):
         q[:, 3:7] = [1, 0, 0, 0] + rng.uniform(-.1, .1, (COPIES, 4))
@@ -142,6 +142,36 @@ def test_terrain_agrees(shape):
     def spread(q, v, rng):
         q[:, :2] = rng.uniform(-1.5, 1.5, (COPIES, 2))
     compare(w, seconds=.5, near=5e-3, start=spread, fields=("q",))
+
+
+def test_bodies_inside_each_other_part_without_flying_off():
+    w = bb.World(dt=.004)
+    for i in range(6):
+        w.body(f"b{i}", at=(.01 * i, 0, .08 + .11 * i), free=True).sphere(.08, mass=1)
+    for device in ("cpu", "gpu"):
+        s = bb.Sim(w, COPIES, device=device)
+        fastest = 0
+        for _ in range(100):
+            s.step(substeps=2)
+            fastest = max(fastest, np.abs(s.read("linear")).max())
+        p = s.read("position").reshape(COPIES, -1, 3)[:, 1:]
+        apart = np.linalg.norm(p[:, :, None] - p[:, None], axis=-1) + np.eye(6)
+        assert apart.min() > .158 and p[..., 2].min() > .078, device
+        assert fastest < 3, device  # Falling from the top gives 3.3.
+
+
+def test_dry_friction_does_not_keep_a_joint_out_of_its_range():
+    w = bb.World(dt=.004, gravity=(0, 0, 0))
+    b = w.body("b", at=(0, 0, 1))
+    b.sphere(.1, mass=1)
+    b.slide("j", axis="x", limits=(0, 1), friction=1000)
+    for device in ("cpu", "gpu"):
+        s = bb.Sim(w, 2, device=device)
+        s.write(np.ones(2, bool), np.array([[-.021], [1.021]]), np.zeros((2, 1)))
+        s.step()
+        assert np.allclose(s.read("q")[:, 0], [-.017, 1.017], atol=1e-5), device
+        s.step(substeps=100)
+        assert np.allclose(s.read("q")[:, 0], [-.0005, 1.0005], atol=5e-5), device
 
 
 def test_a_tower_stands_and_presses_with_its_weight():

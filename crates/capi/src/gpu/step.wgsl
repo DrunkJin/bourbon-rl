@@ -290,11 +290,18 @@ var<private> before: array<vec3f, MAXC>;
 var<private> search: array<vec3f, MAXC>;
 var<private> search_w: array<f32, NW>;
 var<private> start_w: array<f32, NW>;
+/// Do bodies that sank into each other have to be moved apart? See move_apart().
+var<private> pushed: bool;
+var<private> need: array<f32, MAXC>;
+var<private> true_w: array<f32, NW>;
 
 fn tangent(n: vec3f) -> vec3f {
     return unit_or(cross(n, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(n.x) < 0.57)), vec3f(1.0, 0.0, 0.0));
 }
-fn goal(gap: f32) -> f32 {
+/// Speed at which a gap may close, and at which it has to change in the end: bodies that sank into each
+/// other are pushed out gently.
+fn goal(gap: f32) -> f32 { return -max(gap, 0.0) / DT; }
+fn apart(gap: f32) -> f32 {
     if gap >= 0.0 { return -gap / DT; }
     return min(ERP * max(-gap - SLOP, 0.0) / DT, MAX_PUSH);
 }
@@ -334,7 +341,18 @@ fn push(c: u32, d: vec3f) {
     let fb = ti[CHAIN + 2u * ti[pair + 3u]]; let lb = ti[CHAIN + 2u * ti[pair + 3u] + 1u];
     for (var k = 0u; k < lb; k++) { w[ti[fb + k]] += dot(y[at + la + k], d); }
 }
+fn normal_speed(c: u32) -> f32 {
+    let pair = PAIRS + 8u * cpair[c];
+    let la = len_a[c]; let at = c * WIDTH;
+    var s = 0.0;
+    let fa = ti[CHAIN + 2u * ti[pair + 2u]];
+    for (var k = 0u; k < la; k++) { s += y[at + k].x * w[ti[fa + k]]; }
+    let fb = ti[CHAIN + 2u * ti[pair + 3u]]; let lb = ti[CHAIN + 2u * ti[pair + 3u] + 1u];
+    for (var k = 0u; k < lb; k++) { s += y[at + la + k].x * w[ti[fb + k]]; }
+    return s;
+}
 fn build_rows() {
+    pushed = false;
     for (var c = 0u; c < nc; c++) {
         let pair = PAIRS + 8u * cpair[c];
         let a = ti[pair + 2u]; let b = ti[pair + 3u];
@@ -360,6 +378,9 @@ fn build_rows() {
         let drift = base_drift(a, b, cp[c]) * dirs;
         let speed = velocity(c).x + drift.x;
         want[c] = vec3f(goal(cgap[c]), 0.0, 0.0) - drift;
+        let open = apart(cgap[c]);
+        need[c] = open - drift.x;
+        pushed |= open > 0.0;
         let bounce = tf[PAIRF + 2u * cpair[c] + 1u];
         if bounce > 0.0 && cgap[c] + speed * DT < 0.0 && speed < -BOUNCE_SPEED {
             want[c].x = max(want[c].x, -bounce * speed - drift.x);
@@ -432,6 +453,58 @@ fn solve_contacts() {
     }
 }
 
+/// Find how bodies that sank into each other move apart: the smallest motion that opens each contact and
+/// joint limit at some speed if this time step does not do so already, and closes none further than its
+/// gap. There is no friction in it, and `finish` changes only positions by it: as velocities it would be
+/// energy from nowhere. It is left in `w`, and the velocities in `true_w`.
+fn move_apart() {
+    var largest = need_limits();
+    // What `before` holds here: the impulse, its last change, and the search direction.
+    for (var c = 0u; c < nc; c++) {
+        need[c] -= normal_speed(c);
+        largest = max(largest, need[c]);
+        before[c] = vec3f();
+    }
+    let tolerance = max(PUSH_ERROR * largest, PUSH_LEAST / DT);
+    pushed = largest > tolerance;
+    if !pushed { return; }
+    for (var i = 0u; i < NV; i++) { true_w[i] = w[i]; w[i] = 0.0; search_w[i] = 0.0; start_w[i] = 0.0; }
+    var last = 1e30;
+    for (var it = 0u; it < PUSH_ITERATIONS; it++) {
+        let r = part_limits();
+        var energy = r.x; var change = r.y;
+        for (var c = 0u; c < nc; c++) {
+            let old = before[c].x;
+            let next = max(old + (need[c] - normal_speed(c)) * inv[c].x, 0.0);
+            let d = next - old;
+            before[c].x = next; before[c].y = d;
+            if d != 0.0 {
+                push(c, vec3f(d, 0.0, 0.0));
+                energy += d * d / inv[c].x;
+                change = max(change, abs(d / inv[c].x));
+            }
+        }
+        if change <= tolerance || it + 1u == PUSH_ITERATIONS { break; }
+        var beta = energy / last;
+        last = energy;
+        if it == 0u || !(beta <= 1.0) { beta = 0.0; }
+        let keep = f32(it == 0u || beta > 0.0);
+        for (var c = 0u; c < nc; c++) {
+            let jump = beta * before[c].z;
+            before[c].x += jump;
+            before[c].z = keep * (jump + before[c].y);
+        }
+        jump_limits(beta, keep);
+        for (var i = 0u; i < NV; i++) {
+            let jump = beta * search_w[i];
+            let step = w[i] - start_w[i];
+            w[i] += jump;
+            search_w[i] = keep * (jump + step);
+            start_w[i] = w[i];
+        }
+    }
+}
+
 fn advance() {
     dynamics();
     old_n = nc;
@@ -451,6 +524,7 @@ fn advance() {
     }
     build_rows();
     solve_contacts();
+    if pushed { move_apart(); }
     for (var c = 0u; c < nc; c++) {
         if lam[c].x > 0.0 {
             let n = cn[c]; let t1 = tangent(n);

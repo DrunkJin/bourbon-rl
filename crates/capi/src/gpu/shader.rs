@@ -245,6 +245,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     let g = m.gravity.norm();
     for (name, x) in [
         ("DT", m.dt), ("ERP", 0.2), ("SLOP", 5e-4), ("MAX_PUSH", 1.0), ("BOUNCE_SPEED", 0.2), ("MARGIN", 0.01),
+        ("PUSH_ERROR", physics::PUSH_ERROR), ("PUSH_LEAST", physics::PUSH_LEAST),
         ("TOLERANCE", TOLERANCE * (g * m.dt).max(1e-3)),
     ] {
         writeln!(s, "const {name} = {};", f(x)).unwrap();
@@ -254,6 +255,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         ("YSIZE", most * width), ("NBASE", 13 * still.len()), ("NTOUCH", touches.len()), ("CHAIN", 0),
         ("LROW", lrow), ("PAIRS", pairs), ("PAIRF", 0), ("GEOMS", geom_at), ("COUNT", count_at),
         ("KEYS", key_at), ("BASES", bases_at), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb),
+        ("PUSH_ITERATIONS", m.solver_iterations.div_ceil(4 * PASSES).max(1)),
         ("NLIMIT", limited.len()), ("NDRY", dry.len()), ("LIMITS", limit_at), ("LIMITF", limit_f), ("LWIDTH", limit_width),
     ] {
         writeln!(s, "const {name} = {x}u;").unwrap();
@@ -333,7 +335,8 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
 }
 
 /// All copies in a group wait for the slowest one, so each step does a fifth of the passes the CPU
-/// may do: 10 by default. The next steps continue where it stopped.
+/// may do: 10 by default. The next steps continue where it stopped. Moving bodies apart gets a quarter of
+/// them: few copies need it at a time, but all in the group wait.
 const PASSES: usize = 5;
 /// Contacts are solved once a pass changes no contact speed by more than this part of what gravity
 /// adds in a step. Single precision allows no more.
@@ -342,6 +345,8 @@ const TOLERANCE: f64 = 1e-3;
 const NO_LIMITS: &str = "fn find_limits() -> bool { return false; }
 fn sweep_limits() -> vec2f { return vec2f(); }
 fn jump_limits(beta: f32, keep: f32) {}
+fn need_limits() -> f32 { return 0.0; }
+fn part_limits() -> vec2f { return vec2f(); }
 ";
 
 /// Pick the collision routine of a pair of shapes; the normal points from the first to the second.
@@ -616,7 +621,7 @@ impl Writer<'_> {
             }
             writeln!(s, ";\n    v[{k}] = v{k};").unwrap();
         }
-        s.push_str("}\nfn finish() {\n    velocities();\n");
+        s.push_str("}\nfn move_joints() {\n");
         for j in &m.joints {
             let (a, d) = (j.qadr, j.vadr);
             if j.kind == JointKind::Free {
@@ -630,6 +635,26 @@ impl Writer<'_> {
                 writeln!(s, "    q[{a}] += DT * v[{d}];").unwrap();
             }
         }
+        // A loose body keeps the velocity of its center of mass while it is moved out of another, and its
+        // spin turns with it: then neither its momentum nor its energy changes.
+        s.push_str("}\nfn finish() {\n    if pushed {\n        velocities();\n");
+        let loose = || m.loose.iter().map(|&i| (i, &m.joints[i]));
+        for (i, j) in loose() {
+            let (a, d, com) = (j.qadr, j.vadr, m.bodies[j.body].com);
+            writeln!(s, "        let turn{i} = rotvec(DT * vec3f(v[{}], v[{}], v[{}]));", d + 3, d + 4, d + 5).unwrap();
+            writeln!(s, "        let arm{i} = rot(vec4f(q[{}], q[{}], q[{}], q[{}]), {});", a + 4, a + 5, a + 6, a + 3, v3s(com)).unwrap();
+        }
+        s.push_str("        move_joints();\n        w = true_w;\n        velocities();\n");
+        for (i, j) in loose() {
+            let d = j.vadr;
+            writeln!(s, "        let spin{i} = vec3f(v[{}], v[{}], v[{}]);", d + 3, d + 4, d + 5).unwrap();
+            writeln!(s, "        let out{i} = cross(spin{i}, arm{i});").unwrap();
+            writeln!(s, "        let lag{i} = out{i} - rot(turn{i}, out{i});\n        let new{i} = rot(turn{i}, spin{i});").unwrap();
+            for (k, x) in ["x", "y", "z"].iter().enumerate() {
+                writeln!(s, "        v[{}] += lag{i}.{x}; v[{}] = new{i}.{x};", d + k, d + 3 + k).unwrap();
+            }
+        }
+        s.push_str("    } else {\n        velocities();\n    }\n    move_joints();\n");
         if self.extras.bases {
             s.push_str(
                 "    for (var i = 0u; i < NBASE; i += 13u) {\n\

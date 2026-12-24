@@ -206,16 +206,17 @@ def test_contacts_are_where_mujoco_has_them(second, tmp_path):
         q[:, 0:3], q[:, 7:10] = (0, 0, 2), (0, 0, 2) + rng.uniform(-.13, .13, (64, 3))
         s.write(np.ones(64), q, np.zeros((64, s.nv)))
         s.step()
-        v = np.abs(s.read("v")).max(1)
+        assert np.abs(s.read("v")).max() < 1e-9  # Moving apart leaves no speed behind.
+        moved = np.abs(s.read("q") - q).max(1)
         for k in range(64):
             d.qpos[:] = q[k]
             mujoco.mj_forward(m, d)
             depth = max([-c.dist for c in d.contact[:d.ncon]], default=-1.0)
             if depth > 1.5e-3:
-                assert v[k] > 0, f"{second}: depth {depth} missed"
+                assert moved[k] > 1e-6, f"{second}: depth {depth} missed"
                 checked += 1
             elif depth == -1.0:
-                assert v[k] == 0, f"{second}: a contact out of nothing"
+                assert moved[k] < 1e-12, f"{second}: a contact out of nothing"
     assert checked > 60
 
 

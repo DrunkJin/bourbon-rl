@@ -283,6 +283,8 @@ pub struct Model {
     /// `row_at[d]` and `row_at[d + 1]`. The mass matrix has its entries at the same places.
     pub(crate) row_at: Vec<usize>,
     pub(crate) row_dofs: Vec<u32>,
+    /// Free joints of bodies that carry no other joint.
+    pub loose: Vec<usize>,
     /// Coordinates of the joints with dry friction, which always take part in the solver. Then where
     /// the row of each starts if they are stored one after the other, and the coordinates there. At
     /// last how many ancestors, or they themselves, each two of them have in common.
@@ -334,6 +336,7 @@ impl Model {
             dof_body: vec![],
             dof_block: vec![],
             row_at: vec![],
+            loose: vec![],
             row_dofs: vec![],
             dry: vec![],
             dry_at: vec![],
@@ -508,6 +511,9 @@ impl Model {
             self.row_dofs.push(d as u32);
             self.row_at.push(self.row_dofs.len());
         }
+        self.loose = (0..self.joints.len())
+            .filter(|&i| self.joints[i].kind == JointKind::Free && !self.dof_parent.contains(&Some(self.joints[i].vadr + 5)))
+            .collect();
         let rubs = |j: &&Joint| j.kind != JointKind::Free && j.friction > 0.0;
         self.dry = self.joints.iter().filter(rubs).map(|j| j.vadr).collect();
         (self.dry_at, self.dry_dofs) = (vec![0], vec![]);
