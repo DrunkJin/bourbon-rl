@@ -211,18 +211,18 @@ Physics steps per second on an Apple M1, 256 copies of each scene, 4 ms time ste
 
 | | bourbon, 1 thread | MuJoCo 4.2.0, 1 thread | bourbon, 8 threads | MuJoCo, 8 threads |
 |---|---|---|---|---|
-| Arm with 7 joints | **1,930,000** | 505,000 | **5,955,000** | 2,559,000 |
-| Four-legged robot on the ground | **270,000** | 139,000 | **1,092,000** | 625,000 |
-| Tower of five loose boxes | **174,000** | 147,000 | 685,000 | 677,000 |
+| Arm with 7 joints | **1,924,000** | 502,000 | **5,581,000** | 2,451,000 |
+| Four-legged robot on the ground | **273,000** | 136,000 | **1,001,000** | 577,000 |
+| Tower of five loose boxes | **198,000** | 144,000 | **727,000** | 600,000 |
 
 | | bourbon | MuJoCo |
 |---|---|---|
 | Installed size, without numpy | 7.4 MB (2.1 MB without the GPU part) | 43.5 MB |
 | Start of Python to first step, without Python and numpy | 0.02 s | 0.06 s |
 
-MuJoCo is still a little faster for a tower of ten that stands for long (90,000 against 83,000 steps).
-The robot of [hound.py](examples/hound.py), whose own parts can collide, runs 1.7 times as fast here (252,000 against
-151,000 steps on one thread, random motor commands). Measure it yourself: `PYTHONPATH=python python benchmarks/speed.py --mujoco`.
+More scenes on one thread, bourbon against MuJoCo: the robot of [hound.py](examples/hound.py), whose own parts can
+collide, with random motor commands 248,000 and 151,000 steps; a tower of ten boxes at rest 97,000 and 89,000. MuJoCo
+is faster when many bodies are crammed together: 19,000 against 17,000 for 20 bodies dropped between four walls. Measure it yourself: `PYTHONPATH=python python benchmarks/speed.py --mujoco`.
 
 ### On the graphics chip
 
@@ -245,7 +245,7 @@ Physics steps per second on the same M1, 16,384 copies:
 |---|---|---|---|
 | Arm with 7 joints | 7,675,000 | **30,410,000** | 4.0x |
 | Four-legged robot on the ground | 1,342,000 | **1,458,000** | 1.1x |
-| Tower of five loose boxes | 670,000 | **897,000** | 1.3x |
+| Tower of five loose boxes | 646,000 | **897,000** | 1.4x |
 
 On a Kaggle machine with an NVIDIA Tesla T4, the robot of [hound.py](examples/hound.py) holding its start pose (version 0.1.4):
 
@@ -258,9 +258,9 @@ Seconds per training iteration of [hound.py](examples/hound.py) on the M1 (128 x
 
 | Environments | All on the CPU | Only learning on the GPU | All on the GPU |
 |---|---|---|---|
-| 1,024 | **0.67** | 0.69 | 1.65 |
-| 4,096 | 2.81 | **2.64** | 2.95 |
-| 8,192 | 6.48 | 5.42 | **5.35** |
+| 1,024 | 0.71 | **0.66** | 1.47 |
+| 4,096 | 3.12 | **2.74** | 2.88 |
+| 8,192 | 6.93 | 5.82 | **5.15** |
 
 - With few environments, keep the physics on the CPU: `bb.train(bb.make(Walk, 1024), device="gpu")`.
 - Your task code (`observe`, `reward`, ...) stays on the CPU.

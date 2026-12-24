@@ -14,7 +14,6 @@ PYTHONPATH=python python benchmarks/accuracy.py --mujoco
 - `MuJoCo default`는 타원 마찰 원뿔 외에는 기본 설정입니다. `strict friction`은 `impratio=10`, `noslip_iterations=10`을 더한 것입니다.
 - 정답은 물체가 완전히 단단하다고 가정합니다. MuJoCo의 접촉은 설계상 조금 눌리고 조금 미끄러지는 모델이라 이 기준에서 불리합니다.
   `solref`, `solimp`를 조정하면 눌림을 줄일 수 있지만 여기서는 시험하지 않았습니다.
-- 속도는 상자 10개 탑에서 MuJoCo 기본 설정이 조금 더 빠릅니다.
 - 관절 로봇이 땅과 부딪치는 장면은 정답 공식이 없어 넣지 않았습니다. 이 표가 그런 장면의 정확도를 보장하지는 않습니다.
 
 ## 결과
@@ -63,10 +62,10 @@ MuJoCo default               9.91e-03     9.91e-03     9.91e-03     9.91e-03
 MuJoCo strict friction       9.91e-03     9.91e-03     9.91e-03     9.91e-03
 
 speed: steps per second of the ten-box stack, one thread
-bourbon                         83382
-bourbon rk4                     69110
-MuJoCo default                  89933
-MuJoCo strict friction          25636
+bourbon                         96803
+bourbon rk4                     78908
+MuJoCo default                  89403
+MuJoCo strict friction          25601
 ```
 
 ## 계산 방법
