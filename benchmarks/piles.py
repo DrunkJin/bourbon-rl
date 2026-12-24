@@ -100,6 +100,16 @@ def starts(family, seed, q, v):
     return q, v
 
 
+def own_axes(q, v):
+    """The velocities for MuJoCo, whose free bodies turn about their own axes. Here they turn about those of the world."""
+    v = v.copy()
+    for i in range(v.shape[1] // 6):
+        w, u = q[:, 7 * i + 3, None], -q[:, 7 * i + 4:7 * i + 7]
+        x = v[:, 6 * i + 3:6 * i + 6]
+        v[:, 6 * i + 3:6 * i + 6] = x + 2 * np.cross(u, np.cross(u, x) + w * x)
+    return v
+
+
 def runs(family, seed):
     """name: a function that runs the model once and returns the seconds"""
     bodies = shapes(family, seed)
@@ -117,7 +127,7 @@ def runs(family, seed):
 
     def other(cone):
         m = theirs(family, bodies, cone)
-        data, state = [mujoco.MjData(m)], np.concatenate([np.zeros((COPIES, 1)), q, v], 1)
+        data, state = [mujoco.MjData(m)], np.concatenate([np.zeros((COPIES, 1)), q, own_axes(q, v)], 1)
         roll = mujoco.rollout.Rollout(nthread=0)
 
         def run():

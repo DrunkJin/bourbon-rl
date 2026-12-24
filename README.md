@@ -211,9 +211,9 @@ Physics steps per second on an Apple M1, 256 copies of each scene, 4 ms time ste
 
 | | bourbon, 1 thread | MuJoCo 4.2.0, 1 thread | bourbon, 8 threads | MuJoCo, 8 threads |
 |---|---|---|---|---|
-| Arm with 7 joints | **2,084,000** | 506,000 | **6,041,000** | 2,571,000 |
-| Four-legged robot on the ground | **272,000** | 139,000 | **1,128,000** | 669,000 |
-| Tower of five loose boxes | **212,000** | 147,000 | **962,000** | 761,000 |
+| Arm with 7 joints | **2,054,000** | 505,000 | **5,919,000** | 2,552,000 |
+| Four-legged robot on the ground | **283,000** | 139,000 | **1,175,000** | 652,000 |
+| Tower of five loose boxes | **211,000** | 147,000 | **879,000** | 709,000 |
 
 | | bourbon | MuJoCo |
 |---|---|---|
@@ -247,9 +247,9 @@ Physics steps per second on the same M1, 16,384 copies:
 
 | | 8 CPU threads | M1 GPU | |
 |---|---|---|---|
-| Arm with 7 joints | 8,075,000 | **29,384,000** | 3.6x |
-| Four-legged robot on the ground | **1,593,000** | 1,286,000 | 0.8x |
-| Tower of five loose boxes | 824,000 | **872,000** | 1.1x |
+| Arm with 7 joints | 7,869,000 | **30,531,000** | 3.9x |
+| Four-legged robot on the ground | 1,572,000 | **2,332,000** | 1.5x |
+| Tower of five loose boxes | 799,000 | **1,225,000** | 1.5x |
 
 On a Kaggle machine with an NVIDIA Tesla T4, the robot of [hound.py](examples/hound.py) holding its start pose (version 0.1.4):
 
@@ -286,7 +286,7 @@ Error against textbook answers with a 4 ms time step:
 |---|---|---|---|
 | Distance slid down a slope | 0.2% | 1e-11% | 0.2% |
 | Creep of a box resting on a slope, 10 s | 0 mm | 0 mm | 8.9 mm |
-| Ten-box tower, drift in 20 s | 0.0003 mm | 0.0003 mm | 6.1 mm |
+| Ten-box tower, drift in 20 s | 0.0009 mm | 0.0009 mm | 6.1 mm |
 | 100 kg box on a 1 kg box | 0.00000002 mm | 0.00000002 mm | 9.9 mm |
 
 These answers assume perfectly rigid bodies, while MuJoCo softens contacts on purpose, so the

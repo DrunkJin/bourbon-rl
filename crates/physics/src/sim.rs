@@ -251,7 +251,7 @@ impl Touch {
             // a leaning leg into the ground, or lifts it. If it lifts more than the normal impulse itself, the
             // two chase each other forever, even for a single contact. So where it lifts by at least half
             // as much, look for the normal impulse with the friction that comes with it.
-            if square > 0.0 {
+            if square > 0.0 && self.inv_diag[0] > 0.0 {
                 let along = (self.cross[0] * t1 + self.cross[1] * t2) / square.sqrt();
                 let felt = self.diag[0] + self.friction * along;
                 if felt > 1.5 * self.diag[0] {
@@ -2200,6 +2200,9 @@ impl Spring {
         }
         let (normal, k) = (STIFF * t.inv_diag[0], STIFF * t.slide);
         let push = n - normal * v;
+        if t.friction == 0.0 {
+            return Spring { force: [push, 0.0, 0.0, 0.0], normal, tangent: [0.0; 3] };
+        }
         let (t1, t2) = (f1 - t.slide * s1, f2 - t.slide * s2);
         let (size, max) = ((t1 * t1 + t2 * t2).sqrt(), t.friction * n.max(0.0));
         if size <= max {
@@ -2502,6 +2505,47 @@ mod tests {
         }
         assert!((s.pose[base].q.rotate(V3::X) - v3(4.5f64.cos(), 4.5f64.sin(), 0.0)).norm() < 1e-6);
         *s.q.last().unwrap()
+    }
+
+    /// A contact whose normal cannot move stays out of it, however easily its tangents move.
+    #[test]
+    fn friction_does_not_push_through_a_normal_that_cannot_move() {
+        let mut t = Touch {
+            at: 0,
+            len: 0,
+            friction: 1.0,
+            lambda: [0.0; 4],
+            target: [0.0; 4],
+            diag: [1e-14, 1.0, 1.0, 0.0],
+            inv_diag: [inverse(1e-14), 1.0, 1.0, 0.0],
+            slide: 1.0,
+            cross: [1e-7, 0.0],
+            step: [0.0; 4],
+            search: [0.0; 4],
+        };
+        assert_eq!(t.update([-1.0, -1.0, 0.0, 0.0]), [0.0; 4]);
+    }
+
+    /// Without friction nothing holds the tangents, also not in Newton steps from rest.
+    #[test]
+    fn no_friction_means_no_tangent_springs() {
+        let t = Touch {
+            at: 0,
+            len: 0,
+            friction: 0.0,
+            lambda: [1.0, 0.0, 0.0, 0.0],
+            target: [0.0; 4],
+            diag: [1.0, 1.0, 1.0, 0.0],
+            inv_diag: [1.0, 1.0, 1.0, 0.0],
+            slide: 1.0,
+            cross: [0.0; 2],
+            step: [0.0; 4],
+            search: [0.0; 4],
+        };
+        for slip in [0.0, 0.1] {
+            let s = Spring::new(&t, t.lambda, [0.0, slip, 0.0, 0.0]);
+            assert_eq!((s.force, s.tangent), ([1.0, 0.0, 0.0, 0.0], [0.0; 3]));
+        }
     }
 
     /// Friction that lifts a sliding foot more than its normal impulse does.

@@ -418,7 +418,7 @@ fn solve_contacts() {
                 var size = length(t);
                 // Friction that lifts the contact: solve for the normal impulse together with it, as on the CPU.
                 let lift = along.w * dot(more.zw, t) * goal_of.w;
-                if lift > 0.5 * size {
+                if lift > 0.5 * size && size > 0.0 {
                     let had = old.x + dot(more.zw, old.yz) * goal_of.w;
                     normal = max((e.x * goal_of.w + had) / (1.0 + lift / size), 0.0);
                     t = old.yz + (e.yz - more.zw * (normal - old.x)) * slide;

@@ -22,7 +22,7 @@ PYTHONPATH=python python benchmarks/accuracy.py --mujoco
 slide: A box slides 2 s down a 20 degree slope, friction 0.2: relative error of the distance.
 time step                        1 ms         2 ms         4 ms         8 ms
 bourbon                      5.00e-04     1.00e-03     2.00e-03     4.00e-03
-bourbon rk4                  5.15e-13     2.13e-12     8.35e-12     3.31e-11
+bourbon rk4                  5.71e-13     2.13e-12     8.35e-12     3.31e-11
 MuJoCo default               5.10e-04     1.03e-03     2.09e-03     4.48e-03
 MuJoCo strict friction       5.54e-04     1.02e-03     2.17e-03     4.27e-03
 
@@ -49,21 +49,21 @@ MuJoCo strict friction       6.19e-04     7.43e-04     1.87e-03     5.99e-03
 
 stack: Ten 20 cm boxes stand for 20 s: largest distance from the exact position (m).
 time step                        1 ms         2 ms         4 ms         8 ms
-bourbon                      8.35e-09     4.14e-08     3.45e-07     2.05e-05
-bourbon rk4                  8.34e-09     4.10e-08     3.41e-07     4.81e-06
+bourbon                      3.10e-08     1.43e-07     9.23e-07     1.06e-06
+bourbon rk4                  3.09e-08     1.41e-07     8.65e-07     3.69e-05
 MuJoCo default               6.10e-03     6.10e-03     6.10e-03     6.10e-03
 MuJoCo strict friction       6.10e-03     6.10e-03     6.10e-03     6.10e-03
 
 heavy: A 100 kg box stands on a 1 kg box for 5 s: largest distance from the exact position (m).
 time step                        1 ms         2 ms         4 ms         8 ms
-bourbon                      7.17e-13     2.82e-12     1.88e-11     3.88e-07
-bourbon rk4                  7.17e-13     2.82e-12     1.82e-11     2.59e-08
+bourbon                      7.16e-13     2.82e-12     1.88e-11     2.46e-08
+bourbon rk4                  7.17e-13     2.82e-12     1.82e-11     4.28e-08
 MuJoCo default               9.91e-03     9.91e-03     9.91e-03     9.91e-03
 MuJoCo strict friction       9.91e-03     9.91e-03     9.91e-03     9.91e-03
 
 speed: steps per second of the ten-box stack, one thread
-bourbon                         99548
-bourbon rk4                     78257
+bourbon                         94442
+bourbon rk4                     78574
 MuJoCo default                  87541
 MuJoCo strict friction          25587
 ```
