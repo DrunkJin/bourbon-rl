@@ -62,23 +62,65 @@ pub struct Contact {
     pub impulse: [f64; 3],
     /// How fast the surfaces approached each other before the last step (m/s).
     pub approach: f64,
-    /// Impulse that the next step starts from.
-    start: [f64; 3],
+    held: Held<3>,
     /// Did it push before the last step already?
     lasting: bool,
     feature: u32,
 }
 
-impl Contact {
-    /// Its impulse for the tangents of the normal `n`, which is near its own.
+/// What a contact or a joint remembers of its impulses.
+///
+/// Small errors of the speeds may stay, and add up in the velocities until they are worth solving for. That
+/// step finds impulses that also stop what the quiet steps before it left behind, so it is a bad start for the
+/// next one: it would make the same errors again, the other way round, and nothing at rest would ever be left
+/// alone. But over all steps since the last time, velocities began and ended near zero. So the mean of the
+/// impulses in between is what the load needs.
+#[derive(Clone, Copy, Debug)]
+struct Held<const N: usize> {
+    /// Impulse that the next step starts from.
+    start: [f64; N],
+    /// Mean of the impulses of the quiet steps since the last one that was solved, and their number.
+    mean: [f64; N],
+    quiet: u32,
+}
+
+impl<const N: usize> Default for Held<N> {
+    fn default() -> Self {
+        Held { start: [0.0; N], mean: [0.0; N], quiet: 0 }
+    }
+}
+
+impl<const N: usize> Held<N> {
+    /// After a step with these impulses, whose first sweep changed speeds by `first` tolerances.
     #[inline(always)]
-    fn impulse_for(&self, n: V3) -> [f64; 3] {
+    fn note(&mut self, new: [f64; N], first: f64) {
+        // A steady load leaves at most two tolerances. Anything larger is a new one.
+        if self.quiet == 0 && first > 1.0 || first > 2.0 || !first.is_finite() {
+            *self = Held { start: new, ..Held::default() };
+            return;
+        }
+        let part = 1.0 / (self.quiet as f64 + 1.0);
+        let mean = std::array::from_fn(|k| self.mean[k] + (new[k] - self.mean[k]) * part);
+        *self = match first <= 1.0 {
+            true => Held { start: new, mean, quiet: self.quiet.saturating_add(1) },
+            false => Held { start: mean, ..Held::default() },
+        };
+    }
+}
+
+impl Contact {
+    /// What it held, for the tangents of the normal `n`, which is near its own.
+    #[inline(always)]
+    fn held_for(&self, n: V3) -> Held<3> {
         if self.n.has_tangents_like(n) {
-            return self.start;
+            return self.held;
         }
         let ((a, b), (c, d)) = (self.n.tangents(), n.tangents());
-        let f = a * self.start[1] + b * self.start[2];
-        [self.start[0], f.dot(c), f.dot(d)]
+        let turn = |x: [f64; 3]| {
+            let f = a * x[1] + b * x[2];
+            [x[0], f.dot(c), f.dot(d)]
+        };
+        Held { start: turn(self.held.start), mean: turn(self.held.mean), ..self.held }
     }
 }
 
@@ -122,10 +164,8 @@ pub struct Sim {
     shifted: bool,
     parts: Vec<Part>,
     anchor: (usize, V3),
-    /// Impulses of the last step on each joint: dry friction, lower limit, upper limit.
-    joint_impulse: Vec<[f64; 3]>,
-    /// Steps since the last one whose impulses had to be solved for: the errors of these are still in `v`.
-    quiet: u32,
+    /// On each joint: dry friction, lower limit, upper limit.
+    joint_held: Vec<[Held<1>; 3]>,
     /// Velocities as the solver sees them, see `solve_constraints`. Then their conjugate search
     /// direction, and before the current sweep.
     w: Vec<f64>,
@@ -453,13 +493,12 @@ struct Row {
     /// Desired velocity.
     target: f64,
     lambda: f64,
-    /// The impulse it started from.
-    first: f64,
+    held: Held<1>,
     /// Dry friction pushes either way, up to this impulse. 0 for limits: those only push.
     bound: f64,
     step: f64,
     search: f64,
-    /// Where `joint_impulse` keeps its impulse.
+    /// Where `joint_held` keeps its impulse.
     joint: usize,
     kind: usize,
     /// Its place in `Model::dry`.
@@ -495,8 +534,7 @@ impl Sim {
             shift: vec![],
             shifted: false,
             anchor: (0, V3::ZERO),
-            joint_impulse: vec![[0.0; 3]; model.joints.len()],
-            quiet: 0,
+            joint_held: vec![Default::default(); model.joints.len()],
             w: vec![0.0; nv],
             search_w: vec![0.0; nv],
             start_w: vec![0.0; nv],
@@ -531,8 +569,7 @@ impl Sim {
         self.tree.qfrc.fill(0.0);
         self.tree.xfrc.fill((V3::ZERO, V3::ZERO));
         self.contacts.clear();
-        self.joint_impulse.fill([0.0; 3]);
-        self.quiet = 0;
+        self.joint_held.fill(Default::default());
         (self.newton.rest, self.newton.failed) = (0, 0);
         for (own, b) in self.tree.local.iter_mut().zip(&model.bodies) {
             *own = b.local;
@@ -646,8 +683,7 @@ impl Sim {
             self.look_around();
             self.detect();
             if self.contacts.is_empty() && !self.near_limit() {
-                self.joint_impulse.fill([0.0; 3]);
-                self.quiet = 0;
+                self.joint_held.fill(Default::default());
                 self.step_rk4();
                 return;
             }
@@ -670,8 +706,7 @@ impl Sim {
         } else {
             self.touches.clear();
             self.limits.clear();
-            self.joint_impulse.fill([0.0; 3]);
-            self.quiet = 0;
+            self.joint_held.fill(Default::default());
         }
         let v = std::mem::take(&mut self.tree.v);
         match start {
@@ -712,7 +747,7 @@ impl Sim {
             .all(|(t, c)| t.lambda[0] == 0.0 || smooth(speed(t, &w0), speed(t, &w1), c.lasting, c.gap))
             && self.limits.iter().all(|r| {
                 let speed = |w: &[f64]| r.velocity(&self.column, &self.column_dof, w);
-                r.lambda == 0.0 || smooth(speed(&w0), speed(&w1), r.bound > 0.0 || r.first > 0.0, -r.target * dt)
+                r.lambda == 0.0 || smooth(speed(&w0), speed(&w1), r.bound > 0.0 || r.held.start[0] > 0.0, -r.target * dt)
             })
     }
 
@@ -820,11 +855,11 @@ impl Sim {
                 old += 1;
             }
             for h in &self.hits {
-                let impulse = self.old_contacts[old..]
+                let held = self.old_contacts[old..]
                     .iter()
                     .take_while(|c| c.geom_a == a && c.geom_b == b)
                     .find(|c| c.feature == h.feature)
-                    .map_or([0.0; 3], |c| c.impulse_for(h.n));
+                    .map_or_else(Held::default, |c| c.held_for(h.n));
                 self.contacts.push(Contact {
                     geom_a: a,
                     geom_b: b,
@@ -833,9 +868,9 @@ impl Sim {
                     gap: h.gap,
                     friction,
                     bounce: ga.bounce.max(gb.bounce),
-                    impulse,
+                    impulse: held.start,
                     approach: 0.0,
-                    start: impulse,
+                    held,
                     lasting: false,
                     feature: h.feature,
                 });
@@ -1025,7 +1060,7 @@ impl Sim {
             if j.kind == JointKind::Free {
                 continue;
             }
-            let old = std::mem::take(&mut self.joint_impulse[joint]);
+            let old = std::mem::take(&mut self.joint_held[joint]);
             // Columns of joints with dry friction are there already.
             let known = (j.friction > 0.0).then_some(dry);
             let mut column = known.map(|i| {
@@ -1036,9 +1071,11 @@ impl Sim {
             let mut row = |sim: &mut Sim, kind: usize, sign: f64, target: f64, bound: f64| {
                 let (at, len, diag) = *column.get_or_insert_with(|| sim.joint_column(j.vadr));
                 let inv_diag = inverse(diag);
-                let lambda = if bound > 0.0 { old[kind].clamp(-bound, bound) } else { old[kind] };
+                let mut held = old[kind];
+                let lambda = if bound > 0.0 { held.start[0].clamp(-bound, bound) } else { held.start[0] };
+                held.start[0] = lambda;
                 sim.limits.push(Row {
-                    at, len, sign, diag, inv_diag, target, lambda, first: lambda, bound, step: 0.0, search: 0.0, joint, kind, known,
+                    at, len, sign, diag, inv_diag, target, lambda, held, bound, step: 0.0, search: 0.0, joint, kind, known,
                 });
             };
             if j.friction > 0.0 {
@@ -1096,27 +1133,15 @@ impl Sim {
             }
         }
         let by_influence = self.count_influence();
-        let quiet = std::mem::take(&mut self.quiet);
         let first = self.solve(by_influence);
-        if first <= 1.0 {
-            self.quiet = quiet.saturating_add(1);
-        }
-        // Small errors may stay, and add up in the velocities until they are worth solving for. That step
-        // finds impulses that also stop what the quiet steps before it left behind. All of them had the
-        // same error, if the load is steady: so only its share of the change is one of the load, and the
-        // next step starts from there. Starting from all of it would make the same error again, the other
-        // way round, and nothing at rest would ever be left alone.
-        // Errors that were below the tolerance one step ago are at most twice that now. Anything larger is
-        // a new load.
-        let share = if first > 1.0 && first <= 2.0 { quiet } else { 0 };
-        let start = |old: f64, new: f64| if share == 0 { new } else { old + (new - old) / (share as f64 + 1.0) };
         for (c, t) in self.contacts.iter_mut().zip(&self.touches) {
-            let old = std::mem::replace(&mut c.impulse, [t.lambda[0], t.lambda[1], t.lambda[2]]);
-            c.start = std::array::from_fn(|k| start(old[k], c.impulse[k]));
-            c.lasting = old[0] > 0.0;
+            c.lasting = c.impulse[0] > 0.0;
+            c.impulse = [t.lambda[0], t.lambda[1], t.lambda[2]];
+            c.held.note(c.impulse, first);
         }
-        for r in &self.limits {
-            self.joint_impulse[r.joint][r.kind] = start(r.first, r.lambda);
+        for r in &mut self.limits {
+            r.held.note([r.lambda], first);
+            self.joint_held[r.joint][r.kind] = r.held;
         }
         // Back to the velocities of the coordinates. Those that nothing touched stay as they were.
         for i in 0..model.nv {
@@ -2104,8 +2129,7 @@ impl Team {
                     }
                     s.solve_constraints();
                 } else {
-                    s.joint_impulse.fill([0.0; 3]);
-                    s.quiet = 0;
+                    s.joint_held.fill(Default::default());
                 }
                 s.time += model.dt;
                 after(i, s);
@@ -2587,7 +2611,7 @@ mod tests {
             let mut solved = 0;
             for i in 0..2000 {
                 s.step();
-                solved += (i >= 1000 && s.quiet == 0) as usize;
+                solved += (i >= 1000 && s.contacts.iter().any(|c| c.held.quiet == 0)) as usize;
             }
             assert!(solved < 100, "{boxes} boxes: {solved} of 1000 steps had to be solved for");
             let top = s.v.iter().fold(0.0f64, |a, v| a.max(v.abs()));
