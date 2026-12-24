@@ -244,21 +244,20 @@ class Part:
         """Total force from everything it touches, averaged over the last control step (N)."""
         return self._s._field("contact")[:, self._i]
 
+    def _rotated(self, vectors, back):
+        q = np.ascontiguousarray(self.quaternion)
+        x = np.empty((len(q), 3))
+        x[:] = vectors
+        lib.rl_rotate(q.ctypes.data, q.size, x.ctypes.data, x.size, back)
+        return x
+
     def to_local(self, vectors):
         """Rotate world vectors into this body's frame."""
-        q = self.quaternion
-        w, u = q[:, :1], -q[:, 1:]
-        x = np.broadcast_to(np.asarray(vectors, float), u.shape)
-        t = 2 * np.cross(u, x)
-        return x + w * t + np.cross(u, t)
+        return self._rotated(vectors, True)
 
     def to_world(self, vectors):
         """Rotate vectors from this body's frame into the world."""
-        q = self.quaternion
-        w, u = q[:, :1], q[:, 1:]
-        x = np.broadcast_to(np.asarray(vectors, float), u.shape)
-        t = 2 * np.cross(u, x)
-        return x + w * t + np.cross(u, t)
+        return self._rotated(vectors, False)
 
     def point(self, offset):
         """World position of a point fixed to this body, given in its frame."""

@@ -107,6 +107,8 @@ int rl_gpu_name(const rl_gpu_engine_t *engine, char *out, size_t out_len);
 size_t rl_sim_width(const rl_sim *, int field); /* values per simulation */
 int rl_sim_step(rl_sim *, const double *ctrl, size_t ctrl_len, size_t substeps);
 int rl_sim_read(const rl_sim *, int field, double *out, size_t out_len);
+/* Rotate n vectors (x, y, z) in place by n quaternions (w, x, y, z), or back if `back` is not 0. */
+int rl_rotate(const double *q, size_t q_len, double *v, size_t v_len, int back);
 /* Force on `body` from `other`, mean over the last step, world frame: count x 3. */
 int rl_sim_contact(const rl_sim *, size_t body, size_t other, double *out, size_t out_len);
 /* Fastest approach of two bodies that touched in the last step (m/s), or 0: count values. */

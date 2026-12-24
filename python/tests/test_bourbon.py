@@ -717,3 +717,35 @@ def test_actions_still_reach_the_motors_beside_a_moving_platform():
         for _ in range(10):
             env.step([[.5]])
     assert plain.state.speed("x")[0] == moving.state.speed("x")[0] > .5
+
+
+def test_rotating_vectors_into_a_body_and_back():
+    w = bb.World(gravity=(0, 0, 0))
+    w.body("box", at=(0, 0, 1), free=True).box((.1, .2, .3), mass=1)
+    w.body("arm", at=(3, 0, 1)).hinge("turn").box((.1, .1, .1), mass=1)
+    w.motor("turn", force=1)
+
+    @bb.task(w, control_hz=50, seconds=1)
+    class Spin:
+        def observe(self, s):
+            return s.q
+
+        def reward(self, s):
+            return np.zeros(s.n)
+
+    env = bb.make(Spin, 5)
+    env.reset(0)
+    q = np.random.default_rng(0).normal(size=(5, 4))
+    q /= np.linalg.norm(q, axis=1, keepdims=True)
+    at = env.sim.read("q")
+    at[:, 3:7] = q
+    env.sim.write(np.ones(5, bool), at, np.zeros((5, 7)))
+    env.state._cache.clear()
+    box, v = env.state.body("box"), np.arange(15.).reshape(5, 3)
+    w, u = box.quaternion[:, :1], box.quaternion[:, 1:]
+    t = 2 * np.cross(u, v)
+    assert np.allclose(box.to_world(v), v + w * t + np.cross(u, t), atol=1e-12)
+    assert np.allclose(box.to_local(box.to_world(v)), v, atol=1e-12)
+    assert np.allclose(box.up, box.to_local(np.tile([0, 0, 1], (5, 1))), atol=0)
+    with pytest.raises(ValueError):
+        box.to_local(np.zeros((5, 4)))
