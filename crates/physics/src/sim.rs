@@ -64,6 +64,8 @@ pub struct Contact {
     pub approach: f64,
     /// Impulse that the next step starts from.
     start: [f64; 3],
+    /// Did it push before the last step already?
+    lasting: bool,
     feature: u32,
 }
 
@@ -650,7 +652,7 @@ impl Sim {
             self.touches.clear();
             self.limits.clear();
             self.joint_impulse.fill([0.0; 3]);
-        self.quiet = 0;
+            self.quiet = 0;
         }
         let v = std::mem::take(&mut self.tree.v);
         match start {
@@ -674,19 +676,24 @@ impl Sim {
         self.tree.near_pairs(&self.model, |_, pair| self.near.push(pair));
     }
 
-    /// No contact or limit changed its normal speed by more than steady forces would, so the
-    /// step holds no impact.
+    /// No contact or limit changed its normal speed by more than steady forces would, and none that only
+    /// began to push would be closed too far by the mean velocity. Then the step holds no impact.
     fn is_smooth(&self, v0: &[f64], v1: &[f64]) -> bool {
-        let limit = 40.0 * self.model.dt;
-        let quiet = |lambda: f64, a: f64, b: f64| lambda == 0.0 || (a - b).abs() < limit;
+        let dt = self.model.dt;
         let (mut w0, mut w1) = (v0.to_vec(), v1.to_vec());
         self.whiten(&mut w0);
         self.whiten(&mut w1);
+        let smooth = |a: f64, b: f64, lasting: bool, gap: f64| {
+            (a - b).abs() < 40.0 * dt && (lasting || gap.max(0.0) + 0.5 * dt * (a + b) > -1e-9)
+        };
         let speed = |t: &Touch, w: &[f64]| t.velocity(&self.packed, &self.packed_dof, w)[0];
-        self.touches.iter().all(|t| quiet(t.lambda[0], speed(t, &w0), speed(t, &w1)))
+        self.touches
+            .iter()
+            .zip(&self.contacts)
+            .all(|(t, c)| t.lambda[0] == 0.0 || smooth(speed(t, &w0), speed(t, &w1), c.lasting, c.gap))
             && self.limits.iter().all(|r| {
                 let speed = |w: &[f64]| r.velocity(&self.column, &self.column_dof, w);
-                quiet(r.lambda, speed(&w0), speed(&w1))
+                r.lambda == 0.0 || smooth(speed(&w0), speed(&w1), r.bound > 0.0 || r.first > 0.0, -r.target * dt)
             })
     }
 
@@ -810,6 +817,7 @@ impl Sim {
                     impulse,
                     approach: 0.0,
                     start: impulse,
+                    lasting: false,
                     feature: h.feature,
                 });
             }
@@ -1086,6 +1094,7 @@ impl Sim {
         for (c, t) in self.contacts.iter_mut().zip(&self.touches) {
             let old = std::mem::replace(&mut c.impulse, [t.lambda[0], t.lambda[1], t.lambda[2]]);
             c.start = std::array::from_fn(|k| start(old[k], c.impulse[k]));
+            c.lasting = old[0] > 0.0;
         }
         for r in &self.limits {
             self.joint_impulse[r.joint][r.kind] = start(r.first, r.lambda);

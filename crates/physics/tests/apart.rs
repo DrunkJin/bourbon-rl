@@ -89,3 +89,14 @@ fn sliding_goes_on_while_parting() {
     assert!((s.q[0] - DT).abs() < 1e-9 && s.q[2] > 0.082, "x {} z {}", s.q[0], s.q[2]);
     assert!(s.v[0] == 1.0 && s.v[4] == 0.0, "nothing presses, so nothing rubs");
 }
+
+#[test]
+fn what_just_arrived_does_not_sink_in_deeper() {
+    for integrator in [Integrator::SemiImplicit, Integrator::Rk4] {
+        let mut m = balls(true, 0.8, 0.0, &[(v3(0.0, 0.0, 0.0994), V3::ZERO, 1.0)]);
+        m.integrator = integrator;
+        let mut s = start(m, &[(2, -0.15)]);
+        s.step();
+        assert!(s.q[2] > 0.0994 - 1e-9, "{integrator:?}: from 0.6 mm to {} mm", 1e3 * (0.1 - s.q[2]));
+    }
+}
