@@ -52,6 +52,10 @@ pub struct Tree<T = f64> {
     pub(crate) twists: Vec<Sv<T>>,
     /// One for each of `Model::spins`.
     pub(crate) flights: Vec<Flight<T>>,
+    /// See `coast`.
+    coasting: bool,
+    arc: Vec<T>,
+    scratch: Option<Box<Tree<T>>>,
 }
 
 /// Where a free body is at the end of a time step if nothing touches it: its center of mass, rotation, and the
@@ -250,6 +254,11 @@ pub(crate) fn unit_impulse<T: Real>(mass: &[T], inv_root: &[T], model: &Model, d
     }
 }
 
+/// See `Tree::coast`: energy that a step may add to that of the motion, for each second, and the square of the part of its
+/// velocity that a step may change before the energy at its end is looked at.
+const COAST: f64 = 0.1;
+const MUCH: f64 = 2e-3;
+
 impl<T: Real> Tree<T> {
     pub(crate) fn new(model: &Model) -> Tree<T> {
         let (nb, nv, zero) = (model.bodies.len(), model.nv, T::of(0.0));
@@ -279,6 +288,9 @@ impl<T: Real> Tree<T> {
             bias: vec![zero; nv],
             way: vec![zero; model.geoms.len()],
             twists: vec![Sv::default(); nb],
+            coasting: false,
+            arc: vec![zero; nv],
+            scratch: None,
             flights: {
                 let (o, q) = (V3::ZERO.all(), Quat::IDENTITY.all());
                 vec![Flight { com: o, q, speed: o, w: o, kick: o, arm: o }; model.spins.len()]
@@ -373,9 +385,11 @@ impl<T: Real> Tree<T> {
 
     /// Bias forces (Coriolis, gravity, external wrenches): M qdd + bias = tau. With `flies`, those that `fly`
     /// takes care of are left out.
-    pub(crate) fn compute_bias(&mut self, model: &Model, flies: bool) {
+    /// Without `forces` only what the motion itself needs.
+    #[inline(always)]
+    pub(crate) fn compute_bias(&mut self, model: &Model, flies: bool, forces: bool) {
         let zero = V3::ZERO.all::<T>();
-        let gravity = Sv { a: zero, l: (-model.gravity).all() };
+        let gravity = Sv { a: zero, l: if forces { (-model.gravity).all() } else { zero } };
         for b in 1..model.bodies.len() {
             let i = &self.inertia[b];
             let v = self.body_v[b];
@@ -385,7 +399,7 @@ impl<T: Real> Tree<T> {
                 i.apply(self.body_a[b] + gravity) + v.cross_force(i.apply(v))
             };
             let (force, torque) = self.xfrc[b];
-            if (force, torque) != (zero, zero) {
+            if forces && (force, torque) != (zero, zero) {
                 let com = self.pose[b].apply(model.bodies[b].com.all());
                 f = f - Sv { a: torque + com.cross(force), l: force };
             }
@@ -496,8 +510,8 @@ impl<T: Real> Tree<T> {
     }
 
     /// Velocities after a step without contacts. Leaves the factored mass matrix.
-    pub(crate) fn predict(&mut self, model: &Model) {
-        self.compute_bias(model, true);
+    pub(crate) fn predict(&mut self, model: &Model, coasts: bool) {
+        self.compute_bias(model, true, true);
         self.compute_mass(model);
         // Applied forces. Damping and springs are implicit, so stiff gains stay stable.
         let dt = model.dt;
@@ -520,11 +534,208 @@ impl<T: Real> Tree<T> {
         self.add_drives(model, &mut dv, dt);
         self.factor(model);
         self.solve(model, &mut dv);
+        self.coasting = false;
+        if coasts && model.chained {
+            let (mut fast, mut hurried) = (0, 0);
+            for &d in &model.turning {
+                let square = self.v[d] * self.v[d];
+                fast |= square.above(T::of(model.slow));
+                hurried |= square.above(T::of(model.hurry));
+            }
+            if fast != 0 {
+                self.coast(model, &mut dv, fast, hurried);
+            }
+        }
         for (v, d) in self.v.iter_mut().zip(&dv) {
             *v += *d;
         }
         self.bias = dv;
         self.fly(model);
+    }
+
+    /// Joints that turn fast bend the way of what they carry so much in a step that its velocity at the start does not tell
+    /// the forces of that: energy would grow, up to where numbers end. Where damping does not take it away again, the
+    /// motion without forces is followed with fourth order. `dv` gets the difference that makes, and `arc` how much further
+    /// it leads than the velocities at its end. Forces and contacts change the velocity at the start of the step as before.
+    #[cold]
+    #[inline(never)]
+    fn coast(&mut self, model: &Model, dv: &mut [T], mut fast: u32, hurried: u32) {
+        let dt = model.dt;
+        let chained = |j: &Joint| !model.spinning[j.body];
+        // Twice the energy that damping takes in a step.
+        let mut lost = T::of(0.0);
+        for j in model.joints.iter().filter(|j| chained(j) && j.kind != JointKind::Free) {
+            lost += self.v[j.vadr] * self.v[j.vadr] * T::of(2.0 * dt * j.damping);
+        }
+        // The change comes from what turns: more than some times the turn in a step it hardly is of the velocity. That spares
+        // most robots the sums below.
+        let energy = self.moving_energy(model);
+        let mut turn = T::of(0.0);
+        for b in (1..model.bodies.len()).filter(|&b| !model.spinning[b]) {
+            let w = self.body_v[b].a;
+            turn = turn.clamp(w.dot(w), T::of(f64::INFINITY));
+        }
+        let enough = energy * T::of(COAST * dt) + lost;
+        fast &= (turn * energy * T::of(4.0 * dt * dt)).above(enough) | hurried;
+        if fast == 0 {
+            return;
+        }
+        // What the step takes for the change by the motion itself.
+        self.bias.resize(model.nv, T::of(0.0));
+        self.compute_bias(model, true, false);
+        let mut first = std::mem::take(&mut self.bias);
+        for x in &mut first {
+            *x = *x * T::of(-dt);
+        }
+        let mut work = T::of(0.0);
+        let force = first.clone();
+        self.solve(model, &mut first);
+        for (x, f) in first.iter().zip(&force) {
+            work += *x * *f;
+        }
+        fast &= work.above(enough) | hurried;
+        if fast == 0 {
+            self.bias = first;
+            return;
+        }
+        let mut t = self.scratch.take().unwrap_or_else(|| Box::new(Tree::new(model)));
+        t.local.copy_from_slice(&self.local);
+        self.arc.fill(T::of(0.0));
+        self.coasting = true;
+        // The energy at its end tells whether a step that changes much was followed closely enough.
+        let close = |t: &Tree<T>| {
+            let (off, most) = (t.moving_energy(model) - energy, energy * T::of(COAST * dt));
+            most.above(off) & most.above(-off)
+        };
+        // Most need only one look at the middle of the step.
+        for (to, (v, a)) in t.v.iter_mut().zip(self.v.iter().zip(&first)) {
+            *to = *v + *a * T::of(0.5);
+        }
+        t.q.copy_from_slice(&self.q);
+        Tree::advance(&mut t.q, &self.v, model, 0.5 * dt);
+        t.forward(model, None);
+        let a = t.own_acceleration(model);
+        let middle = t.v.clone();
+        let mut good = !work.above(energy * T::of(MUCH)) & !hurried;
+        if fast & !good != 0 {
+            t.q.copy_from_slice(&self.q);
+            Tree::advance(&mut t.q, &middle, model, dt);
+            for (to, (v, a)) in t.v.iter_mut().zip(self.v.iter().zip(&a)) {
+                *to = *v + *a * T::of(dt);
+            }
+            t.forward(model, None);
+            good |= close(&t);
+        }
+        for j in model.joints.iter().filter(|j| chained(j)) {
+            for d in j.vadr..j.vadr + j.nv() {
+                let change = a[d] * T::of(dt);
+                let (more, arc) = (change - first[d], middle[d] - self.v[d] - change);
+                for i in (0..T::N).filter(|i| (fast & good) >> i & 1 == 1) {
+                    dv[d].set_lane(i, dv[d].lane(i) + more.lane(i));
+                    self.arc[d].set_lane(i, arc.lane(i));
+                }
+            }
+        }
+        t.bias = a;
+        fast &= !good;
+        let mut parts = 1;
+        while fast != 0 {
+            t.q.copy_from_slice(&self.q);
+            t.v.copy_from_slice(&self.v);
+            for _ in 0..parts {
+                t.drift(model, dt / parts as f64);
+            }
+            t.forward(model, None);
+            let good = close(&t);
+            let last = parts >= 64;
+            let take = if last { fast } else { fast & good };
+            for j in model.joints.iter().filter(|j| chained(j)) {
+                for d in j.vadr..j.vadr + j.nv() {
+                    // How far the joint went, over the time.
+                    let way = match j.kind {
+                        JointKind::Free if d >= j.vadr + 3 => {
+                            let q = |x: &[T], i| Quat { w: x[j.qadr + 3], v: v3(x[j.qadr + 4], x[j.qadr + 5], x[j.qadr + 6]) }.lane(i).normalized();
+                            T::from_lanes(|i| (q(&t.q, i) * q(&self.q, i).conj()).to_rotvec().array()[d - j.vadr - 3])
+                        }
+                        JointKind::Free => t.q[j.qadr + d - j.vadr] - self.q[j.qadr + d - j.vadr],
+                        _ => t.q[j.qadr] - self.q[j.qadr],
+                    } * T::of(1.0 / dt);
+                    let (more, arc) = (t.v[d] - self.v[d] - first[d], way - t.v[d]);
+                    for i in (0..T::N).filter(|i| take >> i & 1 == 1) {
+                        // What cannot be followed at all keeps the velocities of its joints.
+                        let (more, arc) = if good >> i & 1 == 1 { (more.lane(i), arc.lane(i)) } else { (-first[d].lane(i), 0.0) };
+                        dv[d].set_lane(i, dv[d].lane(i) + more);
+                        self.arc[d].set_lane(i, arc);
+                    }
+                }
+            }
+            fast &= !take;
+            parts *= 4;
+        }
+        self.scratch = Some(t);
+        self.bias = first;
+    }
+
+    /// Twice the kinetic energy of the bodies on joints.
+    fn moving_energy(&self, model: &Model) -> T {
+        let mut energy = T::of(0.0);
+        for b in 1..model.bodies.len() {
+            if !model.spinning[b] {
+                energy += self.body_v[b].dot(self.inertia[b].apply(self.body_v[b]));
+            }
+        }
+        for j in model.joints.iter().filter(|j| !model.spinning[j.body] && j.armature != 0.0) {
+            for d in j.vadr..j.vadr + j.nv() {
+                energy += self.v[d] * self.v[d] * T::of(j.armature);
+            }
+        }
+        energy
+    }
+
+    /// Acceleration without any force. Expects `forward`. Takes the place of `bias`.
+    #[inline(never)]
+    fn own_acceleration(&mut self, model: &Model) -> Vec<T> {
+        self.compute_bias(model, true, false);
+        self.compute_mass(model);
+        self.factor(model);
+        let mut a = std::mem::take(&mut self.bias);
+        a.iter_mut().for_each(|x| *x = -*x);
+        self.solve(model, &mut a);
+        a
+    }
+
+    /// Move on for `dt` without any force, with fourth order, as in `Sim::step_rk4`.
+    fn drift(&mut self, model: &Model, dt: f64) {
+        let (q0, v0) = (self.q.clone(), self.v.clone());
+        let zero = vec![T::of(0.0); model.nv];
+        let (mut way, mut change, mut offset) = (zero.clone(), zero.clone(), zero);
+        // (weight of this stage, time of the next one)
+        for (weight, next) in [(1.0, 0.5), (2.0, 0.5), (2.0, 1.0), (1.0, 0.0)] {
+            self.forward(model, None);
+            let a = self.own_acceleration(model);
+            let mut rate = self.v.clone();
+            for j in model.joints.iter().filter(|j| j.kind == JointKind::Free) {
+                let r = j.vadr + 3;
+                let (th, w) = (v3(offset[r], offset[r + 1], offset[r + 2]), v3(rate[r], rate[r + 1], rate[r + 2]));
+                let c = th.cross(w);
+                let fixed = w - c * T::of(0.5) + th.cross(c) * T::of(1.0 / 12.0);
+                (rate[r], rate[r + 1], rate[r + 2]) = (fixed.x, fixed.y, fixed.z);
+            }
+            for d in 0..model.nv {
+                way[d] += rate[d] * T::of(weight / 6.0);
+                change[d] += a[d] * T::of(weight / 6.0 * dt);
+                if next > 0.0 {
+                    offset[d] = rate[d] * T::of(next * dt);
+                    self.v[d] = v0[d] + a[d] * T::of(next * dt);
+                }
+            }
+            self.bias = a;
+            self.q.copy_from_slice(&q0);
+            Tree::advance(&mut self.q, if next > 0.0 { &rate } else { &way }, model, if next > 0.0 { next * dt } else { dt });
+        }
+        for (v, (v0, change)) in self.v.iter_mut().zip(v0.iter().zip(&change)) {
+            *v = *v0 + *change;
+        }
     }
 
     /// All that the contact solver needs whatever touches. Expects the factored mass matrix.
@@ -658,7 +869,8 @@ impl<T: Real> Tree<T> {
     pub(crate) fn land(&mut self, model: &Model, start: Option<&[T]>) {
         let (dt, half) = (model.dt, T::of(0.5));
         let mean: Option<Vec<T>> = start.map(|v0| v0.iter().zip(&self.v).map(|(a, b)| half * (*a + *b)).collect());
-        let along = mean.as_deref().unwrap_or(&self.v);
+        let bent: Option<Vec<T>> = self.coasting.then(|| self.v.iter().zip(&self.arc).map(|(v, a)| *v + *a).collect());
+        let along = mean.as_deref().or(bent.as_deref()).unwrap_or(&self.v);
         for j in model.joints.iter().filter(|j| !(j.kind == JointKind::Free && model.spinning[j.body])) {
             Tree::advance_joint(&mut self.q, along, j, dt);
         }

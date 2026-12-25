@@ -858,7 +858,7 @@ impl Sim {
             // `detect` asks how far free bodies fly in this step.
             let v = (!model.flying.is_empty()).then(|| self.tree.v.clone());
             if v.is_some() {
-                self.tree.predict(model);
+                self.tree.predict(model, false);
             }
             self.look_around();
             self.detect();
@@ -874,7 +874,7 @@ impl Sim {
         // The mean velocity used there would lag behind a turning base.
         let turning = self.gliding && self.glide.iter().any(|g| g.1 != V3::ZERO);
         let start = (model.integrator == Integrator::Rk4 && steady && !turning).then(|| self.tree.v.clone());
-        self.tree.predict(model);
+        self.tree.predict(model, model.integrator == Integrator::SemiImplicit && !self.gliding);
         if !steady {
             self.glide.copy_from_slice(&self.glide_next);
             self.surge.fill((V3::ZERO, V3::ZERO));
@@ -953,7 +953,7 @@ impl Sim {
     /// Constraint-free acceleration at the current state. Expects fresh kinematics.
     fn acceleration(&mut self) -> Vec<f64> {
         let model = self.shared_model();
-        self.tree.compute_bias(model, false);
+        self.tree.compute_bias(model, false, true);
         self.tree.compute_mass(model);
         let mut f: Vec<f64> = self.tree.qfrc.iter().zip(&self.tree.bias).map(|(a, b)| a - b).collect();
         for j in &self.model.joints {
@@ -3301,7 +3301,7 @@ impl Team {
         let mut known = [false; WIDTH];
         let bouncy = model.geoms.iter().any(|g| g.bounce > 0.0);
         for _ in 0..steps {
-            t.predict(model);
+            t.predict(model, true);
             sims.iter_mut().for_each(|s| s.near.clear());
             t.near_pairs(model, |i, pair| sims[i].near.push(pair));
             for (i, s) in sims.iter_mut().enumerate() {

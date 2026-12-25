@@ -267,6 +267,11 @@ pub enum Integrator {
     Rk4,
 }
 
+/// Joints that turn less than the first of these in a step need no look at what their motion does to them, and those that
+/// turn further than the second always do. In rad.
+const SLOW: f64 = 0.02;
+const HURRY: f64 = 0.25;
+
 /// Are two geoms looked at again where a step ends, if they move fast?
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Flies {
@@ -326,6 +331,12 @@ pub struct Model {
     /// How those bodies turn by themselves, and which bodies are parts of them.
     pub spins: Vec<Spin>,
     pub spinning: Vec<bool>,
+    /// Is there any joint behind another one? What turns about a single one keeps its speed by itself.
+    pub(crate) chained: bool,
+    /// Its coordinates that turn, and the squares of `SLOW` and `HURRY` as speeds.
+    pub(crate) turning: Vec<usize>,
+    pub(crate) slow: f64,
+    pub(crate) hurry: f64,
     /// For the geoms of these bodies: which of `spins`, and the pose in its first body.
     pub(crate) geom_flight: Vec<Option<(usize, Pose)>>,
     /// Coordinates of the joints with dry friction, which always take part in the solver. Then where
@@ -398,6 +409,10 @@ impl Model {
             loose_com: vec![],
             spins: vec![],
             spinning: vec![],
+            chained: false,
+            turning: vec![],
+            slow: 0.0,
+            hurry: 0.0,
             geom_flight: vec![],
             row_dofs: vec![],
             dry: vec![],
@@ -653,7 +668,7 @@ impl Model {
             own.retain(|p| moving(p.0) || moving(p.1));
             self.pairs.extend(own.iter().map(|p| (p.0, p.1)));
             self.pair_friction.extend(own.iter().map(|p| p.2));
-            self.find_reach();
+        self.find_reach();
             return self;
         }
         for a in 0..self.geoms.len() {
@@ -715,7 +730,27 @@ impl Model {
         Some(Spin { joint, com, axes, rates: if round { V3::ZERO } else { rates } })
     }
 
+    /// See `Tree::coast`.
+    fn find_turning(&mut self) {
+        self.turning = (0..self.nv).filter(|&d| !self.spinning[self.dof_body[d]] && self.turns(d)).collect();
+        (self.slow, self.hurry) = ((SLOW / self.dt).powi(2), (HURRY / self.dt).powi(2));
+    }
+
+    /// Is this the coordinate of a hinge, or of the turn of a free joint?
+    fn turns(&self, dof: usize) -> bool {
+        self.joints.iter().any(|j| match j.kind {
+            JointKind::Free => (j.vadr + 3..j.vadr + 6).contains(&dof),
+            JointKind::Hinge => j.vadr == dof,
+            JointKind::Slide => false,
+        })
+    }
+
     fn find_reach(&mut self) {
+        self.find_turning();
+        self.chained = (1..self.bodies.len()).any(|b| {
+            let chain = self.chain(b);
+            chain.len() > 1 && !self.spinning[b] && chain.iter().any(|&d| self.turns(d as usize))
+        });
         // Planes come first: what looks for contacts with them relies on that.
         let flat = |g: usize| matches!(self.geoms[g].shape, Shape::Plane);
         let mut pairs: Vec<_> = self.pairs.iter().zip(&self.pair_friction)

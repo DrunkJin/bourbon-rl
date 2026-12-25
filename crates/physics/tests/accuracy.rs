@@ -1200,3 +1200,42 @@ fn fast_balls_do_not_go_through_arms() {
         }
     }
 }
+
+/// Chains of three rods that swing or tumble freely keep most of their energy, also where they turn far in a step, and
+/// those that float their momentum.
+#[test]
+fn fast_chains_keep_their_energy() {
+    for floating in [false, true] {
+        for (dt, speed) in [(0.004, 10.0), (0.004, 30.0), (0.01, 10.0), (0.01, 30.0), (0.01, 100.0)] {
+            for k in 0..8 {
+                let mut m = Model::new();
+                (m.dt, m.gravity) = (dt, V3::ZERO);
+                let mut up = m.body(WORLD, V3::ZERO);
+                m.joint(up, if floating { Joint::free() } else { Joint::hinge(V3::Y) });
+                for i in 0..3 {
+                    m.geom(up, Geom::new(Shape::Capsule { r: 0.03, half: 0.15 }, 1.0).at(V3::Z * -0.15));
+                    if i < 2 {
+                        up = m.body(up, V3::Z * -0.3);
+                        m.joint(up, Joint::hinge(if i == 0 { V3::X } else { V3::Y }));
+                    }
+                }
+                let mut s = Sim::new(Arc::new(m.finalize()));
+                for (d, v) in s.v.iter_mut().enumerate() {
+                    *v = speed * ((3 * d + 7 * k + 1) as f64).sin();
+                }
+                s.forward();
+                let (energy, (p, _)) = (s.energy(), s.momentum());
+                for _ in 0..(1.0 / dt) as usize {
+                    s.step();
+                }
+                let name = format!("floating {floating}, {} ms, {speed} rad/s, start {k}", 1e3 * dt);
+                let ratio = s.energy() / energy;
+                assert!((0.7..1.3).contains(&ratio), "{name}: energy changes to {ratio:.3} of it");
+                if floating {
+                    let (p1, _) = s.momentum();
+                    assert!((p1 - p).norm() < 0.05 * p.norm() + 1e-9, "{name}: momentum {p:?} to {p1:?}");
+                }
+            }
+        }
+    }
+}
