@@ -35,6 +35,10 @@ const SMALL: f64 = 100.0;
 const REST_GAP: f64 = 100.0;
 /// Passes over the contacts before Newton steps take over.
 const SWEEPS: usize = 3;
+/// Where bodies do not rest on whole faces, Newton steps come after so many sweeps, if a contact speed still changes by
+/// this many tolerances.
+const LATE: usize = 48;
+const FAR: f64 = 1e4;
 /// Most constraints for which it pays to work out how each acts on all others.
 const MOST_INFLUENCE: usize = 48;
 /// How hard contacts push back in Newton steps, relative to what stops one body.
@@ -208,6 +212,9 @@ pub struct Sim {
     /// Velocities that moved the bodies out of each other in the last step, if any did.
     shift: Vec<f64>,
     shifted: bool,
+    /// Groups of trees, and sums over each: room for `weaken`.
+    groups: Vec<u32>,
+    sums: Vec<[f64; 2]>,
     /// Did `find_sunk` find a pair that is worth stopping?
     too_deep: bool,
     /// Was the last step solved more than once?
@@ -596,6 +603,8 @@ impl Sim {
             turn: vec![],
             parts: Vec::new(),
             shift: vec![],
+            groups: vec![],
+            sums: vec![],
             too_deep: false,
             shifted: false,
             again: false,
@@ -1979,28 +1988,73 @@ impl Sim {
     /// more work than there is to do. Those of the last step may be far too strong after a hit, and the solver may stop
     /// before it has made them good. Then take the part of them for which this is least.
     fn weaken(&mut self) {
-        let (mut linear, mut square) = (0.0, 0.0);
-        for (w, f) in self.w.iter().zip(&self.tree.free_w) {
-            linear += f * (w - f);
-            square += (w - f) * (w - f);
+        let model = self.shared_model();
+        let free = &self.tree.free_w;
+        // Work and square of the change of each tree.
+        let mut sums = std::mem::take(&mut self.sums);
+        sums.clear();
+        sums.resize(model.trees, [0.0; 2]);
+        let mut at = 0;
+        for dofs in model.dof_tree.chunk_by(|a, b| a == b) {
+            let both = self.w[at..at + dofs.len()].iter().zip(&free[at..]);
+            let sum = &mut sums[dofs[0] as usize];
+            *sum = both.fold(*sum, |[work, square], (w, f)| {
+                let d = w - f;
+                [work + f * d, square + d * d]
+            });
+            at += dofs.len();
         }
+        let tree = |dof: u32| model.dof_tree[dof as usize];
         for t in self.touches.iter().filter(|t| t.lambda[0] != 0.0) {
-            linear -= (0..4).map(|k| t.target[k] * t.lambda[k]).sum::<f64>();
+            sums[tree(self.packed_dof[t.at]) as usize][0] -= (0..4).map(|k| t.target[k] * t.lambda[k]).sum::<f64>();
         }
-        linear -= self.limits.iter().map(|r| r.target * r.lambda).sum::<f64>();
-        if 0.5 * square + linear <= 0.0 || square.is_nan() {
-            return;
+        for r in &self.limits {
+            sums[tree(self.column_dof[r.at]) as usize][0] -= r.target * r.lambda;
         }
-        let part = (-linear / square).clamp(0.0, 1.0);
-        for t in &mut self.touches {
-            t.lambda.iter_mut().for_each(|l| *l *= part);
+        let too_much = |s: &[f64; 2]| s[0] + 0.5 * s[1] > 0.0;
+        // What holds for each tree holds for those that touch each other.
+        if sums.iter().any(too_much) {
+            // Bodies that hang together, by the least number of their trees.
+            let mut group = std::mem::take(&mut self.groups);
+            group.clear();
+            group.extend(0..sums.len() as u32);
+            let find = |group: &[u32], mut t: u32| {
+                while group[t as usize] != t {
+                    t = group[t as usize];
+                }
+                t
+            };
+            for t in self.touches.iter().filter(|t| t.lambda[0] != 0.0) {
+                let ends = [t.at, t.at + t.len - 1].map(|at| find(&group, tree(self.packed_dof[at])));
+                group[ends[0].max(ends[1]) as usize] = ends[0].min(ends[1]);
+            }
+            for t in 0..sums.len() {
+                let g = find(&group, t as u32);
+                group[t] = g;
+                if g as usize != t {
+                    let sum = sums[t];
+                    (0..2).for_each(|k| sums[g as usize][k] += sum[k]);
+                }
+            }
+            if (0..sums.len()).any(|t| group[t] as usize == t && too_much(&sums[t])) {
+                let part = |dof: u32| {
+                    let sum = sums[group[tree(dof) as usize] as usize];
+                    if too_much(&sum) { (-sum[0] / sum[1]).clamp(0.0, 1.0) } else { 1.0 }
+                };
+                for t in self.touches.iter_mut().filter(|t| t.lambda[0] != 0.0) {
+                    let part = part(self.packed_dof[t.at]);
+                    t.lambda.iter_mut().for_each(|l| *l *= part);
+                }
+                for r in &mut self.limits {
+                    r.lambda *= part(self.column_dof[r.at]);
+                }
+                for (dof, (w, f)) in self.w.iter_mut().zip(free).enumerate() {
+                    *w = f + part(dof as u32) * (*w - f);
+                }
+            }
+            self.groups = group;
         }
-        for r in &mut self.limits {
-            r.lambda *= part;
-        }
-        for (w, f) in self.w.iter_mut().zip(&self.tree.free_w) {
-            *w = f + part * (*w - f);
-        }
+        self.sums = sums;
     }
 
     /// Move bodies that sank into each other apart, by the smallest motion that opens each contact and
@@ -2180,7 +2234,7 @@ impl Sim {
         let mut due = match () {
             _ if by_influence => usize::MAX,
             _ if faces => SWEEPS - 1,
-            // Without whole faces, sweeps alone are faster and as exact.
+            // Without whole faces, sweeps alone are mostly faster and as exact.
             _ => usize::MAX,
         };
         self.newton.rest = self.newton.rest.saturating_sub(1);
@@ -2247,6 +2301,10 @@ impl Sim {
                     }
                 }
                 states = now;
+            }
+            // Unless they leave far too much, as where heavy bodies lie on towers of light ones.
+            if k + 1 == LATE && !by_influence && !faces && self.newton.rest == 0 && change > FAR * tolerance {
+                due = LATE;
             }
             if k + 1 >= due {
                 // Sweeps take off about the same part of the error each time. Newton steps only pay if

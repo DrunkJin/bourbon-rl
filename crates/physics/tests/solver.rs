@@ -206,3 +206,57 @@ fn heavy_bodies_on_light_ones_gain_no_energy() {
     // All bodies weigh 7,900 N: this lifts them by 1 mm.
     assert!(worst < 8.0, "{worst} J more after one step");
 }
+
+/// A heavy sphere on a tower of light ones, which touch at one point each: sweeps alone left it falling almost freely.
+#[test]
+fn a_heavy_sphere_on_a_tower_of_light_ones_stays() {
+    let mut m = Model::new();
+    m.dt = 0.002;
+    m.geom(WORLD, Geom::new(Shape::Plane, 0.0));
+    let (n, r) = (17, 0.1);
+    for i in 0..n {
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Sphere { r }, if i + 1 == n { 1000.0 } else { 1.0 }));
+    }
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    for i in 0..n {
+        s.set_free_pose(i, Pose { p: v3(0.0, 0.0, r * (2 * i + 1) as f64), q: Quat::IDENTITY });
+    }
+    s.forward();
+    for step in 0..50 {
+        s.step();
+        let fastest = s.v.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        assert!(fastest < 1e-3, "{fastest} m/s in step {step}");
+    }
+}
+
+/// What a solve leaves unfinished in one place may not weaken impulses in another: here a joint that is pressed against its
+/// stop, while a heavy body changes the direction of a light one. The others only have too many rows for an influence matrix.
+#[test]
+fn an_unfinished_solve_leaves_others_alone() {
+    let mut m = Model::new();
+    m.gravity = V3::ZERO;
+    let mut parent = WORLD;
+    // The joint at its stop comes between the two others.
+    for i in [0, 2, 1].into_iter().chain(3..49) {
+        let b = m.body(if i == 1 { parent } else { WORLD }, v3(i as f64, 0.0, 0.0));
+        let j = Joint::slide(V3::Z);
+        m.joint(b, if i < 3 { j.limit(0.0, 10.0) } else { j.friction(1.0) });
+        m.geom(b, Geom::new(Shape::Sphere { r: 0.1 }, if i == 1 { 1000.0 } else { 1.0 }));
+        if i == 0 {
+            parent = b;
+        }
+    }
+    let dt = m.dt;
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    s.v[0] = -10.0;
+    s.forward();
+    s.step();
+    s.qfrc[0] = -(1001.0 * s.v[0] + 1000.0 * s.v[2]) / dt;
+    s.qfrc[2] = -1000.0 * (s.v[0] + s.v[2]) / dt;
+    s.qfrc[1] = -200.0;
+    s.forward();
+    s.step();
+    assert!(s.v[1].abs() < 1e-9, "{} m/s through the stop", s.v[1]);
+}
