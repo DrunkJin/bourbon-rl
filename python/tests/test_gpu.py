@@ -599,3 +599,31 @@ def test_fast_hits_keep_momentum_and_gain_no_energy():
         p, l, e = state()
         assert np.abs(p - push).max() < 1e-4 and np.abs(l - turn).max() < 1e-4 and (e < energy * 1.0001).all()
     assert (np.abs(s.read("v") - v).max(1) > .1).all()  # all of them hit
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+@pytest.mark.parametrize("shape", ["ball", "box", "capsule"])
+def test_fast_bodies_do_not_sink_into_hills(shape, device):
+    n, cell = 256, .25
+    x = (np.arange(41) - 20) * cell
+    heights = (.4 * np.sin(1.3 * x[:, None]) * np.cos(1.1 * x[None])).astype(np.float32)
+    w = bb.World(dt=.004).terrain(heights, cell)
+    b = w.body("b", at=(0, 0, 3), free=True)
+    if shape == "ball":
+        b.sphere(.05, mass=1)
+    elif shape == "box":
+        b.box((.1, .1, .1), mass=1)
+    else:
+        b.capsule((0, 0, -.05), (0, 0, .05), radius=.05, mass=1)
+    s, r = bb.Sim(w, n, device=device), np.random.default_rng(1)
+    q, v = np.tile(s.q0, (n, 1)), np.zeros((n, 6))
+    q[:, :2] = r.uniform(-3, 3, (n, 2))
+    ground = lambda q: .4 * np.sin(1.3 * q[:, 1]) * np.cos(1.1 * q[:, 0])
+    q[:, 2], v[:, 2] = ground(q) + .3 + r.uniform(0, .1, n), -25
+    s.write(np.ones(n, bool), q, v)
+    low = np.zeros(n)
+    for _ in range(8):
+        s.step()
+        q = s.read("q")
+        low = np.maximum(low, ground(q) - q[:, 2])
+    assert (low > .02).mean() < .01  # The centre: 2 cm allow for the flat triangles.

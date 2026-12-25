@@ -1549,6 +1549,53 @@ impl Sim {
         self.too_deep = best.too_deep;
     }
 
+    /// How far a loose body sinks into the height map until the end of the step. That is never past it: the ground has no
+    /// other side.
+    fn find_sunk_ground(&mut self, pair: usize, hits: &mut Vec<Hit>) -> f64 {
+        let model = self.shared_model();
+        let (a, b) = model.pairs[pair];
+        let (g, side) = if matches!(model.geoms[a].shape, Shape::Terrain) { (b, 1.0) } else { (a, -1.0) };
+        let (Some(ground), Some((k, local))) = (&model.terrain, model.geom_flight[g]) else { return 0.0 };
+        let mut deep = |pose: &Pose| {
+            hits.clear();
+            ground.collide(&model.geoms[g].shape, pose, MARGIN, hits);
+            hits.iter().fold(0.0f64, |deep, h| deep.max(-h.gap))
+        };
+        if self.landed[k].0 != self.look {
+            self.landed[k] = (self.look, self.tree.landed(model, k));
+        }
+        let end = self.landed[k].1;
+        let there = end.pose * local;
+        // What is in the ground already may stay so.
+        if deep(&there) <= SUNK {
+            return 0.0;
+        }
+        let before = deep(&self.geom_at_start(g));
+        let sunk = deep(&there) - before;
+        if sunk <= SUNK {
+            return 0.0;
+        }
+        for h in hits {
+            // As in `find_sunk_hits`: seen from where the body is now.
+            let p = h.p - end.way;
+            self.found.push(Contact {
+                geom_a: a,
+                geom_b: b,
+                p,
+                n: h.n * side,
+                gap: h.gap - h.n.dot(end.v.velocity_at(p)) * model.dt,
+                friction: model.pair_friction[pair],
+                bounce: model.geoms[a].bounce.max(model.geoms[b].bounce),
+                impulse: [0.0; 3],
+                approach: 0.0,
+                held: Held::default(),
+                lasting: false,
+                feature: h.feature,
+            });
+        }
+        sunk
+    }
+
     /// Put the contacts that `find_sunk` found among the others.
     fn add_found(&mut self) {
         for mut new in std::mem::take(&mut self.found) {
@@ -1584,7 +1631,7 @@ impl Sim {
             let at = self.contacts.partition_point(|c| (c.geom_a, c.geom_b) < (a, b));
             let n = self.contacts[at..].iter().take_while(|c| (c.geom_a, c.geom_b) == (a, b)).count();
             // Planes have no side. What touches already or does not come near needs no look.
-            if n == 0 || matches!(model.geoms[a].shape, Shape::Plane) || self.contacts[at..at + n].iter().any(|c| c.gap <= SUNK) {
+            if n == 0 || [a, b].iter().any(|g| matches!(model.geoms[*g].shape, Shape::Plane | Shape::Terrain)) || self.contacts[at..at + n].iter().any(|c| c.gap <= SUNK) {
                 continue;
             }
             let v = [a, b].map(|g| model.geom_flight[g].map_or_else(|| self.base_twist(g), |(k, _)| {
@@ -1740,6 +1787,9 @@ impl Sim {
         // What stopped may have done so where it still touches something that it would have left behind.
         if self.goes[a] + self.goes[b] < if round { MARGIN } else { STILL } && !self.missed.contains(&self.fast[i]) {
             return 0.0;
+        }
+        if [a, b].iter().any(|g| matches!(model.geoms[*g].shape, Shape::Terrain)) {
+            return self.find_sunk_ground(pair, hits);
         }
         // Balls and capsules stay on their side of the contacts that they have within the margin.
         let closer = self.course[b].0 - self.course[a].0;

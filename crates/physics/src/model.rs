@@ -736,10 +736,12 @@ impl Model {
         let solid = |g: usize| !matches!(self.geoms[g].shape, Shape::Plane | Shape::Terrain);
         let known = |g: usize| solid(g) && (flies(g) || self.geoms[g].body == WORLD || self.stands_still(self.geoms[g].body));
         let flat = |g: usize| matches!(self.geoms[g].shape, Shape::Plane);
+        let hilly = |g: usize| matches!(self.geoms[g].shape, Shape::Terrain);
         let of = |(a, b): (usize, usize)| match () {
             _ if flat(a) && flies(b) && !edged(b) => Flies::WhenHit,
             _ if (flat(a) || known(a)) && known(b) && (flies(a) || flies(b)) => Flies::Yes,
             _ if solid(a) && solid(b) && (flies(a) || flies(b)) => Flies::Yes,
+            _ if hilly(a) && flies(b) || hilly(b) && flies(a) => Flies::Yes,
             _ => Flies::No,
         };
         let jointed: Vec<bool> = (0..self.geoms.len()).map(|g| solid(g) && !known(g)).collect();

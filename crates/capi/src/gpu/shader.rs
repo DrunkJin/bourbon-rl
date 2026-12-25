@@ -40,6 +40,8 @@ const PARTS: [(&str, &str); 14] = [
 ];
 /// How often a pair of fast bodies may be looked at on its way through a step.
 const LOOKS: usize = 16;
+/// Marks pairs with the height map there.
+const HILLY: u32 = 1 << 26;
 fn numbers(kind: &str) -> usize {
     match kind {
         "vec4f" => 4,
@@ -162,8 +164,8 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         .collect();
     links.sort_unstable();
     links.dedup();
-    // Which of these the shapes of a pair belong to, and whether they are balls around the center of mass, if the pair
-    // is one for `look_ahead`: 0 for all others.
+    // Which of these the shapes of a pair belong to, whether they are balls around the center of mass, and whether one is
+    // the height map, if the pair is one for `look_ahead`: 0 for all others.
     let loose = |a: usize, b: usize| {
         let mut both = 0;
         if [a, b].iter().all(|g| spin_of(m.geoms[*g].body).is_none()) {
@@ -172,7 +174,10 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         for (i, g) in [a, b].into_iter().enumerate() {
             let g = &m.geoms[g];
             match spin_of(g.body) {
-                _ if matches!(g.shape, Shape::Terrain) => return 0,
+                _ if matches!(g.shape, Shape::Terrain) => {
+                    both |= HILLY;
+                    continue;
+                }
                 Some(k) => both |= (k as u32 + 1) << (12 * i),
                 None if jointed(g.body) => {
                     both |= ((m.spins.len() + links.binary_search(&g.body).unwrap()) as u32 + 1) << (12 * i);
@@ -306,7 +311,8 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     ].into_iter().enumerate() {
         writeln!(s, "@group(0) @binding({i}) var<{space}> {name}: {of};").unwrap();
     }
-    writeln!(s, "const TWO_SIDED = {two};\nconst BOUNCY = {};", bouncy(m)).unwrap();
+    let hills = (0..m.pairs.len()).any(|i| ints[pairs + 8 * i + 7] & HILLY != 0);
+    writeln!(s, "const TWO_SIDED = {two};\nconst BOUNCY = {};\nconst HILLS = {hills};", bouncy(m)).unwrap();
     let g = m.gravity.norm();
     // No point of a body that has a flight is further from its center of mass.
     let span = m.spins.iter().map(|s| (m.joints[s.joint].body, s.com)).chain(links.iter().map(|&b| (b, m.bodies[b].com))).flat_map(|(body, com)| {

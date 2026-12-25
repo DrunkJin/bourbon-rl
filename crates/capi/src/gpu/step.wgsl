@@ -743,6 +743,20 @@ fn look_ahead(i: u32, a: u32, b: u32, go: vec4f, both: vec2u) {
         between_them = vec4f(0.0, 0.0, 0.0, 1e30);
         collide(ti[PAIRS + 8u * i + 5u], a, b);
         if !fast || margin > MARGIN { break; }
+        if HILLS && (ti[PAIRS + 8u * i + 7u] & (1u << 26u)) != 0u {
+            // The ground has no other side: how deep a body is in it at the end tells about when it got there.
+            let gap = between_them.w;
+            if (look == 0u && nc > head) || (t > 0.0 && t < 1.0 && gap >= 0.0 && gap < TOUCH) {
+                margin = max((1.0 - t) * far, 1.001 * MARGIN);
+                continue;
+            }
+            if t == 1.0 && !(gap < 0.0) { nc = head; lost = missed; t = 0.0; break; }
+            if look > 6u { break; }
+            if look == 0u { t = 1.0; } else { t = clamp(t - (gap - 0.5 * TOUCH) / min(dot(between_them.xyz, go.xyz), -1e-9), 0.0, 1.0); }
+            go_on(a, both.x, pa, qa, t);
+            go_on(b, both.y, pb, qb, t);
+            continue;
+        }
         if nc > head && (look == 0u || between_them.w < TOUCH) {
             // Other corners may get there in the rest of the step.
             margin = max((1.0 - t) * far, 1.001 * MARGIN);

@@ -49,7 +49,7 @@ fn ground_ball(c: vec3f, r: f32, feature: u32) {
         hit(c - n * (r + 0.5 * gap), n, gap, feature);
         return;
     }
-    let reach = r + MARGIN;
+    let reach = r + margin;
     let lo = vec2i(floor((c.xy - vec2f(GX, GY) - reach) / CELL));
     let hi = vec2i(floor((c.xy - vec2f(GX, GY) + reach) / CELL));
     // The two closest triangles whose normals differ, so creases hold a ball. Unused: far away.
@@ -91,7 +91,7 @@ fn ground_box(p: vec3f, q: vec4f, h: vec3f) {
         let s = surface(c.xy);
         let n = up(s);
         let gap = (c.z - s.x) * n.z;
-        if gap < MARGIN { hit(c - n * (0.5 * gap), n, gap, k); }
+        if gap < margin { hit(c - n * (0.5 * gap), n, gap, k); }
     }
     // Peaks that may touch the downward face between the corners.
     spots = 0u;
@@ -105,11 +105,11 @@ fn ground_box(p: vec3f, q: vec4f, h: vec3f) {
     for (var j = first.y; j <= last.y; j++) {
         for (var i = first.x; i <= last.x; i++) {
             let at = node(i, j);
-            if at.z < lo.z - MARGIN { continue; }
+            if at.z < lo.z - margin { continue; }
             let d = at - p;
             if abs(dot(d, r[u])) > h[u] || abs(dot(d, r[v])) > h[v] { continue; }
             let gap = -h[axis] - dot(d, top);
-            if gap < MARGIN && gap > -2.0 * h[axis] && ridge(i, j) {
+            if gap < margin && gap > -2.0 * h[axis] && ridge(i, j) {
                 peak(at + top * (0.5 * gap), top, gap, 8u + u32(j * TX + i));
             }
         }

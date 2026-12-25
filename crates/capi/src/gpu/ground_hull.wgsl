@@ -10,7 +10,7 @@ fn ground_hull(g: u32) {
         let h = surface(c.xy);
         let n = up(h);
         let gap = (c.z - h.x) * n.z;
-        if gap < MARGIN { add(c - n * (0.5 * gap), n, gap, k); }
+        if gap < margin { add(c - n * (0.5 * gap), n, gap, k); }
     }
     keep();
     // Peaks that may touch a downward face between the corners.
@@ -21,7 +21,7 @@ fn ground_hull(g: u32) {
     for (var j = first.y; j <= last.y; j++) {
         for (var i = first.x; i <= last.x; i++) {
             let at = node(i, j);
-            if at.z < lo.z - MARGIN { continue; }
+            if at.z < lo.z - margin { continue; }
             let x = (at - p) * r;
             var below = vec4f(0.0, 0.0, 1.0, -1e30); var inside = true;
             for (var f = 0u; f < s.nf; f++) {
@@ -31,7 +31,7 @@ fn ground_hull(g: u32) {
                     if gap > below.w { below = vec4f(n.xyz, gap); }
                 } else if gap > 0.0 { inside = false; break; }
             }
-            if inside && below.w > -1e29 && below.w < MARGIN && ridge(i, j) {
+            if inside && below.w > -1e29 && below.w < margin && ridge(i, j) {
                 let n = -(r * below.xyz);
                 peak(at + n * (0.5 * below.w), n, below.w, 64u + u32(j * TX + i));
             }
