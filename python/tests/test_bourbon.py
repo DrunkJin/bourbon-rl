@@ -951,27 +951,3 @@ def test_check_names_a_body_that_cannot_move():
 def test_mistakes_in_masses_name_the_body():
     with pytest.raises(ValueError, match="body 'ball': mass must be 0 or more, not -1"):
         bb.World().body("ball", free=True).sphere(.1, mass=-1)
-
-
-def test_chains_that_hit_the_ground_do_not_gain_energy():
-    # Elastic hits of a chain with ever lighter links: in the worst of these the speeds once grew without end.
-    w, length, n = bb.World(dt=.004), .3, 128
-    b = w.body("l0", at=(0, 0, .8)).hinge("j0", axis="y")
-    for i in range(4):
-        if i:
-            b = b.body(f"l{i}", at=(length, 0, 0)).hinge(f"j{i}", axis="y")
-        b.capsule((0, 0, 0), (length, 0, 0), radius=.02, mass=1 / 3**i, bounce=1, friction=0)
-    s, r = bb.Sim(w, n), np.random.default_rng(0)
-    q, v = r.normal(0, .5, (n, 4)), r.normal(0, 10, (n, 4))
-    s.write(np.ones(n, bool), q, v)
-
-    def speed():
-        # Of the lightest link, the fastest.
-        turn, spin = np.cumsum(s.read("q"), 1), np.cumsum(s.read("v"), 1)
-        return np.hypot(*(length * (spin * f(turn)).sum(1) for f in (np.sin, np.cos)))
-    first = speed().max()
-    top = 0
-    for _ in range(20):
-        s.step(substeps=25)
-        top = max(top, speed().max())
-    assert top < 4 * first

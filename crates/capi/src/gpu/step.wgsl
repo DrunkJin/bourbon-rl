@@ -538,6 +538,7 @@ fn solve_contacts() {
         if lam[c].x != 0.0 { push(c, lam[c]); }
     }
     let limits = find_limits();
+    limited = limits;
     if nc == 0u && !limits { return; }
     for (var again = false; ; again = true) {
         if !iterate(limits) { weaken(); }
@@ -953,10 +954,14 @@ fn main_step(@builtin(global_invocation_id) id: vec3u) {
             if hasty { v = before; break; }
         } else { dynamics(false); }
         advance(false);
+        if COASTS && struck > 0.0 { left -= 1u; break; }
     }
     store();
     outputs();
-    outp[LEFT * par.n + env] = f32(left);
+    // Half a step more stands for chains that were struck.
+    let hit = COASTS && struck > 0.0;
+    outp[STRUCK * par.n + env] = select(0.0, struck, hit);
+    outp[LEFT * par.n + env] = f32(left) + select(0.0, 0.5, hit);
 }
 
 /// Overwrite the copies whose first input is not zero: q, v, then poses and velocities of bases.

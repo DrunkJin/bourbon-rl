@@ -1404,25 +1404,32 @@ impl Sim {
     ///
     /// `flights` fills `Tree::flights`, if that was not done before.
     fn settle(&mut self, flights: impl Fn(&mut Tree)) {
+        let free = self.tree.coasting.then(|| self.tree.v.clone());
         self.settle_all(flights);
         self.struck.clear();
         let model = self.shared_model();
         // Impulses change the velocities of a chain in the pose at the start of the step. In the one at its end the same
         // velocities have another energy, and fast light links up to many times as much: see `keep_struck`.
         if model.chained && !self.gliding && model.turning.iter().any(|&d| self.tree.v[d] * self.tree.v[d] > model.hurry) {
-            let mut w = std::mem::take(&mut self.search_w);
-            w.clone_from(&self.tree.v);
-            if self.tree.coasting {
-                w.iter_mut().zip(&self.tree.own).for_each(|(w, own)| *w -= own);
-            }
             self.struck.resize(model.trees, 0.0);
             for j in model.joints.iter().filter(|j| !model.spinning[j.body]) {
                 // The solver counts damping as mass.
                 let drag = model.dt * (j.damping + model.dt * j.stiffness);
-                (j.vadr..j.vadr + j.nv()).for_each(|d| self.struck[model.dof_tree[d] as usize] -= drag * w[d] * w[d]);
+                (j.vadr..j.vadr + j.nv()).for_each(|d| self.struck[model.dof_tree[d] as usize] -= drag * self.tree.v[d] * self.tree.v[d]);
             }
+            let mut w = std::mem::take(&mut self.search_w);
+            w.clone_from(&self.tree.v);
             self.whiten(&mut w);
             w.iter().zip(&model.dof_tree).for_each(|(w, &t)| self.struck[t as usize] += w * w);
+            if let Some(mut free) = free {
+                // What the motion by itself changes is no change of the energy.
+                w.clone_from(&self.tree.own);
+                self.whiten(&mut w);
+                self.whiten(&mut free);
+                for ((own, free), &t) in w.iter().zip(&free).zip(&model.dof_tree) {
+                    self.struck[t as usize] += own * (own - 2.0 * free);
+                }
+            }
             self.search_w = w;
         }
     }

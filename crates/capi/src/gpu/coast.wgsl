@@ -81,10 +81,13 @@ fn coast() {
 fn main_coast(@builtin(global_invocation_id) id: vec3u) {
     env = id.x;
     if env >= par.n { return; }
-    let left = u32(outp[LEFT * par.n + env]);
-    if left == 0u { return; }
+    let rest = outp[LEFT * par.n + env];
+    if rest == 0.0 { return; }
+    let left = u32(rest);
     load();
     recall_sums();
+    struck = outp[STRUCK * par.n + env];
+    if struck > 0.0 { ease(); }
     for (var i = 0u; i < left; i++) {
         let before = v;
         dynamics(false);
@@ -95,6 +98,7 @@ fn main_coast(@builtin(global_invocation_id) id: vec3u) {
             dynamics(true);
         }
         advance(coasting);
+        if struck > 0.0 { ease(); }
     }
     store();
     outputs();

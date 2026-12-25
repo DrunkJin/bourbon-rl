@@ -300,7 +300,8 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     let wrench_at = nu;
     let move_at = nu + if extras.wrench { 6 * nb } else { 0 };
     let inputs = move_at + if extras.bases { 6 * still.len() } else { 0 };
-    let left_at = 13 * nb + 4 * touches.len() + 2 + m.nq + nv;
+    let struck_at = 13 * nb + 4 * touches.len() + 2 + m.nq + nv;
+    let left_at = struck_at + 1;
     let outputs = left_at + 1;
 
     let two = m.pairs.iter().any(|p| [p.0, p.1].iter().all(|g| !chains[m.geoms[*g].body].is_empty()));
@@ -335,7 +336,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         ("NQ", m.nq), ("NV", nv), ("NW", nv.max(1)), ("NPAIRS", m.pairs.len()), ("MAXC", most), ("WIDTH", width),
         ("DEPTH", deepest), ("NBASE", 13 * still.len()), ("NTOUCH", touches.len()), ("CHAIN", 0),
         ("LROW", lrow), ("PAIRS", pairs), ("PAIRF", 0), ("GEOMS", geom_at), ("COUNT", count_at),
-        ("KEYS", key_at), ("BASES", bases_at), ("LEFT", left_at), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb), ("STACKED", STACKED),
+        ("KEYS", key_at), ("BASES", bases_at), ("LEFT", left_at), ("STRUCK", struck_at), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb), ("STACKED", STACKED),
         ("PUSH_ITERATIONS", m.solver_iterations.div_ceil(4 * PASSES).max(1)),
         ("NLIMIT", limited.len()), ("NDRY", dry.len()), ("LIMITS", limit_at), ("LIMITF", limit_f), ("LWIDTH", limit_width),
         ("TREE", tree_at), ("LOOKS", looks), ("NSPIN", m.spins.len()), ("NFLIGHT", m.spins.len() + links.len()), ("NTREE", trees.iter().max().map_or(1, |t| t + 1)),
@@ -351,7 +352,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
          var<private> org: array<vec3f, {nb}>;\n\
          var<private> gp: array<vec3f, {}>;\nvar<private> gq: array<vec4f, {}>;\n\
          var<private> touch: array<vec4f, {}>;\n\
-         var<private> gone: array<f32, NW>;\nvar<private> arc: array<f32, NW>;\nvar<private> energy: f32;\nvar<private> enough: f32;\nvar<private> work: f32;\nvar<private> hasty: bool;\nvar<private> hurried: bool;\n\
+         var<private> gone: array<f32, NW>;\nvar<private> arc: array<f32, NW>;\nvar<private> energy: f32;\nvar<private> enough: f32;\nvar<private> work: f32;\nvar<private> hasty: bool;\nvar<private> hurried: bool;\nvar<private> limited: bool;\nvar<private> struck: f32;\nvar<private> credit: f32;\n\
          var<private> gain: array<f32, NW>;\nvar<private> aside: array<f32, NW>;\nvar<private> shift: array<f32, {}>;\nvar<private> flights: array<Flight, {}>;\n\
          var<private> base: array<f32, {}>;\n",
         m.nq.max(1), nonzero.max(1), geoms.len().max(1), geoms.len().max(1), touches.len().max(1), if bouncy(m) { nv.max(1) } else { 1 }, (m.spins.len() + links.len()).max(1),
@@ -638,7 +639,7 @@ impl Writer<'_> {
             }
         }
         if self.coasts() {
-            s.push_str("    let own = select(1.0, 0.0, coasting); energy = 0.0; work = 0.0;\n");
+            s.push_str("    let own = select(1.0, 0.0, coasting); energy = 0.0; work = 0.0; credit = 0.0;\n");
         }
         self.kinematics(s, true);
         for (i, g) in geoms.iter().enumerate() {
@@ -756,15 +757,20 @@ impl Writer<'_> {
             if coasts {
                 writeln!(s, "    work += o{k} * o{k} * inv{k};").unwrap();
             }
+            // How the solver sees velocities.
+            let seen = |of: &str| {
+                let more: String = up.iter().map(|i| format!(" + e{k}_{i} * {of}[{i}]")).collect();
+                format!("({of}[{k}]{more}) * m{k}_{k} * di{k}")
+            };
+            writeln!(s, "    let g{k} = x{k} * di{k}{};", if coasts && self.extras.coast { format!(" + select(0.0, {}, coasting)", seen("gone")) } else { String::new() }).unwrap();
             if bouncy(m) {
-                writeln!(s, "    gain[{k}] = x{k} * di{k};").unwrap();
+                writeln!(s, "    gain[{k}] = g{k};").unwrap();
             }
-            let v = |i: usize| if coasts { format!("(v[{i}] + select(0.0, gone[{i}], coasting))") } else { format!("v[{i}]") };
-            write!(s, "    w[{k}] = x{k} * di{k} + ({}", v(k)).unwrap();
-            for i in &up {
-                write!(s, " + e{k}_{i} * {}", v(*i)).unwrap();
+            writeln!(s, "    w[{k}] = g{k} + {};", seen("v")).unwrap();
+            if coasts && self.extras.coast {
+                // What the motion by itself changes is no change of the energy.
+                writeln!(s, "    if coasting {{ let own{k} = {}; credit += own{k} * (own{k} - 2.0 * w[{k}]); }}", seen("gone")).unwrap();
             }
-            writeln!(s, ") * m{k}_{k} * di{k};").unwrap();
         }
         if self.coasts() {
             self.hasty(s);
@@ -1129,8 +1135,38 @@ impl Writer<'_> {
         writeln!(s, ";\n    v[{k}] = v{k};").unwrap();
     }
 
+    /// Twice the energy that chains have when something struck them, in `struck`, if that made a joint fast; otherwise 0. They
+    /// must not have more of it in the pose at the end of the step: see `Sim::keep_struck` of the physics crate.
+    fn strike(&self, s: &mut String) {
+        let m = self.m;
+        s.push_str("fn strike() {\n    struck = 0.0;\n");
+        if self.coasts() {
+            s.push_str("    if nc == 0u && !limited { return; }\n    var most = 0.0;\n");
+            for d in &m.turning {
+                writeln!(s, "    most = max(most, abs(v[{d}]));").unwrap();
+            }
+            s.push_str("    if !(most * DT > HURRY) { return; }\n");
+            let own: Vec<usize> = (0..m.nv).filter(|&d| !m.spinning[m.dof_body[d]]).collect();
+            s.push_str("    struck = credit;\n");
+            own.iter().for_each(|d| writeln!(s, "    struck += w[{d}] * w[{d}];").unwrap());
+            for j in m.joints.iter().filter(|j| !m.spinning[j.body]) {
+                // The solver counts damping as mass.
+                let drag = m.dt * (j.damping + m.dt * j.stiffness);
+                if drag != 0.0 {
+                    (j.vadr..j.vadr + j.nv()).for_each(|d| writeln!(s, "    struck -= {} * v[{d}] * v[{d}];", f(drag)).unwrap());
+                }
+            }
+            if self.extras.coast {
+                s.push_str("}\nfn ease() {\n    own_motion();\n    if !(energy > struck) { return; }\n    let less = sqrt(max(struck, 0.0) / energy);\n");
+                own.iter().for_each(|d| writeln!(s, "    v[{d}] *= less;").unwrap());
+            }
+        }
+        s.push_str("}\n");
+    }
+
     /// Velocities from `w`, then positions.
     fn finish(&self, s: &mut String) {
+        self.strike(s);
         let m = self.m;
         s.push_str("fn velocities() {\n");
         (0..m.nv).for_each(|k| self.velocity(s, k));
@@ -1158,7 +1194,7 @@ impl Writer<'_> {
             }
         }
         s.push_str("}\nfn finish(coasting: bool) {\n    if pushed { velocities(); aside = v; w = true_w; }\n");
-        s.push_str("    velocities();\n    move_joints(true, coasting);\n    if pushed {\n");
+        s.push_str("    velocities();\n    if COASTS { strike(); }\n    move_joints(true, coasting);\n    if pushed {\n");
         // A loose body keeps the velocity of its center of mass while it is moved out of another, and its
         // spin turns with it: then neither its momentum nor its energy changes.
         for (&i, com) in m.loose.iter().zip(&m.loose_com) {
