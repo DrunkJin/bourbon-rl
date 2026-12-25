@@ -56,6 +56,8 @@ const STILL: f64 = 5e-3;
 const SUNK: f64 = 1e-4;
 /// Bodies that sink into each other by more than this part of the thinner one stop where they meet.
 const CUT: f64 = 0.25;
+/// They go on for at least this part of the step, so that the next step is not the same again.
+const GO_ON: f64 = 1.0 / 16.0;
 const LOOKS: usize = 3;
 /// Marks the name of a contact that was found at the end of a step, where the name was taken already.
 const AGAIN: u32 = 1 << 31;
@@ -716,6 +718,14 @@ impl Sim {
         Pose { p: from + linear * dt + turn.rotate(at.p - from), q: turn * at.q }
     }
 
+    /// Where a pose comes to that a moving base carries along from the part `from` of the step to the part `to`.
+    fn carry(&self, root: usize, pose: Pose, from: f64, to: f64) -> Pose {
+        let (linear, angular) = self.glide[root];
+        let (at, dt) = (self.tree.pose[root].p, self.model.dt);
+        let turn = Quat::from_rotvec(angular * (dt * (to - from)));
+        Pose { p: at + linear * (dt * to) + turn.rotate(pose.p - at - linear * (dt * from)), q: turn * pose.q }
+    }
+
     /// Carry moving bases along for `dt`.
     fn advance_bases(&mut self, dt: f64) {
         if self.gliding {
@@ -1208,8 +1218,8 @@ impl Sim {
             let v = &self.tree.v[j.vadr..j.vadr + 6];
             let (u, w) = (v3(v[0], v[1], v[2]), v3(v[3], v[4], v[5]));
             let f = &self.tree.flights[k];
-            let speed = u + w.cross(f.arm);
-            let spin = w.norm();
+            let (speed, start) = (u + w.cross(f.arm), f.kick + w - f.w);
+            let spin = w.dot(w).max(start.dot(start)).sqrt();
             let way = (speed.norm() + spin * SPIN_SPARE * radius) * model.dt;
             self.goes[g] = way;
             // Everything within the margin is among the contacts already.
@@ -1300,7 +1310,7 @@ impl Sim {
             // The contacts found there need not fit where the new velocities lead, and may make it worse.
             let better = sunk < self.best.sunk;
             // Small depths that hardly shrink are not worth more: they are errors of the solver.
-            if look == LOOKS || sunk > 0.5 * last && sunk < 10.0 * SUNK {
+            if look == LOOKS || self.found.is_empty() || sunk > 0.5 * last && sunk < 10.0 * SUNK {
                 if !better && self.best.sunk.is_finite() {
                     self.take_best();
                 }
@@ -1342,20 +1352,27 @@ impl Sim {
         }
         let mut hits = std::mem::take(&mut self.hits);
         let mut parts = vec![1.0f64; model.spins.len()];
-        // What stops may be in the way of others.
-        for _ in 0..4 {
+        // The moving bases that carry along what stopped at them.
+        let mut rides = vec![None; model.spins.len()];
+        // What stops may be in the way of others, and those of others again.
+        for _ in 0..model.spins.len().clamp(4, 256) {
             let mut done = true;
             for &pair in &self.fast {
                 let (a, b) = model.pairs[pair as usize];
                 let (sa, sb) = (&model.geoms[a].shape, &model.geoms[b].shape);
                 let flies = [a, b].map(|g| model.geom_flight[g].map(|(k, _)| k));
                 let thin = sa.inner_radius().min(sb.inner_radius());
-                if matches!(sa, Shape::Plane | Shape::Terrain) || flies == [None; 2] || self.glides(a) || self.glides(b) {
+                if matches!(sa, Shape::Plane | Shape::Terrain) || flies == [None; 2] {
                     continue;
                 }
                 let part = flies.map(|k| k.map_or(1.0, |k| parts[k]));
+                let ride = flies.map(|k| k.and_then(|k| rides[k]));
+                let pose = |sim: &Sim, i: usize, t: f64| {
+                    let stopped = sim.flown_pose([a, b][i], t.min(part[i]));
+                    ride[i].map_or(stopped, |root| if t > part[i] { sim.carry(root, stopped, part[i], t) } else { stopped })
+                };
                 let mut deep = |t: f64| {
-                    let (pa, pb) = (self.flown_pose(a, t.min(part[0])), self.flown_pose(b, t.min(part[1])));
+                    let (pa, pb) = (pose(self, 0, t), pose(self, 1, t));
                     if (pb.p - pa.p).norm() > sa.bounding_radius() + sb.bounding_radius() {
                         return 0.0;
                     }
@@ -1376,10 +1393,14 @@ impl Sim {
                     let t = 0.5 * (lo + hi);
                     if deep(t) > before + SUNK { hi = t } else { lo = t }
                 }
+                let lo = lo.max(GO_ON);
+                let base = [a, b].into_iter().find(|&g| self.glides(g)).map(|g| model.root_of(model.geoms[g].body));
+                let base = base.or_else(|| (0..2).find(|&i| part[i] <= lo).and_then(|i| ride[i]));
                 for k in flies.into_iter().flatten() {
-                    parts[k] = parts[k].min(lo);
+                    if parts[k] > lo {
+                        (parts[k], rides[k], done) = (lo, base, false);
+                    }
                 }
-                done = false;
             }
             if done {
                 break;
@@ -1387,7 +1408,13 @@ impl Sim {
         }
         self.hits = hits;
         for (k, &t) in parts.iter().enumerate().filter(|(_, t)| **t < 1.0) {
-            self.cut.push((k, self.tree.stopped(model, k, t)));
+            let (mut q, v) = self.tree.stopped(model, k, t);
+            if let Some(root) = rides[k] {
+                let pose = Pose { p: v3(q[0], q[1], q[2]), q: Quat { w: q[3], v: v3(q[4], q[5], q[6]) } };
+                let Pose { p, q: turn } = self.carry(root, pose, t, 1.0);
+                q = [p.x, p.y, p.z, turn.w, turn.v.x, turn.v.y, turn.v.z];
+            }
+            self.cut.push((k, (q, v)));
         }
     }
 
@@ -1524,7 +1551,8 @@ impl Sim {
     /// half a turn. A body with different moments of inertia tumbles.
     fn turns(&self, geom: usize) -> usize {
         let Some((k, _)) = self.model.geom_flight[geom] else { return 1 };
-        let (w, spin) = (self.landed[k].1.v.a, &self.model.spins[k]);
+        let (f, spin) = (&self.tree.flights[k], &self.model.spins[k]);
+        let w = f.kick + self.landed[k].1.v.a - f.w;
         let turn = w.norm() * self.model.dt;
         // An even turn between both ends of a time t is wrong by t^2 / 8 times the angular acceleration in between.
         let x = (self.tree.turned(&self.model, k, 0.0) * spin.axes).conj().rotate(w * self.model.dt);
@@ -1804,10 +1832,19 @@ impl Sim {
         }
         let group: Vec<usize> = (0..model.trees as u32).map(|t| find(&group, t) as usize).collect();
         let of = |d: usize| group[model.dof_tree[d] as usize];
+        // Impulses act before the bodies turn by themselves in this step, and so they change the energy.
+        let mut before = vec![0.0; model.nv];
+        for (spin, f) in model.spins.iter().zip(&self.tree.flights) {
+            let at = model.joints[spin.joint].vadr;
+            let turn = f.kick - f.w;
+            let shift = -turn.cross(f.arm);
+            before[at..at + 6].copy_from_slice(&[shift.x, shift.y, shift.z, turn.x, turn.y, turn.z]);
+        }
+        self.whiten(&mut before);
         let energy = |w: &[f64]| {
             let mut sum = vec![0.0; model.trees];
-            for (d, w) in w.iter().enumerate() {
-                sum[of(d)] += w * w;
+            for (d, (w, b)) in w.iter().zip(&before).enumerate() {
+                sum[of(d)] += (w + b) * (w + b);
             }
             sum
         };
@@ -1867,8 +1904,8 @@ impl Sim {
         let none = energy(&self.w);
         let least = work(self);
         let (mut cross, mut square) = (vec![0.0; model.trees], vec![0.0; model.trees]);
-        for (d, (w0, w1)) in self.w.iter().zip(&bouncing.0).enumerate() {
-            cross[of(d)] += w0 * (w1 - w0);
+        for (d, ((w0, w1), b)) in self.w.iter().zip(&bouncing.0).zip(&before).enumerate() {
+            cross[of(d)] += (w0 + b) * (w1 - w0);
             square[of(d)] += (w1 - w0) * (w1 - w0);
         }
         let share: Vec<f64> = (0..model.trees)

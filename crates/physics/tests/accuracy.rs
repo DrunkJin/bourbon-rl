@@ -907,6 +907,113 @@ fn rods_do_not_go_through_each_other() {
     assert!(through <= count / 100, "{through} of {count} went through each other");
 }
 
+/// Bodies that stop where they meet must go on afterwards, and may not gather speed from gravity while they do not fall.
+/// These two rods once stood still for good, without touching each other.
+#[test]
+fn what_stopped_goes_on() {
+    let mut m = Model::new();
+    (m.gravity, m.dt) = (V3::Z * -9.81, 0.004);
+    for _ in 0..2 {
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Box { half: v3(0.15, 0.004, 0.004) }, 1.0).friction(0.0));
+    }
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    s.q.copy_from_slice(&[
+        0.06895121205608233, -0.002154523372769156, 0.02483960957320181, 0.9285169698435112, -0.07604209723130902,
+        0.010178600579588453, -0.3632770736662718, -0.06255345415199196, 0.007899332154999205, 0.04889195811542362,
+        0.9931900953430512, 0.014277614218994051, 0.04858517155436273, -0.1049240932756029,
+    ]);
+    s.v.copy_from_slice(&[
+        2.7681690439089004, -3.0581122397417304, 7.522536155711869, 8.431974251357962, 34.68928656288655, -40.21819521463179,
+        -0.959968677323543, 5.405917865709012, -3.8187231302821782, 23.1532522101493, -22.520554634768466, 21.769525702781415,
+    ]);
+    s.forward();
+    let energy = |s: &Sim| -> f64 { s.energy() };
+    let (start, center) = (energy(&s), |s: &Sim| (s.pose[1].p + s.pose[2].p) * 0.5);
+    let (from, v) = (center(&s), v3(s.v[0] + s.v[6], s.v[1] + s.v[7], 0.0) * 0.5);
+    for _ in 0..100 {
+        s.step();
+        assert!(energy(&s) < start * 1.001);
+    }
+    // Without outer forces along the ground their center moves on evenly, but for the time they lost.
+    let way = center(&s) - from;
+    assert!(way.x > 0.9 * v.x * 0.4 && way.y > 0.9 * v.y * 0.4, "{way:?}");
+}
+
+/// A row of slabs that flies behind two rods which stop each other: each slab has to stop before the next one, however long
+/// the row is.
+#[test]
+fn a_row_of_bodies_stops_one_after_the_other() {
+    let (slabs, rod) = (5, v3(0.15, 0.004, 0.004));
+    let mut m = Model::new();
+    (m.gravity, m.dt) = (V3::ZERO, 0.004);
+    for i in 0..slabs + 2 {
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        let half = if i < slabs { v3(0.22, 0.22, 0.01) } else { rod };
+        m.geom(b, Geom::new(Shape::Box { half }, 1.0).friction(0.0));
+    }
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    let mut seed = 32u64;
+    let mut r = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 11) as f64 / 4503599627370496.0 - 1.0
+    };
+    let mut worst = 0.0f64;
+    for _ in 0..200 {
+        s.reset();
+        // The last one of the row comes first.
+        for i in 0..slabs {
+            s.set_free_pose(i, Pose { p: V3::Z * (-0.025 * (slabs - i) as f64), q: Quat::IDENTITY });
+            s.v[6 * i + 2] = 15.0;
+        }
+        let mut z = 0.0;
+        for (i, up) in [(slabs, 1.0), (slabs + 1, -1.0)] {
+            let q = Quat::from_rotvec(v3(r() * 0.2, r() * 0.2, r()));
+            let c = q.matrix().c;
+            let high = c[0].z.abs() * rod.x + c[1].z.abs() * rod.y + c[2].z.abs() * rod.z;
+            z += high;
+            s.set_free_pose(i, Pose { p: v3(r() * rod.x * 0.8, r() * rod.y * 0.8, z), q });
+            z += high + 0.0002;
+            let v = [r() * 6.0, r() * 6.0, up * (7.0 + r() * 5.0) + 15.0, r() * 60.0, r() * 60.0, r() * 60.0];
+            s.v[6 * i..6 * i + 6].copy_from_slice(&v);
+        }
+        s.forward();
+        s.step();
+        for i in 1..slabs {
+            let (a, b) = (s.pose[i], s.pose[i + 1]);
+            if a.q.rotate(V3::Z).z > 0.9999 && b.q.rotate(V3::Z).z > 0.9999 {
+                worst = worst.max(0.02 - (b.p.z - a.p.z));
+            }
+        }
+    }
+    assert!(worst < 5e-3, "overlap {worst}");
+}
+
+/// Impulses use the spin after the flight as long as it hardly changes: an uneven body that rolls keeps rolling.
+#[test]
+fn uneven_bodies_keep_rolling() {
+    let run = |steps: usize| {
+        let mut m = Model::new();
+        m.dt = 0.128 / steps as f64;
+        m.geom(WORLD, Geom::new(Shape::Plane, 0.0));
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Sphere { r: 0.1 }, 1.0));
+        m.set_mass(b, 1.0, V3::ZERO, M3::diag(v3(0.003, 0.005, 0.006)));
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        s.set_free_pose(0, Pose { p: V3::Z * 0.1, q: Quat::from_rotvec(V3::X * 0.25) });
+        let w = v3(2.0, 3.0, 5.0);
+        let u = w.cross(V3::Z * 0.1);
+        s.v.copy_from_slice(&[u.x, u.y, u.z, w.x, w.y, w.z]);
+        (0..steps).for_each(|_| s.step());
+        v3(s.v[3], s.v[4], s.v[5])
+    };
+    let off = (run(128) - run(16384)).norm();
+    assert!(off < 1e-3, "{off}");
+}
+
 /// Nothing of a moving base is left after a reset, neither for one that steps alone nor for a team.
 #[test]
 fn a_reset_forgets_moving_bases() {

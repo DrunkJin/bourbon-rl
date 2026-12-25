@@ -550,7 +550,8 @@ fn ahead(s: &Shape, pose: &Pose, n: V3) -> f64 {
 }
 
 /// Contacts of two shapes that met on the way and left each other again before its end. `at` tells where they are
-/// after a part of the way. Returns the part after which they met, and how deep they got into each other.
+/// after a part of the way. Returns the part after which they met, and how deep they got into each other. There may be no
+/// contact that would keep them apart.
 pub fn collide_between(sa: &Shape, sb: &Shape, before: &Before, at: impl Fn(f64) -> (Pose, Pose), most: f64, out: &mut Vec<Hit>) -> Option<(f64, f64)> {
     let from = out.len();
     let look = |t: f64, out: &mut Vec<Hit>| {
@@ -586,8 +587,9 @@ pub fn collide_between(sa: &Shape, sb: &Shape, before: &Before, at: impl Fn(f64)
     let first = out[from..].iter().min_by(|x, y| x.gap.total_cmp(&y.gap)).copied()?;
     let was = first.n.dot(before.b.p - before.a.p) - ahead(sa, &before.a, first.n) - ahead(sb, &before.b, -first.n);
     if was < -most {
+        // No contact on that side can keep them apart. But if they get far into each other, that must be known.
         out.truncate(from);
-        return None;
+        return (deepest > 0.25 * sa.inner_radius().min(sb.inner_radius())).then_some((hi, deepest));
     }
     Some((hi, deepest))
 }

@@ -16,9 +16,9 @@ fn rotvec(r: vec3f) -> vec4f {
     return turn(r / angle, angle);
 }
 /// Where a free body is after the step if nothing touches it: see `Tree::fly` of the physics crate.
-/// `old` holds its principal axes before the step, `kick` its angular velocity then, after the forces, and `w` the one
-/// after the flight.
-struct Flight { com: vec3f, q: vec4f, speed: vec3f, w: vec3f, arm: vec3f, old: vec4f, kick: vec3f }
+/// `old` holds its principal axes before the step, and `kick` its angular velocity then, after the forces,
+/// `w` the one that contacts see, and `after` the one after the flight.
+struct Flight { com: vec3f, q: vec4f, speed: vec3f, w: vec3f, arm: vec3f, old: vec4f, kick: vec3f, after: vec3f }
 /// `more` is what the turn adds to the angular velocity, seen from before it. Single precision needs this small
 /// change by itself: going to the axes of the body and back adds the same rounding error in each step.
 struct Turn { q: vec4f, w: vec3f, more: vec3f, good: bool }
@@ -65,11 +65,16 @@ fn fly(k: u32, at: u32, d: u32, axes: vec4f, rates: vec3f, com: vec3f) {
     let old = qmul(pose, axes);
     let turned = spin(unrot(old, kick), rates);
     let now = qmul(old, turned.q);
-    let w = kick + rot(old, turned.more);
+    // Less of the change where the body turns far: see `Tree::fly`.
+    let part = clamp(1.0 - 100.0 * DT * DT * dot(kick, kick), 0.0, 1.0);
+    let more = rot(old, turned.more);
+    let w = kick + part * more;
     let arm = rot(pose, com);
     let speed = vec3f(v[d], v[d + 1u], v[d + 2u]) + cross(kick, arm);
     let start = vec3f(q[at], q[at + 1u], q[at + 2u]);
-    flights[k] = Flight(start + arm + DT * speed, qmul(now, vec4f(-axes.xyz, axes.w)), speed, w, arm, old, kick);
+    flights[k] = Flight(start + arm + DT * speed, qmul(now, vec4f(-axes.xyz, axes.w)), speed, w, arm, old, kick, kick + more);
+    let u = speed - cross(w, arm);
+    v[d] = u.x; v[d + 1u] = u.y; v[d + 2u] = u.z; v[d + 3u] = w.x; v[d + 4u] = w.y; v[d + 5u] = w.z;
 }
 /// The end of the step, with what contacts changed. Impulses act on the angular momentum at the start of it, and the
 /// body turns by itself from there.
@@ -78,12 +83,13 @@ fn land(k: u32, at: u32, d: u32, axes: vec4f, rates: vec3f, com: vec3f) {
     var w = vec3f(v[d + 3u], v[d + 4u], v[d + 5u]);
     let speed = vec3f(v[d], v[d + 1u], v[d + 2u]) + cross(w, f.arm);
     var now = f.q;
-    if all(w == f.kick) {
-        w = f.w;
-    } else {
-        let turned = spin(unrot(f.old, w), rates);
+    if any(w != f.w) {
+        let kick = f.kick + (w - f.w);
+        let turned = spin(unrot(f.old, kick), rates);
         now = normalize(qmul(qmul(f.old, turned.q), vec4f(-axes.xyz, axes.w)));
-        w += rot(f.old, turned.more);
+        w = kick + rot(f.old, turned.more);
+    } else {
+        w = f.after;
     }
     let arm = rot(now, com);
     let p = f.com + DT * (speed - f.speed) - arm;
