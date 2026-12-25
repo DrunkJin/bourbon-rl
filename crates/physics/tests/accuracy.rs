@@ -1154,3 +1154,49 @@ fn fast_balls_graze_each_other() {
         assert!(missed <= 2, "{speed} m/s: {missed} of 400 went through each other");
     }
 }
+
+/// Balls do not go through a thin plate or a rod on an arm that swings at them, also close to the ground. Where nothing
+/// is lost, energy and the angular momentum about the joint stay.
+#[test]
+fn fast_balls_do_not_go_through_arms() {
+    let rod = Shape::Capsule { r: 0.02, half: 0.25 };
+    let plate = Shape::Box { half: v3(0.005, 0.08, 0.25) };
+    for (shape, thick) in [(rod, 0.02), (plate, 0.005)] {
+        for swing in [0.0, 10.0, 30.0] {
+            for speed in [3.0, 10.0, 40.0] {
+                for k in 0..50 {
+                    let mut m = Model::new();
+                    (m.dt, m.gravity) = (0.004, V3::ZERO);
+                    m.ground();
+                    let arm = m.body(WORLD, V3::Z * 0.6);
+                    m.joint(arm, Joint::hinge(V3::Y));
+                    m.geom(arm, Geom::new(shape.clone(), 0.9).at(V3::Z * -0.25).friction(0.0));
+                    let ball = m.body(WORLD, V3::ZERO);
+                    m.joint(ball, Joint::free());
+                    m.geom(ball, Geom::new(BALL, 0.145).friction(0.0).bounce(1.0));
+                    let mut s = Sim::new(Arc::new(m.finalize()));
+                    // The plate hangs down: a positive turn takes it to -x.
+                    let time = 0.004 * (6.0 + k as f64 / 50.0);
+                    (s.q[0], s.v[0]) = (swing * time, -swing);
+                    s.q[1..4].copy_from_slice(&[speed * time + 0.05 + thick, 0.0, 0.25]);
+                    s.v[1] = -speed;
+                    // The joint holds the arm: only the momentum about it stays.
+                    let sums = |s: &mut Sim| {
+                        s.forward();
+                        let (p, l) = s.momentum();
+                        (s.energy(), (l - (V3::Z * 0.6).cross(p)).y)
+                    };
+                    let before = sums(&mut s);
+                    for _ in 0..12 {
+                        s.step();
+                    }
+                    let after = sums(&mut s);
+                    let name = format!("swing {swing}, ball {speed} m/s, start {k}");
+                    assert!(s.v[1] > -0.999 * speed, "{name}: went through");
+                    assert!((after.0 / before.0 - 1.0).abs() < 1e-3, "{name}: energy {before:?} to {after:?}");
+                    assert!((after.1 - before.1).abs() < 1e-3 * (0.145 * speed + before.1.abs()), "{name}: {before:?} to {after:?}");
+                }
+            }
+        }
+    }
+}

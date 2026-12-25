@@ -48,6 +48,8 @@ pub struct Tree<T = f64> {
     pub(crate) bias: Vec<T>,
     /// How far any point of a geom with edges goes in this step, at most.
     pub(crate) way: Vec<T>,
+    /// See `find_twists`.
+    pub(crate) twists: Vec<Sv<T>>,
     /// One for each of `Model::spins`.
     pub(crate) flights: Vec<Flight<T>>,
 }
@@ -276,6 +278,7 @@ impl<T: Real> Tree<T> {
             dry_influence: vec![zero; model.dry.len().pow(2)],
             bias: vec![zero; nv],
             way: vec![zero; model.geoms.len()],
+            twists: vec![Sv::default(); nb],
             flights: {
                 let (o, q) = (V3::ZERO.all(), Quat::IDENTITY.all());
                 vec![Flight { com: o, q, speed: o, w: o, kick: o, arm: o }; model.spins.len()]
@@ -615,6 +618,39 @@ impl<T: Real> Tree<T> {
             let spin = w.dot(*w).clamp(kick.dot(*kick), T::of(f64::INFINITY)).root();
             self.way[g] = (speed.dot(*speed).root() + spin * T::of(SPIN_SPARE * radius)) * dt;
         }
+        self.find_twists(model, |b, body_v| body_v[b]);
+        for &(g, radius) in &model.links {
+            self.way[g] = self.link_course(model, g, radius).0;
+        }
+    }
+
+    /// Velocities of the bodies that `Model::links` are on, from those of the joints now, about the origin of the world.
+    /// `base` knows those of bodies without joints.
+    pub(crate) fn find_twists(&mut self, model: &Model, base: impl Fn(usize, &[Sv<T>]) -> Sv<T>) {
+        for &b in &model.link_bodies {
+            if model.chain(b).is_empty() {
+                self.twists[b] = base(b, &self.body_v);
+                continue;
+            }
+            let up = model.bodies[b].parent;
+            let mut v = if up == WORLD { Sv { a: V3::ZERO.all(), l: V3::ZERO.all() } } else { self.twists[up] };
+            for j in &model.joints[model.body_joints[b].clone()] {
+                for d in j.vadr..j.vadr + j.nv() {
+                    v = v + self.s[d] * self.v[d];
+                }
+            }
+            self.twists[b] = v;
+        }
+    }
+
+    /// How far a geom on joints goes in this step, and that in the two parts of `Sim::course`.
+    pub(crate) fn link_course(&self, model: &Model, g: usize, radius: f64) -> (T, (V3<T>, T)) {
+        let (v, dt) = (self.twists[model.geoms[g].body], T::of(model.dt));
+        let way = v.velocity_at(self.geom_pose[g].p) * dt;
+        let (far, turn) = (way.dot(way).root(), v.a.dot(v.a).root() * dt);
+        // It goes along an arc.
+        let more = turn * (T::of(SPIN_SPARE * radius) + far * T::of(0.125));
+        (far + more, (way, more))
     }
 
     /// Move `q` along `v` to the end of the time step. With the velocities before it, along their mean, which is

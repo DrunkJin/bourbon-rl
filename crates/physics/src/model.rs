@@ -344,6 +344,10 @@ pub struct Model {
     pub(crate) live_geoms: Vec<usize>,
     /// Of each pair: do both have edges, and are they on free bodies? One may be a plane, or stand still.
     pub(crate) pair_flies: Vec<Flies>,
+    /// Geoms on joints that a loose body may meet: geom, and how far its points are from its middle.
+    pub(crate) links: Vec<(usize, f64)>,
+    /// The bodies they are on, and all that carry those, from the root on.
+    pub(crate) link_bodies: Vec<usize>,
     /// For each geom, its pairs that do not say `Flies::No`.
     pub(crate) pairs_of: Vec<Vec<u32>>,
     /// Those that say `Flies::WhenHit`.
@@ -405,6 +409,8 @@ impl Model {
             pair_reach: vec![],
             live_geoms: vec![],
             pair_flies: vec![],
+            links: vec![],
+            link_bodies: vec![],
             pairs_of: vec![],
             pairs_when_hit: vec![],
             flying: vec![],
@@ -733,9 +739,12 @@ impl Model {
         let of = |(a, b): (usize, usize)| match () {
             _ if flat(a) && flies(b) && !edged(b) => Flies::WhenHit,
             _ if (flat(a) || known(a)) && known(b) && (flies(a) || flies(b)) => Flies::Yes,
+            _ if solid(a) && solid(b) && (flies(a) || flies(b)) => Flies::Yes,
             _ => Flies::No,
         };
-        self.pair_flies = self.pairs.iter().map(|&pair| of(pair)).collect();
+        let jointed: Vec<bool> = (0..self.geoms.len()).map(|g| solid(g) && !known(g)).collect();
+        let pair_flies = self.pairs.iter().map(|&pair| of(pair)).collect();
+        self.pair_flies = pair_flies;
         self.pairs_of = vec![vec![]; self.geoms.len()];
         for (i, &(a, b)) in self.pairs.iter().enumerate().filter(|(i, _)| self.pair_flies[*i] != Flies::No) {
             self.pairs_of[a].push(i as u32);
@@ -752,6 +761,20 @@ impl Model {
                 Some((g, k, (pose.p - self.spins[k].com).norm() + radius(g)))
             })
             .collect();
+        self.links = (0..self.geoms.len())
+            .filter(|&g| jointed[g])
+            .filter(|&g| self.pairs.iter().zip(&self.pair_flies).any(|(&(a, b), &x)| x == Flies::Yes && (a == g || b == g)))
+            .map(|g| (g, radius(g)))
+            .collect();
+        let mut on = vec![false; self.bodies.len()];
+        for &(g, _) in &self.links {
+            let mut b = self.geoms[g].body;
+            while b != WORLD {
+                on[b] = true;
+                b = self.bodies[b].parent;
+            }
+        }
+        self.link_bodies = (0..self.bodies.len()).filter(|&b| on[b]).collect();
         self.live_geoms = live;
     }
 }
