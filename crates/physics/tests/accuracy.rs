@@ -811,6 +811,29 @@ fn edges_that_pass_closely_do_not_bounce() {
     }
 }
 
+/// A plate that tumbles, and a cube that turns nearly a whole time in a step, dip 0.01 to 0.02 mm into the ground on the way.
+/// Taking their turns as even from the start to the end of the step would miss it.
+#[test]
+fn tumbling_bodies_hit_on_the_way() {
+    let q = Quat { w: 0.8292428839130198, v: v3(0.3864654701615367, -0.37769113756769235, 0.14265372219210717) };
+    let tumbles = (v3(0.1, 0.025, 0.005), q, v3(52.89804494277145, -80.48209036871455, -91.39131963516222), 0.097653981446427);
+    let turns = (v3(0.05, 0.05, 0.05), Quat::from_rotvec(V3::X * 0.6), V3::X * 1500.0, 0.070690521928826);
+    for (half, q, w, z) in [tumbles, turns] {
+        let mut m = Model::new();
+        (m.gravity, m.dt) = (V3::ZERO, 0.004);
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Box { half }, 1.0).friction(0.0).bounce(1.0));
+        m.geom(WORLD, Geom::new(Shape::Box { half: v3(1.0, 1.0, 0.05) }, 0.0).at(-V3::Z * 0.05).friction(0.0).bounce(1.0));
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        s.set_free_pose(0, Pose { p: V3::Z * z, q });
+        s.v[3..].copy_from_slice(&w.array());
+        s.forward();
+        s.step();
+        assert!(s.v[2] > 1.0, "{half:?}: {} m/s", s.v[2]);
+    }
+}
+
 /// Nothing of a moving base is left after a reset, neither for one that steps alone nor for a team.
 #[test]
 fn a_reset_forgets_moving_bases() {

@@ -457,9 +457,10 @@ pub(crate) fn gap_between(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose) -> (f64, O
     }
 }
 
-/// How a geom goes through a step: straight on, and around `center` at an even rate. In parts of the step.
+/// How a geom goes on after the part `from` of a step: straight, and around `center` at an even rate. In parts of the step.
 #[derive(Clone, Copy)]
 pub(crate) struct Path {
+    pub from: f64,
     pub start: Pose,
     pub center: V3,
     pub way: V3,
@@ -468,6 +469,7 @@ pub(crate) struct Path {
 
 impl Path {
     pub fn at(&self, t: f64) -> Pose {
+        let t = t - self.from;
         let q = Quat::from_rotvec(self.turn * t);
         Pose { p: self.center + self.way * t + q.rotate(self.start.p - self.center), q: q * self.start.q }
     }
@@ -482,9 +484,12 @@ impl Path {
 pub(crate) fn apart_for(sa: &Shape, a: &Path, sb: &Shape, b: &Path, t: f64, n: V3, rest: f64) -> f64 {
     let mut corners = [[(0.0, 0.0, 0.0); MAX_CORNERS]; 2];
     let mut sides = [(0, 0.0, 0.0, 0.0); 2];
+    let near = a.center;
     for (k, (shape, path, n)) in [(sa, a, n), (sb, b, -n)].into_iter().enumerate() {
         let (x, pose, w) = (solid(shape), path.at(t), path.turn);
-        let (arm, center) = (pose.p - path.center - path.way * t, path.center + path.way * t);
+        // Seen from near by: far from the origin of the world, rounding would take away what is between them.
+        let center = path.center - near + path.way * (t - path.from);
+        let arm = pose.p - near - center;
         // n . (w x r) = (n x w) . r, and the same for the acceleration.
         let (speed, bend) = (n.cross(w), w * n.dot(w) - n * w.dot(w));
         let local = |v: V3| (pose.q.conj().rotate(v), v.dot(arm));
@@ -1015,6 +1020,19 @@ mod path_tests {
     use super::*;
     use std::sync::Arc;
 
+    /// Far from the origin of the world, too.
+    #[test]
+    fn what_is_apart_far_away_meets_in_time() {
+        let x = 2f64.powi(40);
+        let path = |x: f64, way: f64| {
+            let p = V3::X * x;
+            Path { from: 0.0, start: Pose { p, q: Quat::IDENTITY }, center: p, way: V3::X * way, turn: V3::ZERO }
+        };
+        let (a, b) = (path(x, 0.0), path(x + 1639.0 / 4096.0, -1.0 / 4096.0));
+        let s = Shape::Box { half: v3(0.2, 0.2, 0.2) };
+        assert!((apart_for(&s, &a, &s, &b, 0.0, V3::X, 1.0) - 0.6).abs() < 1e-9);
+    }
+
     /// Boxes and meshes that turn and fly at random stay apart for as long as `apart_for` says.
     #[test]
     fn what_is_apart_stays_apart_for_that_long() {
@@ -1035,7 +1053,7 @@ mod path_tests {
             let (sa, sb) = (&shapes[i % 3], &shapes[i / 3 % 3]);
             let mut path = |far: f64| {
                 let p = v(far);
-                Path { start: Pose { p, q: Quat::from_rotvec(v(3.0)) }, center: p + v(0.1), way: v(0.1), turn: v(1.5) }
+                Path { from: 0.0, start: Pose { p, q: Quat::from_rotvec(v(3.0)) }, center: p + v(0.1), way: v(0.1), turn: v(1.5) }
             };
             let (a, b) = (path(0.0), path(0.2));
             let t = 0.1 * (i % 7) as f64;

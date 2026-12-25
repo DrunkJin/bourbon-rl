@@ -1402,9 +1402,12 @@ impl Sim {
         // Most do so when the first contact closes, if nothing turned.
         let closed = self.contacts[contacts.clone()].iter().map(|c| c.gap / (-c.n.dot(v.velocity_at(c.p)) * model.dt));
         let first = closed.filter(|t| (0.0..=1.0).contains(t)).fold(1.0, f64::min);
-        let paths = [a, b].map(|g| self.path(g));
         let soon = (first + 1e-3).min(1.0);
-        let mut meet = touch(&paths[0].at(soon), &paths[1].at(soon)).1;
+        let mut meet = touch(&self.flown_pose(a, soon), &self.flown_pose(b, soon)).1;
+        // The turn is taken as even over each of so many parts of the step.
+        let parts = [a, b].map(|g| self.turns(g)).into_iter().max().unwrap() as f64;
+        let mut paths = [a, b].map(|g| self.path(g, 0.0, 1.0 / parts));
+        let mut end = 1.0 / parts;
         let mut looks = 0;
         let mut t = 0.0;
         while !meet {
@@ -1426,27 +1429,44 @@ impl Sim {
             if looks == 128 {
                 meet = true;
             }
-            let free = along.map_or(0.0, |n| apart_for(sa, &paths[0], sb, &paths[1], t, n, 1.0 - t));
-            t = (t + free.max(1.0 / 2048.0)).min(1.0);
+            let free = along.map_or(0.0, |n| apart_for(sa, &paths[0], sb, &paths[1], t, n, end - t));
+            t = (t + free.max(1.0 / 2048.0)).min(end);
+            if t >= end && end < 1.0 {
+                end = (((end * parts).round() + 1.0) / parts).min(1.0);
+                paths = [a, b].map(|g| self.path(g, t, end));
+            }
         }
         self.hits = hits;
         meet
     }
 
-    /// The even way of a geom from the start to the end of the step, as `find_sunk_pair` saw it last.
-    fn path(&self, geom: usize) -> Path {
-        if let Some((k, local)) = self.model.geom_flight[geom] {
-            let end = &self.landed[k].1;
-            let start = self.flown_pose(geom, 0.0);
-            return Path { start, center: end.from, way: end.way, turn: (end.pose.q * local.q * start.q.conj()).to_rotvec() };
+    /// Into how many parts of a step the turn of a geom has to be cut to be even in each to 0.05 mrad or so, and less than
+    /// half a turn. A body with different moments of inertia tumbles.
+    fn turns(&self, geom: usize) -> usize {
+        let Some((k, _)) = self.model.geom_flight[geom] else { return 1 };
+        let (f, spin) = (&self.tree.flights[k], &self.model.spins[k]);
+        let w = f.kick + self.landed[k].1.v.a - f.w;
+        let turn = w.norm() * self.model.dt;
+        // An even turn between both ends of a time t is wrong by t^2 / 8 times the angular acceleration in between.
+        let x = (self.tree.turned(&self.model, k, 0.0) * spin.axes).conj().rotate(w * self.model.dt);
+        let bend = v3(spin.rates.x * x.y * x.z, spin.rates.y * x.z * x.x, spin.rates.z * x.x * x.y).norm();
+        (0.5 * turn).max((bend * (1.0 / (8.0 * 5e-5))).sqrt()).ceil().clamp(1.0, 64.0) as usize
+    }
+
+    /// The way of a geom between two parts of the step with an even turn, as `find_sunk_pair` saw it last.
+    fn path(&self, geom: usize, from: f64, to: f64) -> Path {
+        if let Some((k, _)) = self.model.geom_flight[geom] {
+            let (flight, start) = (&self.landed[k].1, self.flown_pose(geom, from));
+            let turn = (self.flown_pose(geom, to).q * start.q.conj()).to_rotvec() * (1.0 / (to - from));
+            return Path { from, start, center: flight.from + flight.way * from, way: flight.way, turn };
         }
-        let (body, start) = (self.model.geoms[geom].body, self.tree.geom_pose[geom]);
+        let (body, start) = (self.model.geoms[geom].body, self.carried_pose(geom, from));
         if !self.gliding || body == WORLD {
-            return Path { start, center: start.p, way: V3::ZERO, turn: V3::ZERO };
+            return Path { from, start, center: start.p, way: V3::ZERO, turn: V3::ZERO };
         }
         let root = self.model.root_of(body);
-        let (linear, angular) = self.glide[root];
-        Path { start, center: self.tree.pose[root].p, way: linear * self.model.dt, turn: angular * self.model.dt }
+        let (way, turn) = (self.glide[root].0 * self.model.dt, self.glide[root].1 * self.model.dt);
+        Path { from, start, center: self.tree.pose[root].p + way * from, way, turn }
     }
 
     /// Pose of a geom after the part `t` of the step, as `find_sunk_pair` saw it last. The center of mass of a free body
