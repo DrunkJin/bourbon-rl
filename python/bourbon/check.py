@@ -4,6 +4,7 @@ import numpy as np
 from ._lib import Error
 from .env import join, make, parts, split
 from .gym import is_gym
+from .world import HINGE
 
 
 def check(task, seconds=4, num_envs=32, seed=1, verbose=True, threads=0):
@@ -27,6 +28,11 @@ def check(task, seconds=4, num_envs=32, seed=1, verbose=True, threads=0):
 
 
 def _run(task, seconds, n, seed, threads, say):
+    for name in ("seconds", "control_hz", "agents", "roles"):
+        if isinstance(task, type) and hasattr(task, "_bourbon") and not callable(getattr(task, name, max)) \
+                and getattr(task, name) != task._bourbon[name]:
+            say("warning", f"`{name}` inside the class has no effect; write "
+                           f"@bb.task(world, {name}={getattr(task, name)!r})")
     env = make(task, n, seed, threads)
     n = getattr(env, "worlds", env.num_envs)
     teams = parts(env)
@@ -108,6 +114,9 @@ def _start_pose(env, say):
                            f"world.body({b.name!r}, free=True), or give it a hinge() or slide()")
     for b in world.bodies:
         for j in b.joints:
+            if j["kind"] == HINGE and max(-j["lo"], j["hi"]) > 12.6:
+                say("warning", f"joint {j['name']!r} may turn more than twice around; limits are in radians, "
+                               "so for degrees use np.radians()")
             if j["lo"] < j["hi"]:
                 x = q[:, sim.q_of[j["name"]]]
                 if (x < j["lo"] - 0.02).any() or (x > j["hi"] + 0.02).any():

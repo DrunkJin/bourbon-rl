@@ -180,6 +180,8 @@ class Sim:
         return min(max(2.5 * reach, 1.5), 25)
 
     def read(self, field):
+        if field not in FIELDS:
+            raise ValueError(f"cannot read {field!r}; available: {', '.join(FIELDS)}")
         i = FIELDS.index(field)
         out = np.empty((self.count, lib.rl_sim_width(self._h, i)))
         lib.rl_sim_read(self._h, i, out.ctypes.data, out.size)
@@ -210,11 +212,13 @@ class Sim:
 
     def step(self, ctrl=None, substeps=1):
         """ctrl per motor: a fraction of the maximum force, or a servo target position."""
+        if substeps != int(substeps) or substeps < 1:
+            raise ValueError(f"substeps must be a whole number of at least 1, not {substeps!r}")
         ctrl = np.zeros((self.count, self.nu)) if ctrl is None else ctrl
         c = array(ctrl, float, (self.count, self.nu), "ctrl")
         if self._ranges is not None:
             c = np.ascontiguousarray(np.clip(c, *self._ranges))
-        lib.rl_sim_step(self._h, c.ctypes.data, c.size, substeps)
+        lib.rl_sim_step(self._h, c.ctypes.data, c.size, int(substeps))
 
     def push(self, wrench):
         """External force(3) and torque(3) on each body until changed: (count, bodies, 6)."""
@@ -508,6 +512,8 @@ def task(world, control_hz=50, seconds=10, agents=1, roles=None):
     """
     if not isinstance(world, World) and not callable(world):
         raise TypeError("the first argument of @task must be a World")
+    if not seconds > 0 or not control_hz > 0:
+        raise ValueError(f"seconds and control_hz must be more than 0, not {seconds!r} and {control_hz!r}")
     if agents < 1:
         raise ValueError("agents must be at least 1")
     if roles is not None:
@@ -664,7 +670,12 @@ class TaskEnv(Env):
             team.now[ids] = team.before[ids] = 0
 
     def _vector(self, value, what, dtype=np.float32):
+        if value is None:
+            raise ValueError(f"{self.name}.{what} returned nothing; is a `return` missing?")
         a = np.asarray(value)
+        if dtype is bool and a.dtype != bool and not np.isin(a, (0, 1)).all():
+            raise ValueError(f"{self.name}.{what} must return True or False per environment, such as "
+                             f"`height < 0.2`, not numbers like {a.flat[np.argmax(~np.isin(a, (0, 1)))]:.3g}")
         if a.ndim == 0:
             a = np.full(self.worlds, a)
         if a.shape != (self.worlds,):
@@ -811,6 +822,8 @@ def make(task, num_envs=1, seed=1, threads=0, device="cpu"):
                              'device="gpu" works with your own @bourbon.task classes')
         return BuiltinEnv(task, num_envs, seed, threads)
     if hasattr(task, "_bourbon"):
+        if not isinstance(task, type):
+            raise TypeError(f"give the class itself, {type(task).__name__}, not {type(task).__name__}()")
         return TaskEnv(task, num_envs, seed, threads, device)
     if isinstance(task, Env):
         raise TypeError("this needs the task itself (its class or name), not the environment "

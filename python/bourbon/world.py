@@ -36,6 +36,8 @@ def _color(c):
         if c not in COLORS:
             raise ValueError(f"unknown color {c!r}; use {', '.join(COLORS)} or three numbers")
         c = COLORS[c]
+    if c is not None and (len(c) != 3 or not all(0 <= x <= 1 for x in c)):
+        raise ValueError(f"a color is three numbers from 0 to 1, not {c!r}")
     return None if c is None else (C.c_float * 3)(*c)
 
 
@@ -59,7 +61,7 @@ def _between(a, b):
     d = b - a
     n = np.linalg.norm(d)
     if n < 1e-9:
-        raise ValueError("the two ends of a capsule must differ")
+        raise ValueError("the two ends of a capsule or cylinder must differ")
     d /= n
     q = np.array([1 + d[2], -d[1], d[0], 0.0])  # Shortest rotation from z to d.
     q = np.array([0, 1.0, 0, 0]) if np.linalg.norm(q) < 1e-9 else q / np.linalg.norm(q)
@@ -92,10 +94,16 @@ class Body:
             raise ValueError("world.fixed cannot move")
         if name in self.world.joint_names():
             raise ValueError(f"there already is a joint named {name!r}")
+        if self.joints and FREE in (kind, self.joints[0]["kind"]):
+            raise ValueError(f"body {self.name!r} is free, so it moves in every way already; "
+                             "give other joints to bodies attached to it")
+        axis = _axis(axis)
+        if not np.any(axis):
+            raise ValueError(f"joint {name!r}: the axis must not be zero")
         lo, hi = limits or (0, 0)
         if limits and not lo < hi:
             raise ValueError(f"joint {name!r}: limits must be (low, high), got {limits}")
-        self.joints.append(dict(name=name, kind=kind, axis=_axis(axis), lo=lo, hi=hi,
+        self.joints.append(dict(name=name, kind=kind, axis=axis, lo=lo, hi=hi,
                                 damping=damping, stiffness=stiffness, armature=armature,
                                 anchor=anchor, friction=friction, rest=rest))
         return self
@@ -129,6 +137,11 @@ class Body:
         return self
 
     # Shapes -------------------------------------------------------------
+    def _sizes(self, what, *sizes):
+        if not all(s > 0 for s in sizes):
+            raise ValueError(f"body {self.name!r}: {what} must be more than 0, not "
+                             f"{', '.join(map(str, sizes))}")
+
     def _shape(self, shape, size, at, rotation, mass, friction, color, collide,
                bounce=0.0):
         for what, x in (("mass", mass), ("friction", friction)):
@@ -140,18 +153,23 @@ class Body:
     def box(self, size, mass=0.0, at=(0, 0, 0), rotation=None, friction=0.8, color=None,
             collide=True, bounce=0.0):
         """Box with full edge lengths `size`."""
+        if np.shape(size) != (3,):
+            raise ValueError(f"body {self.name!r}: a box needs three edge lengths, not {size!r}")
+        self._sizes("the edges of a box", *size)
         half = [s / 2 for s in size]
         return self._shape(BOX, half, at, rotation, mass, friction, color, collide,
                            bounce)
 
     def sphere(self, radius, mass=0.0, at=(0, 0, 0), friction=0.8, color=None, collide=True,
                bounce=0.0):
+        self._sizes("the radius", radius)
         return self._shape(SPHERE, (radius, 0, 0), at, None, mass, friction, color, collide,
                            bounce)
 
     def capsule(self, start, end, radius, mass=0.0, friction=0.8, color=None, collide=True,
                 bounce=0.0):
         """Rounded rod from `start` to `end` in this body's frame."""
+        self._sizes("the radius", radius)
         center, q, half = _between(start, end)
         return self._shape(CAPSULE, (radius, half, 0), center, q, mass, friction, color, collide,
                            bounce)
@@ -162,6 +180,7 @@ class Body:
 
         A capsule is faster, and rolls more smoothly.
         """
+        self._sizes("the radius", radius)
         center, q, half = _between(start, end)
         return self._shape(HULL, _prism(radius, half), center, q, mass, friction, color, collide,
                            bounce)
@@ -214,6 +233,11 @@ class World:
         """
         if name in self.body_names():
             raise ValueError(f"there already is a body named {name!r}")
+        if parent is not None and not isinstance(parent, Body):
+            raise TypeError(f"parent must be what body() returned, not {parent!r}")
+        if rotation is not None and np.size(rotation) == 3:
+            raise ValueError(f"body {name!r}: rotation is a quaternion (w, x, y, z); "
+                             "from angles use bb.euler(roll, pitch, yaw)")
         b = Body(self, len(self.bodies), name, parent or self.fixed, at, rotation)
         self.bodies.append(b)
         if free:

@@ -428,6 +428,70 @@ def test_roles_have_their_own_sizes_and_rows():
         env.step({"right": np.zeros((3, 1))})
 
 
+def test_likely_mistakes_are_named():
+    def cart(**joint):
+        w = bb.World()
+        w.body("cart", at=(0, 0, 1)).hinge("j", **joint).sphere(.1, mass=1)
+        w.motor("j", force=1)
+        return w
+
+    part = bb.World().body("part")
+    sim = bb.Sim(cart(), 2)
+    for call, error, words in [
+        (lambda: part.box((-.1, .1, .1)), ValueError, "'part': the edges of a box must be more than 0"),
+        (lambda: part.box(.1), ValueError, "'part': a box needs three edge lengths"),
+        (lambda: part.sphere(float("nan")), ValueError, "'part': the radius must be more than 0, not nan"),
+        (lambda: part.cylinder((0, 0, 0), (0, 0, 1), -.1), ValueError, "'part': the radius"),
+        (lambda: part.hinge("j", axis=(0, 0, 0)), ValueError, "'j': the axis must not be zero"),
+        (lambda: bb.World().body("a", free=True).hinge("k"), ValueError, "'a' is free"),
+        (lambda: bb.World().body("a", rotation=(0, 0, 1)), ValueError, "bb.euler"),
+        (lambda: bb.World().body("a", parent="b"), TypeError, "parent must be what body"),
+        (lambda: sim.step(substeps=-1), ValueError, "substeps must be a whole number of at least 1, not -1"),
+        (lambda: sim.step(substeps=2.5), ValueError, "substeps"),
+        (lambda: sim.read("pos"), ValueError, "available: q, v, position"),
+        (lambda: bb.task(cart(), seconds=0), ValueError, "seconds"),
+        (lambda: bb.train("cartpole", 0), ValueError, "iterations must be at least 1, not 0"),
+        (lambda: bb.train("cartpole", 1, num_envs=0), ValueError, "num_envs must be at least 1"),
+        (lambda: bb.evaluate("cartpole", "random", 0), ValueError, "episodes must be at least 1"),
+    ]:
+        with pytest.raises(error, match=words):
+            call()
+    w = bb.World()
+    w.body("a", free=True).sphere(.1, mass=1, color=(255, 0, 0))
+    with pytest.raises(ValueError, match="from 0 to 1"):
+        bb.Sim(w)
+
+    class Turn:
+        seconds = 3
+
+        def observe(self, s):
+            return [s.q]
+
+        def reward(self, s):
+            return s.angle("j")
+
+    class Forgot(Turn):
+        def reward(self, s):
+            s.angle("j")
+
+    class Number(Turn):
+        def terminated(self, s):
+            return s.angle("j") + .5
+
+    class ZeroOrOne(Turn):
+        def terminated(self, s):
+            return np.zeros(len(s.q), int)
+
+    found = " ".join(text for _, text in bb.check(bb.task(cart(limits=(-90, 90)))(Turn), verbose=False))
+    assert "np.radians" in found and "@bb.task(world, seconds=3)" in found
+    with pytest.raises(TypeError, match="give the class itself, Turn"):
+        bb.make(Turn())
+    for cls, words in ((Forgot, "returned nothing"), (Number, "must return True or False")):
+        with pytest.raises(ValueError, match=words):
+            bb.make(bb.task(cart())(cls), 2).step(np.zeros((2, 1)))
+    bb.make(bb.task(cart())(ZeroOrOne), 2).step(np.zeros((2, 1)))
+
+
 def test_a_resumed_run_keeps_its_log_and_a_wrong_network_is_explained(tmp_path):
     def rows(name="log.csv"):
         return [line.split(",")[0] for line in (tmp_path / name).read_text().splitlines()]

@@ -286,6 +286,9 @@ def train(task, iterations=None, num_envs=None, preset="normal", dir=None, resum
         raise ValueError(f"preset must be one of {', '.join(PRESETS)}, not {preset!r}")
     if minutes is not None and not minutes > 0:
         raise ValueError(f"minutes must be more than 0, not {minutes!r}")
+    for name, x in (("iterations", iterations), ("num_envs", num_envs)):
+        if x is not None and x < 1:
+            raise ValueError(f"{name} must be at least 1, not {x!r}")
     page = None
     if live is True:
         from .show import free_port
@@ -600,6 +603,8 @@ def evaluate(task, policy, episodes=100, seed=1, threads=0, device="cpu"):
     `seed` drives reset() and "random". If reset() uses no randomness, a trained policy plays the
     same episode every time.
     """
+    if episodes < 1:
+        raise ValueError(f"episodes must be at least 1, not {episodes!r}")
     env = make(task, episodes, seed, threads, device)
     if is_gym(task):
         episodes = env.num_envs  # A VectorEnv has its own number.
