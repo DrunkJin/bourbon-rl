@@ -484,3 +484,23 @@ def test_springy_heaps_gain_no_energy(shape):
         assert gain < most, gain
     # They are not simply damped: about as much is left as on the processor.
     assert abs(np.median(gpu[-1] / cpu[-1]) - 1) < .2, np.median(gpu[-1] / cpu[-1])
+
+
+def test_light_balls_carry_heavy_ones():
+    """Loads a thousand times as heavy need more passes than others: with as many, they sank in by 3 cm."""
+    w = bb.World(dt=.004)
+    for x in (-1, 1):
+        w.fixed.box((.2, 2, 2), at=(x * .35, 0, 1))
+        w.fixed.box((2, .2, 2), at=(0, x * .35, 1))
+    for i in range(8):
+        w.body(f"b{i}", at=(.02 * (i % 3), .02 * (i % 2), .1 + .19 * i), free=True).sphere(.08, mass=100 if i >= 4 else .1)
+    sim = bb.Sim(w, 64, device="gpu")
+    v = np.random.default_rng(0).normal(0, .3, (64, sim.nv))
+    sim.write(np.ones(64, bool), np.tile(sim.q0, (64, 1)), v)
+    i, j = np.triu_indices(8, 1)
+    deep = []
+    for _ in range(150):
+        sim.step(substeps=5)
+        at = sim.read("q").reshape(64, 8, 7)[..., :3]
+        deep.append(np.maximum((.16 - np.linalg.norm(at[:, i] - at[:, j], axis=-1)).max(1), (.08 - at[..., 2]).max(1)))
+    assert np.quantile(deep, .99) < .012, np.quantile(deep, .99)

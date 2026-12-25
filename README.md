@@ -299,7 +299,8 @@ Seconds per training iteration of [hound.py](examples/hound.py) on the M1 (128 x
 - Your task code (`observe`, `reward`, ...) stays on the CPU.
 - Numbers have single precision, and hard impacts are solved with fewer passes than on the CPU.
   Fast boxes and meshes can still pass through thin things there. The CPU checks for that.
-  A step takes 10 passes by default, and up to 40 where bodies lie on each other. Towers of eight boxes stand;
+  A step takes 10 passes by default, up to 40 where bodies lie on each other, and up to 160 where light ones carry
+  others hundreds of times as heavy. Towers of eight boxes stand;
   for higher ones raise `solver_iterations`. On an M1, a dozen boxes in one heap fit; with 16 or more in it, a copy may need
   more memory than the chip allows, and an error says so. Direct3D 12 allows less: a dozen boxes may be too many there.
   Learning takes the same steps as on the CPU. Rounding can

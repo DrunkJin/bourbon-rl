@@ -405,12 +405,15 @@ fn push(c: u32, d: vec3f) {
 }
 /// Contacts between bodies that no joints connect.
 var<private> stacked: u32;
+/// How many times as heavy as the other body of its contact is the heaviest one?
+var<private> uneven: f32;
 /// Does any contact have to bounce?
 var<private> bounced: bool;
 fn build_rows() {
     pushed = false;
     bounced = false;
     stacked = 0u;
+    uneven = 1.0;
     for (var c = 0u; c < nc; c++) {
         let pair = PAIRS + 8u * cpair[c];
         let a = ti[pair + 2u]; let b = ti[pair + 3u];
@@ -421,17 +424,23 @@ fn build_rows() {
         let lb = side_rows(at + la, b, cp[c], dirs, 1.0);
         let both = select(vec3u(a, select(b, 0u, lb == 0u), la), vec3u(b, 0u, 0u), la == 0u);
         sides[c] = both.x | both.y << 12u | both.z << 24u;
-        if TWO_SIDED && both.y != 0u && tree_of(both.x) != tree_of(both.y) { stacked += 1u; }
+        let loose = TWO_SIDED && both.y != 0u && tree_of(both.x) != tree_of(both.y);
+        if loose { stacked += 1u; }
         // Joints that carry both sides.
         for (var k = 0u; k < ti[pair + 4u]; k++) {
             y[at + la + k] += y[at + k];
             y[at + k] = vec3f();
         }
-        var diag = vec3f(); var x = vec2f();
+        var diag = vec3f(); var x = vec2f(); var light = 0.0;
         for (var k = 0u; k < la + lb; k++) {
             let v = y[at + k];
             diag += v * v;
             x += v.yz * v.x;
+            if k + 1u == la { light = diag.x; }
+        }
+        if loose {
+            let other = diag.x - light;
+            uneven = max(uneven, max(light, other) / max(min(light, other), 1e-9 * diag.x + 1e-30));
         }
         let inverse = select(vec3f(), 1.0 / diag, diag > vec3f(1e-12));
         across[c] = vec4f(inverse.yz, x);
@@ -525,8 +534,8 @@ fn iterate(limits: bool) -> bool {
     // Nonlinear conjugate gradient step between the sweeps. Each contact takes its part of it when the next
     // sweep comes to it, so that its numbers are read once.
     var beta = 0.0; var keep = 0.0;
-    // Loads take many passes to get down through a stack.
-    let most = ITERATIONS * min(1u + stacked / 4u, STACKED);
+    // Loads take many passes to get down through a stack, and more if light bodies carry heavy ones.
+    let most = u32(f32(ITERATIONS * min(1u + stacked / 4u, STACKED)) * clamp(sqrt(uneven / 50.0), 1.0, 4.0));
     for (var it = 0u; it < most; it++) {
         var energy = 0.0; var change = 0.0;
         if limits {
