@@ -1430,6 +1430,13 @@ impl Sim {
                 for ((own, free), &t) in w.iter().zip(&free).zip(&model.dof_tree) {
                     self.struck[t as usize] += own * (own - 2.0 * free);
                 }
+                // Where that is most of the energy it may leave less than nothing. Then no more than without impulses.
+                for t in 0..model.trees {
+                    if self.struck[t] <= 0.0 {
+                        let of = w.iter().zip(&free).zip(&model.dof_tree).filter(|(_, d)| **d as usize == t);
+                        self.struck[t] = of.map(|((own, free), _)| (free - own) * (free - own)).sum();
+                    }
+                }
             }
             self.search_w = w;
         }

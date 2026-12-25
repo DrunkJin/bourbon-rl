@@ -352,7 +352,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
          var<private> org: array<vec3f, {nb}>;\n\
          var<private> gp: array<vec3f, {}>;\nvar<private> gq: array<vec4f, {}>;\n\
          var<private> touch: array<vec4f, {}>;\n\
-         var<private> gone: array<f32, NW>;\nvar<private> arc: array<f32, NW>;\nvar<private> energy: f32;\nvar<private> enough: f32;\nvar<private> work: f32;\nvar<private> hasty: bool;\nvar<private> hurried: bool;\nvar<private> limited: bool;\nvar<private> struck: f32;\nvar<private> credit: f32;\n\
+         var<private> gone: array<f32, NW>;\nvar<private> arc: array<f32, NW>;\nvar<private> energy: f32;\nvar<private> enough: f32;\nvar<private> work: f32;\nvar<private> hasty: bool;\nvar<private> hurried: bool;\nvar<private> limited: bool;\nvar<private> struck: f32;\nvar<private> credit: f32;\nvar<private> unspent: f32;\n\
          var<private> gain: array<f32, NW>;\nvar<private> aside: array<f32, NW>;\nvar<private> shift: array<f32, {}>;\nvar<private> flights: array<Flight, {}>;\n\
          var<private> base: array<f32, {}>;\n",
         m.nq.max(1), nonzero.max(1), geoms.len().max(1), geoms.len().max(1), touches.len().max(1), if bouncy(m) { nv.max(1) } else { 1 }, (m.spins.len() + links.len()).max(1),
@@ -639,7 +639,7 @@ impl Writer<'_> {
             }
         }
         if self.coasts() {
-            s.push_str("    let own = select(1.0, 0.0, coasting); energy = 0.0; work = 0.0; credit = 0.0;\n");
+            s.push_str("    let own = select(1.0, 0.0, coasting); energy = 0.0; work = 0.0; credit = 0.0; unspent = 0.0;\n");
         }
         self.kinematics(s, true);
         for (i, g) in geoms.iter().enumerate() {
@@ -770,6 +770,9 @@ impl Writer<'_> {
             if coasts && self.extras.coast {
                 // What the motion by itself changes is no change of the energy.
                 writeln!(s, "    if coasting {{ let own{k} = {}; credit += own{k} * (own{k} - 2.0 * w[{k}]); }}", seen("gone")).unwrap();
+                if !m.spinning[m.dof_body[k]] {
+                    writeln!(s, "    if coasting {{ let still{k} = {} - w[{k}]; unspent += still{k} * still{k}; }}", seen("gone")).unwrap();
+                }
             }
         }
         if self.coasts() {
@@ -1157,6 +1160,8 @@ impl Writer<'_> {
                 }
             }
             if self.extras.coast {
+                // Less than nothing left: then no more than without impulses.
+                s.push_str("    if struck <= 0.0 { struck = unspent; }\n");
                 s.push_str("}\nfn ease() {\n    own_motion();\n    if !(energy > struck) { return; }\n    let less = sqrt(max(struck, 0.0) / energy);\n");
                 own.iter().for_each(|d| writeln!(s, "    v[{d}] *= less;").unwrap());
             }

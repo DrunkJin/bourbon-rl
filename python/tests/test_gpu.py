@@ -729,3 +729,22 @@ def test_fast_bodies_do_not_sink_into_hills(shape, device):
         q = s.read("q")
         low = np.maximum(low, ground(q) - q[:, 2])
     assert (low > .02).mean() < .01  # The centre: 2 cm allow for the flat triangles.
+
+
+def test_a_struck_arm_with_a_long_slide_stays_finite():
+    """What the motion by itself changes can be most of the energy of such an arm: then its limit was left out."""
+    w = bb.World(dt=.01)
+    a = w.body("a", at=(0, 0, .8), free=True)
+    a.capsule((0, 0, -.1), (0, 0, .1), radius=.02, mass=.43, bounce=1)
+    b = a.body("b", at=(0, -.1, -.07)).hinge("h", "x")
+    b.capsule((0, 0, -.15), (0, 0, .15), radius=.02, mass=.28, bounce=.5)
+    c = b.body("c", at=(.15, -.07, 0)).hinge("k", "z")
+    c.sphere(.06, mass=.05)
+    c.body("d", at=(.02, .11, -.17)).slide("l", "y").box((.3, .3, .01), mass=.35)
+    n = 512
+    for device in ("cpu", "gpu"):
+        s = bb.Sim(w, n, device=device)
+        v = np.random.default_rng(1).normal(0, 30, (n, s.nv))
+        s.write(np.ones(n, bool), np.tile(s.q0, (n, 1)), v)
+        s.step(substeps=90)
+        assert np.isfinite(s.read("v")).all() and np.abs(s.read("v")).max() < 5000, device
