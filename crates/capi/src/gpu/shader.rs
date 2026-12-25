@@ -672,6 +672,20 @@ impl Writer<'_> {
             }
             writeln!(s, "        default: {{ {end} }}\n    }}\n}}").unwrap();
         };
+        // Rows of one side of a contact: J L^-1 D^-1/2 over the chain of the body. Without loops: numbers at a running
+        // index in the memory of a thread are slow.
+        cases("fn side_rows(at: u32, body: u32, p: vec3f, dirs: mat3x3f, sign: f32) -> u32", &|c| {
+            let mut out = String::from("let r = p - org[body];");
+            for (i, d) in c.iter().enumerate().rev() {
+                write!(out, "\n            let x{i} = (sl[{d}] + cross(sa[{d}], r)) * dirs * sign").unwrap();
+                for (k, e) in c.iter().enumerate().skip(i + 1) {
+                    write!(out, " - low[{}] * x{k}", self.rows[*e] + i).unwrap();
+                }
+                write!(out, "; y[at + {i}u] = x{i} * dinv[{d}];").unwrap();
+            }
+            write!(out, "\n            return {}u;", c.len()).unwrap();
+            out
+        }, "return 0u;");
         cases("fn speed_of(body: u32, r: array<vec3f, DEPTH>) -> vec3f", &|c| {
             let sum: Vec<String> = c.iter().enumerate().map(|(k, d)| format!("r[{k}] * w[{d}]")).collect();
             format!("return {};", sum.join(" + "))

@@ -392,24 +392,6 @@ fn apart(gap: f32) -> f32 {
     if gap >= 0.0 { return -gap / DT; }
     return min(ERP * max(-gap - SLOP, 0.0) / DT, MAX_PUSH);
 }
-/// Rows of one side of a contact: J, then J L^-1 D^-1/2, over the chain of `body`.
-fn side_rows(at: u32, body: u32, p: vec3f, dirs: mat3x3f, sign: f32) -> u32 {
-    let len = ti[CHAIN + 2u * body + 1u];
-    let first = ti[CHAIN + 2u * body];
-    let r = p - org[body];
-    for (var k = 0u; k < len; k++) {
-        let d = ti[first + k];
-        y[at + k] = (sl[d] + cross(sa[d], r)) * dirs * sign;
-    }
-    for (var k = len; k > 0u; k--) {
-        let d = ti[first + k - 1u];
-        let x = y[at + k - 1u];
-        let row = ti[LROW + d];
-        for (var i = 0u; i + 1u < k; i++) { y[at + i] -= low[row + i] * x; }
-        y[at + k - 1u] = x * dinv[d];
-    }
-    return len;
-}
 fn velocity(c: u32) -> vec3f {
     let side = sides_of(c); let at = c * WIDTH;
     var s = speed_of(side.x, rows_at(at));
