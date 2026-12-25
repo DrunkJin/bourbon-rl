@@ -406,3 +406,18 @@ def test_heavy_bodies_on_light_ones_gain_no_energy():
         # As much as lifts all bodies by 2 mm.
         assert last is None or (energy - last).max() < mass.sum() * 9.81 * 0.002
         last = energy
+
+
+def test_a_pair_of_still_shapes_changes_nothing():
+    w = bb.load_mjcf("""<mujoco><worldbody>
+        <body name="wall"><geom name="a" type="box" size=".5 .5 .5" pos="3 0 .5"/></body>
+        <body name="shelf"><geom name="b" type="box" size=".5 .5 .5" pos="3.4 0 .5"/></body>
+        <body name="cart" pos="0 0 1"><joint name="x" type="slide" axis="1 0 0"/><joint name="z" type="slide" axis="0 0 1"/>
+          <geom name="c" type="sphere" size=".1" mass="1"/></body>
+        </worldbody><contact><pair geom1="a" geom2="b"/><pair geom1="a" geom2="c"/></contact></mujoco>""", ground=False)
+    for s in both(w):
+        s.write(np.ones(COPIES, bool), s.read("q"), np.tile([1.0, 0.0], (COPIES, 1)))
+        s.step(substeps=100)
+        t = 100 * w.dt
+        assert np.abs(s.read("q")[:, 0] - t).max() < 1e-4
+        assert np.abs(s.read("v")[:, 1] + 9.81 * t).max() < 1e-3

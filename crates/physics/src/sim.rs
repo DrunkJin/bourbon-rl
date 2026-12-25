@@ -38,7 +38,7 @@ const SWEEPS: usize = 3;
 /// Where bodies do not rest on whole faces, Newton steps come after so many sweeps, if a contact speed still changes by
 /// this many tolerances.
 const LATE: usize = 48;
-const FAR: f64 = 1e4;
+const FAR: f64 = 3e3;
 /// Most constraints for which it pays to work out how each acts on all others.
 const MOST_INFLUENCE: usize = 48;
 /// How hard contacts push back in Newton steps, relative to what stops one body.

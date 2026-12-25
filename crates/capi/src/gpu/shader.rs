@@ -121,6 +121,10 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         ints.push(nonzero as u32);
         nonzero += depth(d);
     }
+    // `sides` in the shader packs these numbers.
+    if nb > 4096 || chains.iter().any(|c| c.len() > 255) {
+        return Err("at most 4,096 bodies, with 255 coordinates between a body and the world".into());
+    }
     let mut geoms: Vec<usize> = m.pairs.iter().flat_map(|p| [p.0, p.1]).collect();
     geoms.sort_unstable();
     geoms.dedup();

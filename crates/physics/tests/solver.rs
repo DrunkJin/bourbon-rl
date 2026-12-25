@@ -210,24 +210,26 @@ fn heavy_bodies_on_light_ones_gain_no_energy() {
 /// A heavy sphere on a tower of light ones, which touch at one point each: sweeps alone left it falling almost freely.
 #[test]
 fn a_heavy_sphere_on_a_tower_of_light_ones_stays() {
-    let mut m = Model::new();
-    m.dt = 0.002;
-    m.geom(WORLD, Geom::new(Shape::Plane, 0.0));
-    let (n, r) = (17, 0.1);
-    for i in 0..n {
-        let b = m.body(WORLD, V3::ZERO);
-        m.joint(b, Joint::free());
-        m.geom(b, Geom::new(Shape::Sphere { r }, if i + 1 == n { 1000.0 } else { 1.0 }));
-    }
-    let mut s = Sim::new(Arc::new(m.finalize()));
-    for i in 0..n {
-        s.set_free_pose(i, Pose { p: v3(0.0, 0.0, r * (2 * i + 1) as f64), q: Quat::IDENTITY });
-    }
-    s.forward();
-    for step in 0..50 {
-        s.step();
-        let fastest = s.v.iter().fold(0.0f64, |a, v| a.max(v.abs()));
-        assert!(fastest < 1e-3, "{fastest} m/s in step {step}");
+    let r = 0.1;
+    for n in [17, 25] {
+        let mut m = Model::new();
+        m.dt = 0.002;
+        m.geom(WORLD, Geom::new(Shape::Plane, 0.0));
+        for i in 0..n {
+            let b = m.body(WORLD, V3::ZERO);
+            m.joint(b, Joint::free());
+            m.geom(b, Geom::new(Shape::Sphere { r }, if i + 1 == n { 1000.0 } else { 1.0 }));
+        }
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        for i in 0..n {
+            s.set_free_pose(i, Pose { p: v3(0.0, 0.0, r * (2 * i + 1) as f64), q: Quat::IDENTITY });
+        }
+        s.forward();
+        for step in 0..50 {
+            s.step();
+            let fastest = s.v.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+            assert!(fastest < 1e-3, "{fastest} m/s in step {step} of {n}");
+        }
     }
 }
 
