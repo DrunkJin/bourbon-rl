@@ -405,8 +405,11 @@ fn push(c: u32, d: vec3f) {
 }
 /// Contacts between bodies that no joints connect.
 var<private> stacked: u32;
+/// Does any contact have to bounce?
+var<private> bounced: bool;
 fn build_rows() {
     pushed = false;
+    bounced = false;
     stacked = 0u;
     for (var c = 0u; c < nc; c++) {
         let pair = PAIRS + 8u * cpair[c];
@@ -443,6 +446,7 @@ fn build_rows() {
         pushed |= open > 0.0;
         let bounce = tf[PAIRF + 2u * cpair[c] + 1u];
         if bounce > 0.0 && cgap[c] + speed * DT < 0.0 && speed < -BOUNCE_SPEED {
+            bounced = true;
             want[c].x = max(want[c].x, -bounce * speed - drift.x);
         }
         approach[c] = -speed;
@@ -452,11 +456,28 @@ fn build_rows() {
 /// of the trees that hang together with it.
 var<private> parts: array<vec2f, NTREE>;
 var<private> tied: array<u32, NTREE>;
+/// For groups that bounce: do they gain energy, and how much more they may have without bounces (twice).
+var<private> gains: array<bool, NTREE>;
+var<private> room: array<f32, NTREE>;
 fn tree_of(body: u32) -> u32 { return ti[TREE + ti[ti[CHAIN + 2u * body]]]; }
 fn first_tied(tree: u32) -> u32 {
     var t = tree;
     while tied[t] != t { t = tied[t]; }
     return t;
+}
+/// The bodies of a contact hang together.
+fn tie(c: u32) {
+    let side = sides_of(c);
+    if TWO_SIDED && side.y != 0u {
+        let one = first_tied(tree_of(side.x)); let other = first_tied(tree_of(side.y));
+        tied[max(one, other)] = min(one, other);
+    }
+}
+fn sum_groups() {
+    for (var t = 0u; t < NTREE; t++) {
+        tied[t] = first_tied(t);
+        if tied[t] != t { parts[tied[t]] += parts[t]; }
+    }
 }
 /// Unfinished impulses may do more work than there is to do: then take the part of them that is best. As `weaken` on the CPU.
 fn weaken() {
@@ -465,25 +486,18 @@ fn weaken() {
     work_limits();
     for (var c = 0u; c < nc; c++) {
         if lam[c].x == 0.0 { continue; }
-        let side = sides_of(c);
-        let t = tree_of(side.x);
+        let t = tree_of(sides_of(c).x);
         parts[t].x -= dot(lam[c], want[c].xyz);
-        if TWO_SIDED && side.y != 0u {
-            let one = first_tied(t); let other = first_tied(tree_of(side.y));
-            tied[max(one, other)] = min(one, other);
-        }
+        tie(c);
     }
-    for (var t = 0u; t < NTREE; t++) {
-        tied[t] = first_tied(t);
-        if tied[t] != t { parts[tied[t]] += parts[t]; }
-    }
+    sum_groups();
     var weak = false;
     for (var t = 0u; t < NTREE; t++) {
         if tied[t] != t { parts[t] = parts[tied[t]]; continue; }
         let square = parts[t].y; let linear = parts[t].x;
-        let gains = 0.5 * square + linear > 0.0;
-        weak |= gains;
-        parts[t].x = select(1.0, clamp(-linear / square, 0.0, 1.0), gains);
+        let gained = 0.5 * square + linear > 0.0;
+        weak |= gained;
+        parts[t].x = select(1.0, clamp(-linear / square, 0.0, 1.0), gained);
     }
     if !weak { return; }
     shrink();
@@ -497,6 +511,15 @@ fn solve_contacts() {
     }
     let limits = find_limits();
     if nc == 0u && !limits { return; }
+    for (var again = false; ; again = true) {
+        if !iterate(limits) { weaken(); }
+        if !BOUNCY || !bounced { return; }
+        if again { blend(); return; }
+        if !gains_energy() { return; }
+    }
+}
+/// Returns whether the contacts are solved.
+fn iterate(limits: bool) -> bool {
     start_search();
     var last = 1e30;
     // Nonlinear conjugate gradient step between the sweeps. Each contact takes its part of it when the next
@@ -558,7 +581,7 @@ fn solve_contacts() {
             }
         }
         iterations += 1u;
-        if change <= TOLERANCE { return; }
+        if change <= TOLERANCE { return true; }
         if it + 1u == most { break; }
         beta = energy / last;
         last = energy;
@@ -567,7 +590,61 @@ fn solve_contacts() {
         jump_limits(beta, keep);
         leap(beta, keep);
     }
-    weaken();
+    return false;
+}
+
+/// Work that moving bases do on the bodies, twice, taken from the first part of each tree.
+fn base_work() {
+    for (var c = 0u; c < nc; c++) {
+        let pair = PAIRS + 8u * cpair[c];
+        let n = cn[c]; let t1 = tangent(n);
+        let drift = base_drift(ti[pair + 2u], ti[pair + 3u], cp[c]) * mat3x3f(n, t1, cross(n, t1));
+        parts[tree_of(sides_of(c).x)].x += 2.0 * dot(lam[c], drift);
+    }
+}
+/// Bodies that bounce in several places at once, each as fast as it should, may gain energy. Then prepare to solve
+/// them once more without bounces, for `blend`. As `tame_bounces` on the CPU.
+fn gains_energy() -> bool {
+    for (var t = 0u; t < NTREE; t++) { parts[t] = vec2f(); tied[t] = t; }
+    more_energy();
+    base_work();
+    for (var c = 0u; c < nc; c++) { tie(c); }
+    sum_groups();
+    var any_gains = false;
+    for (var t = 0u; t < NTREE; t++) {
+        if tied[t] != t { continue; }
+        gains[t] = parts[t].x > 1e-5 * parts[t].y;
+        any_gains |= gains[t];
+    }
+    if !any_gains { return false; }
+    keep_bounced();
+    for (var c = 0u; c < nc; c++) {
+        old_lam[c] = lam[c];
+        let pair = PAIRS + 8u * cpair[c];
+        want[c].x = goal(cgap[c]) - dot(base_drift(ti[pair + 2u], ti[pair + 3u], cp[c]), cn[c]);
+    }
+    return true;
+}
+/// `w` holds the velocities without bounces, and `aside` those with them: go as far towards them as the energy allows.
+fn blend() {
+    for (var t = 0u; t < NTREE; t++) { parts[t] = vec2f(); tied[t] = t; }
+    more_energy();
+    base_work();
+    for (var c = 0u; c < nc; c++) { tie(c); }  // `weaken` leaves out contacts without impulses.
+    sum_groups();
+    for (var t = 0u; t < NTREE; t++) { room[t] = max(-parts[t].x, 0.0); parts[t] = vec2f(); }
+    to_bounced();
+    sum_groups();
+    for (var t = 0u; t < NTREE; t++) {
+        if tied[t] != t { parts[t] = parts[tied[t]]; continue; }
+        let across = parts[t].x; let square = parts[t].y;
+        // The root without the difference of two large numbers.
+        let root = sqrt(across * across + square * room[t]);
+        let share = select((root - across) / square, room[t] / (root + across), across > 0.0);
+        parts[t].x = select(1.0, select(0.0, clamp(share, 0.0, 1.0), square > 0.0 && share >= 0.0), gains[t]);
+    }
+    mix_bounced();
+    for (var c = 0u; c < nc; c++) { lam[c] += parts[tree_of(sides_of(c).x)].x * (old_lam[c] - lam[c]); }
 }
 
 /// Find how bodies that sank into each other move apart: the smallest motion that opens each contact and

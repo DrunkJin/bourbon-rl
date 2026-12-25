@@ -443,3 +443,44 @@ def test_crowded_copies_get_as_much_room_as_the_chip_has():
             return
         q = sim.read("q")
     assert np.isfinite(q).all() and (q[:, 2::7] > 0).all() and (np.abs(q[:, 0::7]) < d).all()
+
+
+def spring_heap(shape, copies=64, push=0.0):
+    """Springy bodies without weight in a closed box, thrown about. Returns the energy of motion after each step."""
+    o = dict(friction=.3, bounce=1.0)
+    w = bb.World(dt=.004, gravity=(0, 0, 0), ground=False)
+    for i in range(3):
+        for side in (-1, 1):
+            at, size = np.zeros(3), np.full(3, 2.0)
+            at[i], size[i] = side * .6, .2
+            w.body(f"wall{i}{side}", at=at).box(size, **o)
+    size = np.array({"ball": (.14,) * 3, "cube": (.14,) * 3, "plate": (.24, .16, .06)}[shape])
+    for i in range(8):
+        b = w.body(f"b{i}", at=((i % 2 - .5) * .4, (i // 2 % 2 - .5) * .4, (i // 4 - .5) * .4), free=True)
+        b.sphere(size[0] / 2, mass=1 + i % 3, **o) if shape == "ball" else b.box(size, mass=1 + i % 3, **o)
+    m = 1.0 + np.arange(8) % 3
+    inertia = np.full(3, .4 * .07 ** 2) if shape == "ball" else (size @ size - size ** 2) / 12
+    energies = []
+    for device in ("cpu", "gpu"):
+        sim = bb.Sim(w, copies, device=device)
+        sim.write(np.ones(copies, bool), np.tile(sim.q0, (copies, 1)), np.random.default_rng(3).normal(0, 2, (copies, sim.nv)))
+        seen = []
+        for _ in range(300):
+            q, v = (sim.read(k).reshape(copies, 8, -1) for k in "qv")
+            u, r = v[..., 3:], q[..., 4:]  # Turn the angular velocity into the axes of the body.
+            t = 2 * np.cross(-r, u)
+            u = u + q[..., 3:4] * t + np.cross(-r, t)
+            seen.append((m * ((v[..., :3] ** 2).sum(-1) + (inertia * u ** 2).sum(-1))).sum(1) / 2)
+            sim.step()
+        energies.append(np.array(seen))
+    return energies
+
+
+@pytest.mark.parametrize("shape", ["ball", "cube", "plate"])
+def test_springy_heaps_gain_no_energy(shape):
+    cpu, gpu = spring_heap(shape)
+    for e, most in (cpu, 1e-9), (gpu, 2e-5):
+        gain = (np.diff(e, axis=0) / e[:-1]).max()
+        assert gain < most, gain
+    # They are not simply damped: about as much is left as on the processor.
+    assert abs(np.median(gpu[-1] / cpu[-1]) - 1) < .2, np.median(gpu[-1] / cpu[-1])

@@ -251,7 +251,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     ].into_iter().enumerate() {
         writeln!(s, "@group(0) @binding({i}) var<{space}> {name}: {of};").unwrap();
     }
-    writeln!(s, "const TWO_SIDED = {two};").unwrap();
+    writeln!(s, "const TWO_SIDED = {two};\nconst BOUNCY = {};", bouncy(m)).unwrap();
     let g = m.gravity.norm();
     for (name, x) in [
         ("DT", m.dt), ("ERP", 0.2), ("SLOP", 5e-4), ("MAX_PUSH", 1.0), ("BOUNCE_SPEED", 0.2), ("MARGIN", 0.01),
@@ -280,9 +280,9 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
          var<private> org: array<vec3f, {nb}>;\n\
          var<private> gp: array<vec3f, {}>;\nvar<private> gq: array<vec4f, {}>;\n\
          var<private> touch: array<vec4f, {}>;\n\
-         var<private> aside: array<f32, NW>;\nvar<private> flights: array<Flight, {}>;\n\
+         var<private> aside: array<f32, NW>;\nvar<private> shift: array<f32, {}>;\nvar<private> flights: array<Flight, {}>;\n\
          var<private> base: array<f32, {}>;\n",
-        m.nq.max(1), nonzero.max(1), geoms.len().max(1), geoms.len().max(1), touches.len().max(1), m.spins.len().max(1),
+        m.nq.max(1), nonzero.max(1), geoms.len().max(1), geoms.len().max(1), touches.len().max(1), if bouncy(m) { nv.max(1) } else { 1 }, m.spins.len().max(1),
         (13 * still.len()).max(1),
     ).unwrap();
     s.push_str(include_str!("step.wgsl"));
@@ -346,6 +346,11 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     ints.push(0);
     floats.push(0.0);
     Ok(Shader { source: s, ints, floats, state, outputs, inputs, contacts: most, possible: possible.max(1), touches, still })
+}
+
+/// Can anything bounce?
+fn bouncy(m: &Model) -> bool {
+    m.geoms.iter().any(|g| g.bounce > 0.0)
 }
 
 /// For each degree of freedom, the number of its tree: those of bodies that joints connect.
@@ -641,7 +646,13 @@ impl Writer<'_> {
             writeln!(s, "    fly({n}u, {a}u, {d}u, {}, {}, {});", quat(spin.axes), v3s(spin.rates), v3s(spin.com)).unwrap();
             for k in d..d + 6 {
                 let sum: String = (d..k).rev().map(|i| format!(" + e{k}_{i} * v[{i}]")).collect();
+                if bouncy(self.m) {
+                    writeln!(s, "    shift[{k}] = w[{k}];").unwrap();
+                }
                 writeln!(s, "    w[{k}] = (v[{k}]{sum}) * m{k}_{k} * di{k};").unwrap();
+                if bouncy(self.m) {
+                    writeln!(s, "    shift[{k}] -= w[{k}];").unwrap();
+                }
             }
         }
         if self.extras.bases {
@@ -791,6 +802,16 @@ impl Writer<'_> {
         each("shrink()", &|i| format!(
             "if parts[{0}].x != 1.0 {{ w[{i}] = true_w[{i}] + parts[{0}].x * (w[{i}] - true_w[{i}]); }}", trees[i]
         ));
+        // For bounces. The energy is that before the bodies turn by themselves, `shift` from what contacts see.
+        let spins = bouncy(self.m) && !self.m.spins.is_empty();
+        let shift = |i: usize| if spins { format!(" + 2.0 * shift[{i}]") } else { String::new() };
+        let half = |i: usize| if spins { format!(" + shift[{i}]") } else { String::new() };
+        each("more_energy()", &|i| format!(
+            "let f{i} = true_w[{i}]{1}; parts[{0}] += vec2f((w[{i}] - true_w[{i}]) * (w[{i}] + true_w[{i}]{2}), f{i} * f{i});", trees[i], half(i), shift(i)
+        ));
+        each("keep_bounced()", &|i| format!("aside[{i}] = w[{i}];"));
+        each("to_bounced()", &|i| format!("let b{i} = aside[{i}] - w[{i}]; parts[{}] += vec2f(w[{i}]{}, b{i}) * b{i};", trees[i], half(i)));
+        each("mix_bounced()", &|i| format!("w[{i}] += parts[{}].x * (aside[{i}] - w[{i}]);", trees[i]));
         each("set_aside()", &|i| format!("true_w[{i}] = w[{i}]; w[{i}] = 0.0;"));
         each("leap(beta: f32, keep: f32)", &|i| format!(
             "let j{i} = beta * search_w[{i}]; search_w[{i}] = keep * (j{i} + w[{i}] - start_w[{i}]); w[{i}] += j{i}; start_w[{i}] = w[{i}];"

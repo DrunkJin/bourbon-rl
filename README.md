@@ -298,8 +298,7 @@ Seconds per training iteration of [hound.py](examples/hound.py) on the M1 (128 x
   slow next to it, like the one with the T4, where only physics was timed. `bb.train(bb.make(Walk, 1024), device="gpu")` keeps the physics on the CPU.
 - Your task code (`observe`, `reward`, ...) stays on the CPU.
 - Numbers have single precision, and hard impacts are solved with fewer passes than on the CPU.
-  Fast boxes and meshes can still pass through thin things there, and bounces in several places at once
-  can gain energy. The CPU checks for both.
+  Fast boxes and meshes can still pass through thin things there. The CPU checks for that.
   A step takes 10 passes by default, and up to 40 where bodies lie on each other. Towers of eight boxes stand;
   for higher ones raise `solver_iterations`. On an M1, a dozen boxes in one heap fit; with 16 or more in it, a copy may need
   more memory than the chip allows, and an error says so. Direct3D 12 allows less: a dozen boxes may be too many there.
