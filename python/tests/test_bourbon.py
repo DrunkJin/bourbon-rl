@@ -421,6 +421,40 @@ def test_roles_have_their_own_sizes_and_rows():
         env.step({"right": np.zeros((3, 1))})
 
 
+def test_a_resumed_run_keeps_its_log_and_a_wrong_network_is_explained(tmp_path):
+    def rows(name="log.csv"):
+        return [line.split(",")[0] for line in (tmp_path / name).read_text().splitlines()]
+
+    w = bb.World()
+    w.body("cart", at=(0, 0, 1)).slide("x", axis="x").box((.4, .2, .2), mass=1)
+    w.motor("x", force=5)
+
+    class Slide:
+        seconds = 1
+
+        def observe(self, s):
+            return [s.q, s.v]
+
+        def reward(self, s):
+            return -np.abs(s.angle("x"))
+
+    class Measured(Slide):
+        def metrics(self, s):
+            return {"far": np.abs(s.angle("x"))}
+
+    plain, measured = bb.task(w)(Slide), bb.task(w)(Measured)
+    o = dict(num_envs=16, horizon=8, verbose=False)
+    run = bb.train(plain, 2, dir=tmp_path, **o)
+    bb.train(plain, 1, dir=tmp_path, resume=run, **o)
+    assert rows() == ["iteration", "1.0", "2.0", "3.0"]
+    bb.train(measured, 1, dir=tmp_path, resume=run, **o)  # Has one column more.
+    assert rows() == ["iteration", "4.0"] and len(rows("log-1.csv")) == 4
+    with pytest.raises(bb.Error, match=r"hidden=\(64, 64\), not \(32,\)"):
+        bb.train(plain, 1, dir=tmp_path / "b", resume=run, hidden=(32,), **o)
+    with pytest.raises(bb.Error, match="takes 2 observations and gives 1 outputs, but this task has 5 and 1"):
+        bb.train("cartpole", 1, dir=tmp_path / "c", resume=run, verbose=False)
+
+
 def test_roles_train_separately_save_and_resume(tmp_path):
     cls = pull()
     assert all(level == "note" for level, _ in bb.check(cls, seconds=1, verbose=False))

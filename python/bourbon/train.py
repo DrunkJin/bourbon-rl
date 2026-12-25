@@ -395,9 +395,9 @@ def _train_env(task, iterations, num_envs, dir, resume, live, record, record_eve
                 target=_save_clip, args=(r, path / "clips", iteration, record, keep))
             saving.start()
 
-    log = open(path / "log.csv", "w", newline="", encoding="utf-8")
+    log = _Log(path / "log.csv", resume)
     try:
-        obs, writer, saved = env.reset(), None, time.monotonic()
+        obs, saved = env.reset(), time.monotonic()
         pace = _Pace(iterations, minutes)
         for k in range(iterations):
             ended = {}
@@ -415,10 +415,7 @@ def _train_env(task, iterations, num_envs, dir, resume, live, record, record_eve
             s = _merge({role: l.update(split(env, obs)[role]) for role, l in learners.items()})
             s.update({k: float(np.mean(x)) if x else float("nan") for k, x in ended.items()})
             history.append(s)
-            if writer is None:
-                writer = csv.DictWriter(log, s.keys())
-                writer.writeheader()
-            writer.writerow(s)
+            log.write(s)
             (last, say), i = pace.step(), int(s["iteration"])
             if verbose and say:
                 _line(s, env.roles)
@@ -445,6 +442,38 @@ def _train_env(task, iterations, num_envs, dir, resume, live, record, record_eve
     if verbose:
         print(f"{'stopped, ' if stopped else ''}saved to {path}")
     return Run(task, path, history, stopped)
+
+
+class _Log:
+    """One line of statistics per iteration. A resumed run in the same folder goes on in the same file."""
+
+    def __init__(self, path, resume):
+        self._path, self._resume, self._file = path, resume, None
+
+    def write(self, s):
+        if self._file is None:
+            goes_on = False
+            if self._resume and self._path.exists():
+                with open(self._path, newline="", encoding="utf-8") as f:
+                    goes_on = next(csv.reader(f), None) == list(s)
+                if not goes_on:  # Other metrics than before: keep the old file beside the new one.
+                    k = 1
+                    while (old := self._path.with_name(f"log-{k}.csv")).exists():
+                        k += 1
+                    self._path.rename(old)
+            self._file = open(self._path, "a" if goes_on else "w", newline="", encoding="utf-8")
+            self._rows = csv.DictWriter(self._file, s.keys())
+            if not goes_on:
+                self._rows.writeheader()
+        self._rows.writerow(s)
+
+    def flush(self):
+        if self._file:
+            self._file.flush()
+
+    def close(self):
+        if self._file:
+            self._file.close()
 
 
 def _finished(env, term, trunc):

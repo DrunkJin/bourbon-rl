@@ -317,7 +317,7 @@ pub fn load(path: &Path) -> io::Result<(Policy, Option<TrainingState>)> {
     let mut r = Reader(&bytes);
     let magic = r.bytes::<8>()?;
     if &magic != MAGIC && &magic != CHOICE_MAGIC {
-        return Err(bad("not an bourbon policy file"));
+        return Err(bad("not a bourbon policy file"));
     }
     let layers = r.u32()? as usize;
     if !(2..=16).contains(&layers) {
