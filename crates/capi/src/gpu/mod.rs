@@ -64,8 +64,13 @@ fn start(engine: Engine, m: &Model, n: usize, extras: Extras, contacts: Option<u
 
 impl GpuBatch {
     pub fn new(engine: Engine, model: Arc<Model>, n: usize) -> Result<GpuBatch, String> {
-        let extras = Extras::default();
-        let (shader, kernels) = start(engine, &model, n, extras, None)?;
+        let mut extras = Extras::default();
+        let first = start(engine, &model, n, extras, None);
+        // Many bodies may need more memory than a thread has.
+        let (shader, kernels) = first.or_else(|e| {
+            extras.roomy = true;
+            start(engine, &model, n, extras, None).map_err(|_| e)
+        })?;
         let mut batch = GpuBatch {
             wrench: vec![0.0; n * 6 * model.bodies.len()],
             velocity: vec![0.0; n * 6 * shader.still.len()],
@@ -83,8 +88,10 @@ impl GpuBatch {
     fn make_room(&mut self) -> Result<(), String> {
         let (now, possible) = (self.shader.contacts, self.shader.possible);
         let mut why = String::new();
-        for more in [now, now / 2, now / 4, now / 8] {
-            match self.rebuild(self.extras, (now + more.max(1)).min(possible)) {
+        // The memory of a thread is small, and that of a buffer is not. But not every chip allows large buffers.
+        let roomy = Extras { roomy: true, ..self.extras };
+        for (extras, more) in [(self.extras, now), (roomy, now), (roomy, now / 2), (roomy, now / 4), (self.extras, now / 4), (roomy, now / 8), (self.extras, now / 8)] {
+            match self.rebuild(extras, (now + more.max(1)).min(possible)) {
                 Ok(()) => return Ok(()),
                 Err(e) => why = e,
             }

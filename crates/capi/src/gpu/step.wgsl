@@ -121,17 +121,11 @@ fn unit_or(v: vec3f, other: vec3f) -> vec3f {
     return other;
 }
 
-// ---- Contacts found in this step, and what is remembered of the last one.
+// ---- Contacts found in this step, and what is remembered of the last one. shader.rs writes the functions that read and
+// write what is seldom needed of a contact, like `cp_of` and `set_cp`: see PARTS there.
 var<private> nc: u32;
-var<private> cpair: array<u32, MAXC>;
-var<private> ckey: array<u32, MAXC>;
-var<private> cp: array<vec3f, MAXC>;
-var<private> cn: array<vec3f, MAXC>;
-var<private> cgap: array<f32, MAXC>;
 var<private> lam: array<vec3f, MAXC>;
 var<private> old_n: u32;
-var<private> old_key: array<u32, MAXC>;
-var<private> old_lam: array<vec3f, MAXC>;
 var<private> old_at: u32;
 var<private> now_pair: u32;
 var<private> now_flip: f32;
@@ -140,11 +134,11 @@ var<private> lost: u32;
 fn hit(p: vec3f, n: vec3f, gap: f32, feature: u32) {
     if !(gap < MARGIN) { return; }
     if nc >= MAXC { lost += 1u; return; }
-    cpair[nc] = now_pair;
-    ckey[nc] = (now_pair << 20u) | (feature & 0xfffffu);
-    cp[nc] = p;
-    cn[nc] = n * now_flip;
-    cgap[nc] = gap;
+    set_cpair(nc, now_pair);
+    set_ckey(nc, (now_pair << 20u) | (feature & 0xfffffu));
+    set_cp(nc, p);
+    set_cn(nc, n * now_flip);
+    set_cgap(nc, gap);
     lam[nc] = vec3f();
     nc += 1u;
 }
@@ -152,8 +146,8 @@ fn hit(p: vec3f, n: vec3f, gap: f32, feature: u32) {
 /// hit(), which is copied into every collision routine: the compiler of DirectX fails on that.
 fn recall(head: u32) {
     for (var c = head; c < nc; c++) {
-        for (var i = old_at; i < old_n && (old_key[i] >> 20u) == now_pair; i++) {
-            if old_key[i] == ckey[c] { lam[c] = old_lam[i]; break; }
+        for (var i = old_at; i < old_n && (old_key_of(i) >> 20u) == now_pair; i++) {
+            if old_key_of(i) == ckey_of(c) { lam[c] = old_lam_of(i); break; }
         }
     }
 }
@@ -362,24 +356,16 @@ fn box_box(pa: vec3f, qa: vec4f, ha: vec3f, pb: vec3f, qb: vec4f, hb: vec3f) {
 
 // ---- Constraint solver. With M = L' D L, it works on w = sqrt(D) L v, where M is the identity.
 // Then one matrix Y = J L^-1 D^-1/2 both reads velocities and applies impulses, and it is only as
-// wide as the chain of joints behind the contact.
-var<private> y: array<vec3f, YSIZE>;
+// wide as the chain of joints behind the contact. `y_of` reads it, and `set_y` writes it.
 /// Bodies of each contact that move, and where the rows of the second one start.
 var<private> sides: array<u32, MAXC>;
 fn sides_of(c: u32) -> vec3u { return (vec3u(sides[c]) >> vec3u(0u, 12u, 24u)) & vec3u(4095u, 4095u, 255u); }
-/// Wanted velocity, then the inverse of what the contact feels of its own impulse along the normal.
-var<private> want: array<vec4f, MAXC>;
-/// That inverse for both tangents, and what they feel of the normal impulse.
-var<private> across: array<vec4f, MAXC>;
-var<private> approach: array<f32, MAXC>;
 /// Last change of the impulse. Then the search direction, and the friction.
 var<private> change_of: array<vec3f, MAXC>;
-var<private> search: array<vec4f, MAXC>;
 var<private> search_w: array<f32, NW>;
 var<private> start_w: array<f32, NW>;
 /// Do bodies that sank into each other have to be moved apart? See move_apart().
 var<private> pushed: bool;
-var<private> need: array<f32, MAXC>;
 var<private> true_w: array<f32, NW>;
 
 fn tangent(n: vec3f) -> vec3f {
@@ -415,25 +401,25 @@ fn build_rows() {
     stacked = 0u;
     uneven = 1.0;
     for (var c = 0u; c < nc; c++) {
-        let pair = PAIRS + 8u * cpair[c];
+        let pair = PAIRS + 8u * cpair_of(c);
         let a = ti[pair + 2u]; let b = ti[pair + 3u];
-        let n = cn[c]; let t1 = tangent(n);
+        let n = cn_of(c); let t1 = tangent(n);
         let dirs = mat3x3f(n, t1, cross(n, t1));
         let at = c * WIDTH;
-        let la = side_rows(at, a, cp[c], dirs, -1.0);
-        let lb = side_rows(at + la, b, cp[c], dirs, 1.0);
+        let la = side_rows(at, a, cp_of(c), dirs, -1.0);
+        let lb = side_rows(at + la, b, cp_of(c), dirs, 1.0);
         let both = select(vec3u(a, select(b, 0u, lb == 0u), la), vec3u(b, 0u, 0u), la == 0u);
         sides[c] = both.x | both.y << 12u | both.z << 24u;
         let loose = TWO_SIDED && both.y != 0u && tree_of(both.x) != tree_of(both.y);
         if loose { stacked += 1u; }
         // Joints that carry both sides.
         for (var k = 0u; k < ti[pair + 4u]; k++) {
-            y[at + la + k] += y[at + k];
-            y[at + k] = vec3f();
+            set_y(at + la + k, y_of(at + la + k) + y_of(at + k));
+            set_y(at + k, vec3f());
         }
         var diag = vec3f(); var x = vec2f(); var light = 0.0;
         for (var k = 0u; k < la + lb; k++) {
-            let v = y[at + k];
+            let v = y_of(at + k);
             diag += v * v;
             x += v.yz * v.x;
             if k + 1u == la { light = diag.x; }
@@ -443,22 +429,23 @@ fn build_rows() {
             uneven = max(uneven, max(light, other) / max(min(light, other), 1e-9 * diag.x + 1e-30));
         }
         let inverse = select(vec3f(), 1.0 / diag, diag > vec3f(1e-12));
-        across[c] = vec4f(inverse.yz, x);
+        set_across(c, vec4f(inverse.yz, x));
         lam[c] = select(vec3f(), lam[c], inverse > vec3f());  // No sweep would correct it there.
-        search[c] = vec4f(0.0, 0.0, 0.0, tf[PAIRF + 2u * cpair[c]]);
+        set_search(c, vec4f(0.0, 0.0, 0.0, tf[PAIRF + 2u * cpair_of(c)]));
         change_of[c] = vec3f();
-        let drift = base_drift(a, b, cp[c]) * dirs;
+        let drift = base_drift(a, b, cp_of(c)) * dirs;
         let speed = velocity(c).x + drift.x;
-        want[c] = vec4f(vec3f(goal(cgap[c]), 0.0, 0.0) - drift, inverse.x);
-        let open = apart(cgap[c]);
-        need[c] = open - drift.x;
+        var aim = vec4f(vec3f(goal(cgap_of(c)), 0.0, 0.0) - drift, inverse.x);
+        let open = apart(cgap_of(c));
+        set_need(c, open - drift.x);
         pushed |= open > 0.0;
-        let bounce = tf[PAIRF + 2u * cpair[c] + 1u];
-        if bounce > 0.0 && cgap[c] + speed * DT < 0.0 && speed < -BOUNCE_SPEED {
+        let bounce = tf[PAIRF + 2u * cpair_of(c) + 1u];
+        if bounce > 0.0 && cgap_of(c) + speed * DT < 0.0 && speed < -BOUNCE_SPEED {
             bounced = true;
-            want[c].x = max(want[c].x, -bounce * speed - drift.x);
+            aim.x = max(aim.x, -bounce * speed - drift.x);
         }
-        approach[c] = -speed;
+        set_want(c, aim);
+        set_approach(c, -speed);
     }
 }
 /// For each tree: work and square of what the impulses changed, then in `x` the part of them to take. And the least number
@@ -496,7 +483,7 @@ fn weaken() {
     for (var c = 0u; c < nc; c++) {
         if lam[c].x == 0.0 { continue; }
         let t = tree_of(sides_of(c).x);
-        parts[t].x -= dot(lam[c], want[c].xyz);
+        parts[t].x -= dot(lam[c], want_of(c).xyz);
         tie(c);
     }
     sum_groups();
@@ -544,10 +531,10 @@ fn iterate(limits: bool) -> bool {
         }
         for (var c = 0u; c < nc; c++) {
             let side = sides_of(c); let at = c * WIDTH;
-            let goal_of = want[c]; let more = across[c]; let along = search[c];
+            let goal_of = want_of(c); let more = across_of(c); let along = search_of(c);
             let jump = beta * along.xyz;
             let old = lam[c] + jump;
-            search[c] = vec4f(keep * (jump + change_of[c]), along.w);
+            set_search(c, vec4f(keep * (jump + change_of[c]), along.w));
             let rows = rows_at(at);
             var speed = speed_of(side.x, rows);
             var rows2: array<vec3f, DEPTH>;
@@ -605,9 +592,9 @@ fn iterate(limits: bool) -> bool {
 /// Work that moving bases do on the bodies, twice, taken from the first part of each tree.
 fn base_work() {
     for (var c = 0u; c < nc; c++) {
-        let pair = PAIRS + 8u * cpair[c];
-        let n = cn[c]; let t1 = tangent(n);
-        let drift = base_drift(ti[pair + 2u], ti[pair + 3u], cp[c]) * mat3x3f(n, t1, cross(n, t1));
+        let pair = PAIRS + 8u * cpair_of(c);
+        let n = cn_of(c); let t1 = tangent(n);
+        let drift = base_drift(ti[pair + 2u], ti[pair + 3u], cp_of(c)) * mat3x3f(n, t1, cross(n, t1));
         parts[tree_of(sides_of(c).x)].x += 2.0 * dot(lam[c], drift);
     }
 }
@@ -628,9 +615,10 @@ fn gains_energy() -> bool {
     if !any_gains { return false; }
     keep_bounced();
     for (var c = 0u; c < nc; c++) {
-        old_lam[c] = lam[c];
-        let pair = PAIRS + 8u * cpair[c];
-        want[c].x = goal(cgap[c]) - dot(base_drift(ti[pair + 2u], ti[pair + 3u], cp[c]), cn[c]);
+        set_old_lam(c, lam[c]);
+        let pair = PAIRS + 8u * cpair_of(c);
+        let aim = goal(cgap_of(c)) - dot(base_drift(ti[pair + 2u], ti[pair + 3u], cp_of(c)), cn_of(c));
+        set_want(c, vec4f(aim, want_of(c).yzw));
     }
     return true;
 }
@@ -653,7 +641,7 @@ fn blend() {
         parts[t].x = select(1.0, select(0.0, clamp(share, 0.0, 1.0), square > 0.0 && share >= 0.0), gains[t]);
     }
     mix_bounced();
-    for (var c = 0u; c < nc; c++) { lam[c] += parts[tree_of(sides_of(c).x)].x * (old_lam[c] - lam[c]); }
+    for (var c = 0u; c < nc; c++) { lam[c] += parts[tree_of(sides_of(c).x)].x * (old_lam_of(c) - lam[c]); }
 }
 
 /// Find how bodies that sank into each other move apart: the smallest motion that opens each contact and
@@ -664,8 +652,8 @@ fn move_apart() {
     var largest = need_limits();
     // What `change_of` holds here: the impulse, its last change, and the search direction.
     for (var c = 0u; c < nc; c++) {
-        need[c] -= velocity(c).x;
-        largest = max(largest, need[c]);
+        set_need(c, need_of(c) - velocity(c).x);
+        largest = max(largest, need_of(c));
         change_of[c] = vec3f();
     }
     let tolerance = max(PUSH_ERROR * largest, PUSH_LEAST / DT);
@@ -679,13 +667,13 @@ fn move_apart() {
         var energy = r.x; var change = r.y;
         for (var c = 0u; c < nc; c++) {
             let old = change_of[c].x;
-            let next = max(old + (need[c] - velocity(c).x) * want[c].w, 0.0);
+            let next = max(old + (need_of(c) - velocity(c).x) * want_of(c).w, 0.0);
             let d = next - old;
             change_of[c].x = next; change_of[c].y = d;
             if d != 0.0 {
                 push(c, vec3f(d, 0.0, 0.0));
-                energy += d * d / want[c].w;
-                change = max(change, abs(d / want[c].w));
+                energy += d * d / want_of(c).w;
+                change = max(change, abs(d / want_of(c).w));
             }
         }
         if change <= tolerance || it + 1u == PUSH_ITERATIONS { break; }
@@ -706,14 +694,14 @@ fn move_apart() {
 fn advance() {
     dynamics();
     old_n = nc;
-    for (var c = 0u; c < nc; c++) { old_key[c] = ckey[c]; old_lam[c] = lam[c]; }
+    for (var c = 0u; c < nc; c++) { set_old_key(c, ckey_of(c)); set_old_lam(c, lam[c]); }
     nc = 0u; old_at = 0u;
     for (var i = 0u; i < NPAIRS; i++) {
         let a = ti[PAIRS + 8u * i]; let b = ti[PAIRS + 8u * i + 1u];
         let reach = tf[GEOMS + 4u * a + 3u] + tf[GEOMS + 4u * b + 3u] + MARGIN;
         let d = gp[a] - gp[b];
         if dot(d, d) > reach * reach { continue; }
-        while old_at < old_n && (old_key[old_at] >> 20u) < i { old_at += 1u; }
+        while old_at < old_n && (old_key_of(old_at) >> 20u) < i { old_at += 1u; }
         now_pair = i;
         now_flip = 1.0;
         let head = nc;
@@ -725,10 +713,10 @@ fn advance() {
     if pushed { move_apart(); }
     for (var c = 0u; c < nc; c++) {
         if lam[c].x > 0.0 {
-            let n = cn[c]; let t1 = tangent(n);
-            let k = ti[PAIRS + 8u * cpair[c] + 6u];
+            let n = cn_of(c); let t1 = tangent(n);
+            let k = ti[PAIRS + 8u * cpair_of(c) + 6u];
             let sum = touch[k];
-            touch[k] = vec4f(sum.xyz + mat3x3f(n, t1, cross(n, t1)) * lam[c], max(sum.w, approach[c]));
+            touch[k] = vec4f(sum.xyz + mat3x3f(n, t1, cross(n, t1)) * lam[c], max(sum.w, approach_of(c)));
         }
     }
     finish();

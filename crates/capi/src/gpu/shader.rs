@@ -27,6 +27,23 @@ pub struct Shader {
 pub struct Extras {
     pub wrench: bool,
     pub bases: bool,
+    /// Keep `PARTS` of the contacts in the state: the memory of a thread then has room for more contacts.
+    pub roomy: bool,
+}
+
+/// What the shader keeps of each contact and can keep elsewhere. `want` is the wanted velocity, then the inverse of what
+/// the contact feels of its own impulse along the normal; `across` that inverse for both tangents, and what they feel of
+/// the normal impulse; `search` the search direction, and the friction; `y` the rows of the solver.
+const PARTS: [(&str, &str); 13] = [
+    ("cpair", "u32"), ("ckey", "u32"), ("cp", "vec3f"), ("cn", "vec3f"), ("cgap", "f32"), ("old_key", "u32"), ("old_lam", "vec3f"),
+    ("need", "f32"), ("approach", "f32"), ("want", "vec4f"), ("across", "vec4f"), ("search", "vec4f"), ("y", "vec3f"),
+];
+fn numbers(kind: &str) -> usize {
+    match kind {
+        "vec4f" => 4,
+        "vec3f" => 3,
+        _ => 1,
+    }
 }
 
 fn f(x: f64) -> String {
@@ -228,16 +245,19 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     let trees = trees(m);
     let tree_at = ints.len();
     ints.extend(trees.iter().map(|t| *t as u32));
+    let deepest = chains.iter().map(Vec::len).max().unwrap_or(0).max(1);
     let (count_at, key_at) = (m.nq + nv, m.nq + nv + 1);
     let bases_at = key_at + 4 * most;
-    let state = bases_at + 13 * still.len();
+    let parts_at = bases_at + 13 * still.len();
+    let y_size = most * width + deepest;
+    let sizes = PARTS.iter().map(|(name, kind)| numbers(kind) * if *name == "y" { y_size } else { most });
+    let state = parts_at + if extras.roomy { sizes.sum() } else { 0 };
     let nu = m.actuators.len();
     let wrench_at = nu;
     let move_at = nu + if extras.wrench { 6 * nb } else { 0 };
     let inputs = move_at + if extras.bases { 6 * still.len() } else { 0 };
     let outputs = 13 * nb + 4 * touches.len() + 2 + m.nq + nv;
 
-    let deepest = chains.iter().map(Vec::len).max().unwrap_or(0).max(1);
     let two = m.pairs.iter().any(|p| [p.0, p.1].iter().all(|g| !chains[m.geoms[*g].body].is_empty()));
     let mut s = String::from("struct Par { n: u32, steps: u32, more: u32, unused: u32 }\n");
     for (i, (space, name, of)) in [
@@ -262,7 +282,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     }
     for (name, x) in [
         ("NQ", m.nq), ("NV", nv), ("NW", nv.max(1)), ("NPAIRS", m.pairs.len()), ("MAXC", most), ("WIDTH", width),
-        ("YSIZE", most * width + deepest), ("DEPTH", deepest), ("NBASE", 13 * still.len()), ("NTOUCH", touches.len()), ("CHAIN", 0),
+        ("DEPTH", deepest), ("NBASE", 13 * still.len()), ("NTOUCH", touches.len()), ("CHAIN", 0),
         ("LROW", lrow), ("PAIRS", pairs), ("PAIRF", 0), ("GEOMS", geom_at), ("COUNT", count_at),
         ("KEYS", key_at), ("BASES", bases_at), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb), ("STACKED", STACKED),
         ("PUSH_ITERATIONS", m.solver_iterations.div_ceil(4 * PASSES).max(1)),
@@ -285,6 +305,27 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         m.nq.max(1), nonzero.max(1), geoms.len().max(1), geoms.len().max(1), touches.len().max(1), if bouncy(m) { nv.max(1) } else { 1 }, m.spins.len().max(1),
         (13 * still.len()).max(1),
     ).unwrap();
+    let mut at = parts_at;
+    for (name, kind) in PARTS {
+        let size = if name == "y" { y_size } else { most };
+        match (extras.roomy, kind) {
+            (false, _) => writeln!(s, "var<private> {name}: array<{kind}, {size}>;\nfn {name}_of(i: u32) -> {kind} {{ return {name}[i]; }}\nfn set_{name}(i: u32, x: {kind}) {{ {name}[i] = x; }}"),
+            (true, "vec3f" | "vec4f") => {
+                let k = numbers(kind);
+                let read = (0..k).map(|i| format!("state[at + {i}u * n]")).collect::<Vec<_>>().join(", ");
+                let write = (0..k).map(|i| format!(" state[at + {i}u * n] = x[{i}];")).collect::<String>();
+                let at = format!("let n = par.n; let at = ({at}u + {k}u * i) * n + env;");
+                writeln!(s, "fn {name}_of(i: u32) -> {kind} {{ {at} return {kind}({read}); }}\nfn set_{name}(i: u32, x: {kind}) {{ {at}{write} }}")
+            }
+            (true, _) => writeln!(
+                s,
+                "fn {name}_of(i: u32) -> {kind} {{ return bitcast<{kind}>(state[({at}u + i) * par.n + env]); }}\n\
+                 fn set_{name}(i: u32, x: {kind}) {{ state[({at}u + i) * par.n + env] = bitcast<f32>(x); }}"
+            ),
+        }
+        .unwrap();
+        at += numbers(kind) * size;
+    }
     s.push_str(include_str!("step.wgsl"));
     if m.terrain.is_some() || corners > 0 {
         let spots = if m.terrain.is_some() { spots.max(PEAKS) } else { spots.max(1) };
@@ -319,7 +360,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
          \x20   nc = u32(state[COUNT * n + env]);\n\
          \x20   for (var c = 0u; c < nc; c++) {\n\
          \x20       let at = (KEYS + 4u * c) * n + env;\n\
-         \x20       ckey[c] = bitcast<u32>(state[at]);\n\
+         \x20       set_ckey(c, bitcast<u32>(state[at]));\n\
          \x20       lam[c] = vec3f(state[at + n], state[at + 2u * n], state[at + 3u * n]);\n    }\n\
          \x20   for (var k = 0u; k < NBASE; k++) { base[k] = state[(BASES + k) * n + env]; }\n}\n\
          fn store() {\n    let n = par.n;\n    for (var k = 0u; k < NQ; k++) { state[k * n + env] = q[k]; }\n\
@@ -327,7 +368,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
          \x20   state[COUNT * n + env] = f32(nc);\n\
          \x20   for (var c = 0u; c < nc; c++) {\n\
          \x20       let at = (KEYS + 4u * c) * n + env;\n\
-         \x20       state[at] = bitcast<f32>(ckey[c]);\n\
+         \x20       state[at] = bitcast<f32>(ckey_of(c));\n\
          \x20       state[at + n] = lam[c].x; state[at + 2u * n] = lam[c].y; state[at + 3u * n] = lam[c].z;\n    }\n",
     );
     if extras.bases {
@@ -366,6 +407,10 @@ fn trees(m: &Model) -> Vec<usize> {
 /// may do: 10 by default, and up to 4 times as many where bodies lie on each other. The next steps continue where it stopped. Moving bodies apart gets a quarter of
 /// them: few copies need it at a time, but all in the group wait.
 const PASSES: usize = 5;
+/// From this many loose bodies on, the solver looks up their coordinates. On an M1 that makes
+/// disordered heaps of 8, 12, 20, and 32 boxes 1.4, 1.9, 2.8, and 3.4 times as fast. Where all copies look alike, it is
+/// slower with few bodies: 0.81 times as fast with 4, 0.96 with 8, 1.09 with 20.
+const LOOSE: usize = 8;
 const STACKED: usize = 4;
 /// Contacts are solved once a pass changes no contact speed by more than this part of what gravity
 /// adds in a step. Single precision allows no more.
@@ -670,7 +715,7 @@ impl Writer<'_> {
     /// and waiting for that takes far longer than the sums.
     fn solver(&self, s: &mut String, limits: &[&Joint], limit_width: usize) {
         let deepest = self.chains.iter().map(Vec::len).max().unwrap_or(0).max(1);
-        let list = (0..deepest).map(|k| format!("y[at + {k}u]")).collect::<Vec<_>>().join(", ");
+        let list = (0..deepest).map(|k| format!("y_of(at + {k}u)")).collect::<Vec<_>>().join(", ");
         writeln!(s, "fn rows_at(at: u32) -> array<vec3f, DEPTH> {{ return array<vec3f, DEPTH>({list}); }}").unwrap();
         // Bodies that move with the same coordinates share a case. What all bodies of a tree have in common, like the base
         // of a robot, stands outside: copies that differ in the body take turns in the cases.
@@ -685,14 +730,24 @@ impl Writer<'_> {
             }
         }
         kinds.retain(|k| !k.is_empty());
+        // Copies that differ in the body take turns in the cases. So loose bodies share one that looks up its coordinates,
+        // if there are enough of them: that takes the memory of the thread.
+        let single = |tree: &[(&[usize], Vec<String>)]| tree.len() == 1 && tree[0].0.len() == 6 && tree[0].0[5] == tree[0].0[0] + 5;
+        let loose: Vec<&str> = kinds.iter().filter(|t| single(t)).flat_map(|t| t[0].1.iter().map(String::as_str)).collect();
+        let loose = if loose.len() < LOOSE { String::new() } else { loose.join(", ") };
         // With a single tree, `body` has to be one that moves. `before` and `after` get what the chains of a tree share, `line` a chain and how much of it that is.
+        // `alike` stands in the case of the loose bodies; if it is empty, each has its own.
         type Text<'a> = &'a dyn Fn(&[usize], usize) -> String;
-        let mut cases = |head: &str, before: Text, line: Text, after: Text, end: &str| {
+        let mut cases = |head: &str, before: Text, line: Text, after: Text, end: &str, alike: &str| {
             writeln!(s, "{head} {{").unwrap();
             if kinds.len() > 1 {
                 s.push_str("    switch body {\n");
             }
-            for tree in &kinds {
+            let together = !alike.is_empty() && !loose.is_empty();
+            if together {
+                writeln!(s, "    case {loose}: {{ let at = ti[ti[CHAIN + 2u * body]];{alike} }}").unwrap();
+            }
+            for tree in kinds.iter().filter(|t| !(together && single(t))) {
                 let first = tree[0].0;
                 let shared = (0..first.len()).take_while(|k| tree.iter().all(|(c, _)| c.get(*k) == Some(&first[*k]))).count();
                 if kinds.len() > 1 {
@@ -729,7 +784,7 @@ impl Writer<'_> {
             for k in i + 1..if i < shared { shared } else { c.len() } {
                 write!(out, " - low[{}] * x{k}", self.rows[c[k]] + i).unwrap();
             }
-            write!(out, "; y[at + {i}u] = x{i} * dinv[{d}];").unwrap();
+            write!(out, "; set_y(at + {i}u, x{i} * dinv[{d}]);").unwrap();
             out
         };
         cases(
@@ -750,6 +805,7 @@ impl Writer<'_> {
             },
             &|c, shared| (0..shared).rev().map(|i| row(c, i, shared)).collect::<String>() + " return len;",
             "return 0u;",
+            "",
         );
         let speed = |c: &[usize], from: usize, to: usize| -> String {
             (from..to).map(|k| format!(" + r[{k}] * w[{}]", c[k])).collect()
@@ -760,6 +816,7 @@ impl Writer<'_> {
             &|c, shared| if c.len() > shared { format!("s = s{};", speed(c, shared, c.len())) } else { String::new() },
             &|_, _| "return s;".into(),
             "return vec3f();",
+            &format!(" return{};", (0..6).map(|k| format!(" + r[{k}] * w[at + {k}u]")).collect::<String>().trim_start_matches(" +")),
         );
         let push = |c: &[usize], from: usize, to: usize| -> String {
             (from..to).map(|k| format!("w[{}] += dot(r[{k}], d); ", c[k])).collect()
@@ -770,6 +827,7 @@ impl Writer<'_> {
             &|c, shared| push(c, shared, c.len()),
             &|_, _| String::new(),
             "",
+            &(0..6).map(|k| format!(" w[at + {k}u] += dot(r[{k}], d);")).collect::<String>(),
         );
         if !limits.is_empty() {
             let list = (0..limit_width).map(|k| format!("ylim[at + {k}u]")).collect::<Vec<_>>().join(", ");

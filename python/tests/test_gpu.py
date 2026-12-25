@@ -445,6 +445,27 @@ def test_crowded_copies_get_as_much_room_as_the_chip_has():
     assert np.isfinite(q).all() and (q[:, 2::7] > 0).all() and (np.abs(q[:, 0::7]) < d).all()
 
 
+def test_heaps_larger_than_the_memory_of_a_thread():
+    """The program for that many contacts keeps most of what it knows of them in a buffer."""
+    w, d = bb.World(dt=.004), .35
+    w.fixed.box((2, 2, .2), at=(0, 0, -.1))
+    for a in np.arange(4) * np.pi / 2:
+        w.fixed.box((.2, 2, 9), at=((d + .1) * np.cos(a), (d + .1) * np.sin(a), 4.5), rotation=bb.euler(0, 0, a))
+    for i in range(48):
+        w.body(f"b{i}", at=((i % 2 - .5) * .3, (i // 2 % 2 - .5) * .3, .085 + .165 * (i // 4)), free=True).box((.16,) * 3, mass=1)
+    sim = bb.Sim(w, 32, device="gpu")
+    v = np.random.default_rng(2).normal(0, .5, (32, sim.nv))
+    sim.write(np.ones(32, bool), np.tile(sim.q0, (32, 1)), v)
+    for _ in range(60):
+        try:
+            sim.step()
+        except bb.Error as e:
+            assert sys.platform == "win32" and "contacts at a time" in str(e), e
+            return
+        q = sim.read("q")
+    assert np.isfinite(q).all() and (q[:, 2::7] > .05).all() and (np.abs(q[:, 0::7]) < d).all()
+
+
 def spring_heap(shape, copies=64, push=0.0):
     """Springy bodies without weight in a closed box, thrown about. Returns the energy of motion after each step."""
     o = dict(friction=.3, bounce=1.0)

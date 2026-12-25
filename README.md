@@ -301,8 +301,9 @@ Seconds per training iteration of [hound.py](examples/hound.py) on the M1 (128 x
   Fast boxes and meshes can still pass through thin things there. The CPU checks for that.
   A step takes 10 passes by default, up to 40 where bodies lie on each other, and up to 160 where light ones carry
   others hundreds of times as heavy. Towers of eight boxes stand;
-  for higher ones raise `solver_iterations`. On an M1, a dozen boxes in one heap fit; with 16 or more in it, a copy may need
-  more memory than the chip allows, and an error says so. Direct3D 12 allows less: a dozen boxes may be too many there.
+  for higher ones raise `solver_iterations`. Heaps of 48 boxes run on an M1. If a copy needs more
+  memory than the chip allows, an error says so. Large heaps are not what the graphics chip is good at: on an M1 the CPU
+  is five times as fast with 512 copies of a heap of 12 boxes, and even with 4,096 copies of 32.
   Learning takes the same steps as on the CPU. Rounding can
   still move a policy by some percent: PPO cuts off samples at a sharp edge, and one may fall on the other side.
 - It runs `@bourbon.task` classes with everything they can do, except `integrator="rk4"`. Built-in tasks
