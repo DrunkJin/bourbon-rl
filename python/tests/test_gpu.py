@@ -421,3 +421,20 @@ def test_a_pair_of_still_shapes_changes_nothing():
         t = 100 * w.dt
         assert np.abs(s.read("q")[:, 0] - t).max() < 1e-4
         assert np.abs(s.read("v")[:, 1] + 9.81 * t).max() < 1e-3
+
+
+def test_crowded_copies_get_as_much_room_as_the_chip_has():
+    """Room for twice as many contacts is more than some chips can build a program for."""
+    w, d = bb.World(dt=.004), .35
+    w.fixed.box((2, 2, .2), at=(0, 0, -.1))
+    for a in np.arange(4) * np.pi / 2:
+        w.fixed.box((.2, 2, 6), at=((d + .1) * np.cos(a), (d + .1) * np.sin(a), 3), rotation=bb.euler(0, 0, a))
+    for i in range(12):
+        w.body(f"b{i}", at=((i % 2 - .5) * .3, (i // 2 % 2 - .5) * .3, .15 + .22 * (i // 4)), free=True).box((.16,) * 3, mass=1)
+    sim = bb.Sim(w, 64, device="gpu")
+    v = np.random.default_rng(2).normal(0, 1.5, (64, sim.nv))
+    sim.write(np.ones(64, bool), np.tile(sim.q0, (64, 1)), v)
+    for _ in range(300):
+        sim.step()
+        q = sim.read("q")
+    assert np.isfinite(q).all() and (q[:, 2::7] > 0).all() and (np.abs(q[:, 0::7]) < d).all()

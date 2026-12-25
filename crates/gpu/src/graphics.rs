@@ -87,7 +87,7 @@ impl Chip {
                 "needs a buffer of {} MB, and this graphics chip allows {} MB; use fewer", b.size >> 20, most >> 20
             ));
         }
-        let scopes = [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Validation].map(|f| device.push_error_scope(f));
+        let scopes = [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation].map(|f| device.push_error_scope(f));
         let desc = wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(p.source.into()) };
         // SAFETY: all indices come from tables and counters that stay within the arrays, and every
         // loop ends; the checks would only cost time.
@@ -143,8 +143,10 @@ impl Chip {
         let slots = slot_buffer(&device, 1);
         let mut chip = Chip { device, queue, entries, buffers, slots, slot: p.slot, read: None };
         chip.bind();
-        let [memory, valid] = scopes;
+        let [memory, inside, valid] = scopes;
         let wrong = pollster::block_on(valid.pop());
+        // The driver could not build the program, for instance because one copy needs too much memory.
+        let inside = pollster::block_on(inside.pop());
         if pollster::block_on(memory.pop()).is_some() {
             return Err("does not fit into the memory of the graphics chip; use fewer".into());
         }
@@ -155,6 +157,9 @@ impl Chip {
                 format!("{} (line {at}: {})", m.message, p.source.lines().nth(at.max(1) - 1).unwrap_or(""))
             }).collect();
             return Err(format!("the graphics driver refused the program: {e} {}", lines.join("; ")));
+        }
+        if let Some(e) = inside {
+            return Err(format!("the graphics driver could not build the program: {e}"));
         }
         Ok(chip)
     }
