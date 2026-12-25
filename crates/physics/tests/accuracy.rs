@@ -1268,3 +1268,53 @@ fn chains_too_fast_to_follow_keep_their_energy() {
         }
     }
 }
+
+/// A ball that falls from any height bounces to the square of its restitution times that height, whenever within a step it
+/// touches. What bounces without loss keeps its energy for long, also most boxes that turn: once they had 1.2 times as much.
+#[test]
+fn bounces_rise_as_high_as_they_should() {
+    for dt in [0.002, 0.005, 0.01] {
+        let mut boxes = vec![];
+        for k in 0..16 {
+            let drop = |shape: Shape, bounce: f64, height: f64, spin: V3| {
+                let mut m = Model::new();
+                m.dt = dt;
+                m.geom(WORLD, Geom::new(Shape::Plane, 1.0).bounce(bounce).friction(0.0));
+                let b = m.body(WORLD, V3::ZERO);
+                m.joint(b, Joint::free());
+                m.geom(b, Geom::new(shape, 1.0).bounce(bounce).friction(0.0));
+                let mut s = Sim::new(Arc::new(m.finalize()));
+                s.q[2] = height;
+                (s.v[3], s.v[4], s.v[5]) = (spin.x, spin.y, spin.z);
+                s
+            };
+            let height = 1.0 + 0.003 * k as f64;
+            let mut s = drop(Shape::Sphere { r: 0.05 }, 0.5, height + 0.05, V3::ZERO);
+            let mut top = 0.0f64;
+            while s.time < 0.9 {
+                s.step();
+                if s.time > 0.5 {
+                    top = top.max(s.q[2] - 0.05);
+                }
+            }
+            assert!((top / height - 0.25).abs() < 0.001, "{} ms, start {k}: rises to {:.4} of the height", 1e3 * dt, top / height);
+            for (shape, spin) in [(Shape::Sphere { r: 0.05 }, V3::ZERO), (Shape::Box { half: v3(0.15, 0.1, 0.05) }, v3(2.0, 1.0 - 0.2 * k as f64, 3.0))] {
+                let turns = spin != V3::ZERO;
+                let mut s = drop(shape, 1.0, height, spin);
+                s.forward();
+                let energy = s.energy();
+                while s.time < 5.0 {
+                    s.step();
+                }
+                let ratio = s.energy() / energy;
+                if turns {
+                    boxes.push(ratio);
+                } else {
+                    assert!((ratio - 1.0).abs() < 0.05, "{} ms, start {k}: energy changes to {ratio:.3} of it", 1e3 * dt);
+                }
+            }
+        }
+        boxes.sort_by(f64::total_cmp);
+        assert!((boxes[8] - 1.0).abs() < 0.05, "{} ms, boxes: {boxes:.3?}", 1e3 * dt);
+    }
+}

@@ -121,6 +121,22 @@ def test_free_bodies_tumble_the_same():
         assert np.abs(a - b).max() < 1e-3
 
 
+def test_bounces_rise_as_high_as_they_should():
+    for dt in (.004, .01):
+        w = bb.World(dt=dt)
+        w.body("b", at=(0, 0, 1.05), free=True).sphere(.05, mass=1, bounce=.5)
+        for s in both(w):
+            q = np.tile(s.q0, (COPIES, 1))
+            q[:, 2] += np.linspace(0, .05, COPIES)
+            s.write(np.ones(COPIES, bool), q, np.zeros((COPIES, 6)))
+            top = np.zeros(COPIES)
+            for k in range(round(.9 / dt)):
+                s.step()
+                if k * dt > .5:
+                    top = np.maximum(top, s.read("q")[:, 2] - .05)
+            assert np.abs(top / (q[:, 2] - .05) - .25).max() < 2e-3
+
+
 def test_hits_of_turning_bodies_keep_momentum():
     # A plate that turns falls on the ground with one corner. From there it turns by itself with its new momentum.
     w = bb.World(dt=.004, gravity=(0, 0, 0), solver_iterations=2500)  # Solve every impact fully.

@@ -405,6 +405,23 @@ var<private> stacked: u32;
 var<private> uneven: f32;
 /// Does any contact have to bounce?
 var<private> bounced: bool;
+/// Does this contact have to bounce? Expects set_approach().
+fn bounces(c: u32) -> bool {
+    let speed = -approach_of(c);
+    return tf[PAIRF + 2u * cpair_of(c) + 1u] > 0.0 && cgap_of(c) + speed * DT < 0.0 && speed < -BOUNCE_SPEED;
+}
+/// Velocities are those in the middle of a step. A body that touches after the part t of it has gained only what forces give
+/// until then, and gets the rest after the bounce: as if the wall moved at this speed.
+fn lead(c: u32) -> f32 {
+    var t = 0.0;
+    if LOOKS > 1u && any_late { t = late_of(c); }
+    if t == 0.0 { t = clamp(cgap_of(c) / (approach_of(c) * DT), 0.0, 1.0); }
+    let kept = w;
+    w = gain;
+    let more = velocity(c).x;
+    w = kept;
+    return (0.5 - t) * more;
+}
 fn build_rows() {
     pushed = false;
     bounced = false;
@@ -455,12 +472,12 @@ fn build_rows() {
         set_need(c, open - drift.x);
         pushed |= open > 0.0;
         let bounce = tf[PAIRF + 2u * cpair_of(c) + 1u];
-        if bounce > 0.0 && cgap_of(c) + speed * DT < 0.0 && speed < -BOUNCE_SPEED {
+        set_approach(c, -speed);
+        if BOUNCY && bounces(c) {
             bounced = true;
-            aim.x = max(aim.x, -bounce * speed - drift.x);
+            aim.x = max(aim.x, (1.0 + bounce) * lead(c) - bounce * speed - drift.x);
         }
         set_want(c, aim);
-        set_approach(c, -speed);
     }
 }
 /// For each tree: work and square of what the impulses changed, then in `x` the part of them to take. And the least number
@@ -604,13 +621,16 @@ fn iterate(limits: bool) -> bool {
     return false;
 }
 
-/// Work that moving bases do on the bodies, twice, taken from the first part of each tree.
-fn base_work() {
+/// Work that moving bases do on the bodies, and walls that only seem to move, twice, taken from the first part of each tree.
+/// Or half of how much more it is with bounces.
+fn base_work(more: bool) {
     for (var c = 0u; c < nc; c++) {
         let pair = PAIRS + 8u * cpair_of(c);
         let n = cn_of(c); let t1 = tangent(n);
         let drift = base_drift(ti[pair + 2u], ti[pair + 3u], cp_of(c)) * mat3x3f(n, t1, cross(n, t1));
-        parts[tree_of(sides_of(c).x)].x += 2.0 * dot(lam[c], drift);
+        let by = select(2.0 * lam[c], old_lam_of(c) - lam[c], more);
+        parts[tree_of(sides_of(c).x)].x += dot(by, drift);
+        if bounces(c) { parts[tree_of(sides_of(c).x)].x -= by.x * lead(c); }
     }
 }
 /// Bodies that bounce in several places at once, each as fast as it should, may gain energy. Then prepare to solve
@@ -618,7 +638,7 @@ fn base_work() {
 fn gains_energy() -> bool {
     for (var t = 0u; t < NTREE; t++) { parts[t] = vec2f(); tied[t] = t; }
     more_energy();
-    base_work();
+    base_work(false);
     for (var c = 0u; c < nc; c++) { tie(c); }
     sum_groups();
     var any_gains = false;
@@ -641,11 +661,12 @@ fn gains_energy() -> bool {
 fn blend() {
     for (var t = 0u; t < NTREE; t++) { parts[t] = vec2f(); tied[t] = t; }
     more_energy();
-    base_work();
+    base_work(false);
     for (var c = 0u; c < nc; c++) { tie(c); }  // `weaken` leaves out contacts without impulses.
     sum_groups();
     for (var t = 0u; t < NTREE; t++) { room[t] = max(-parts[t].x, 0.0); parts[t] = vec2f(); }
     to_bounced();
+    base_work(true);
     sum_groups();
     for (var t = 0u; t < NTREE; t++) {
         if tied[t] != t { parts[t] = parts[tied[t]]; continue; }
@@ -735,7 +756,9 @@ fn look_ahead(i: u32, a: u32, b: u32, go: vec4f, both: vec2u) {
     let head = nc; let missed = lost;
     let pa = gp[a]; let qa = gq[a]; let pb = gp[b]; let qb = gq[b];
     let far = length(go.xyz) + go.w;
-    let fast = far > MARGIN;
+    // What bounces would rise too high if it did so from the start of the step, also where it is slow.
+    let springy = BOUNCY && far > TOUCH && (ti[PAIRS + 8u * i + 7u] & (1u << 26u)) == 0u && tf[PAIRF + 2u * i + 1u] > 0.0;
+    let fast = far > MARGIN || springy;
     var t = 0.0;
     margin = MARGIN;
     for (var look = 0u; look < LOOKS; look++) {
@@ -757,14 +780,17 @@ fn look_ahead(i: u32, a: u32, b: u32, go: vec4f, both: vec2u) {
             go_on(b, both.y, pb, qb, t);
             continue;
         }
-        if nc > head && (look == 0u || between_them.w < TOUCH) {
+        if nc > head && ((look == 0u && !springy) || between_them.w < TOUCH) {
             // Other corners may get there in the rest of the step.
             margin = max((1.0 - t) * far, 1.001 * MARGIN);
             continue;
         }
         let closer = go.w - dot(between_them.xyz, go.xyz);
         let next = t + max(between_them.w, TOUCH) / max(closer, 1e-9);
-        if !(next < 1.0) { nc = head; lost = missed; break; }
+        if !(next < 1.0) {
+            if look > 0u { nc = head; lost = missed; }
+            break;
+        }
         t = next;
         go_on(a, both.x, pa, qa, t);
         go_on(b, both.y, pb, qb, t);
@@ -828,14 +854,14 @@ fn seen_from(c: u32, loose: u32) -> vec3f {
     if loose == 0u || loose > NSPIN { return cp_of(c); }
     return cp_of(c) - late_of(c) * DT * flights[loose - 1u].speed;
 }
-/// Angular velocity of a body that is turned by `by` and keeps its angular momentum, but gains no energy. `q` is how it lies
+/// Angular velocity of a body that is turned by `by` and keeps the direction of its angular momentum, and its energy. `q` is how it lies
 /// before, `inertia` and `inverse` are in its own axes.
 fn turned_spin(q: vec4f, by: vec4f, w: vec3f, inertia: mat3x3f, inverse: mat3x3f) -> vec3f {
     let momentum = rot(q, inertia * unrot(q, w));
     let now = qmul(by, q);
     let next = rot(now, inverse * unrot(now, momentum));
     let had = dot(momentum, w); let has = dot(momentum, next);
-    return next * sqrt(min(had / max(has, 1e-30), 1.0));
+    return next * sqrt(had / max(has, 1e-30));
 }
 /// Did any body touch another one on the way?
 var<private> taken: bool;
@@ -870,7 +896,7 @@ fn advance(coasting: bool) {
         let loose = ti[PAIRS + 8u * i + 7u];
         let both = vec2u(loose, loose >> 12u) & vec2u(4095u);
         var go = vec4f();
-        if loose != 0u && 2.0 * DT * fastest > MARGIN {
+        if loose != 0u && (BOUNCY || 2.0 * DT * fastest > MARGIN) {
             let ga = going(a, both.x, (loose & (1u << 24u)) != 0u); let gb = going(b, both.y, (loose & (1u << 25u)) != 0u);
             go = vec4f(gb.xyz - ga.xyz, ga.w + gb.w);
         }

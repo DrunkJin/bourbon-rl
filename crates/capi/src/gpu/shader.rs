@@ -353,7 +353,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
          var<private> gp: array<vec3f, {}>;\nvar<private> gq: array<vec4f, {}>;\n\
          var<private> touch: array<vec4f, {}>;\n\
          var<private> gone: array<f32, NW>;\nvar<private> arc: array<f32, NW>;\nvar<private> energy: f32;\nvar<private> enough: f32;\nvar<private> work: f32;\nvar<private> hasty: bool;\nvar<private> hurried: bool;\n\
-         var<private> aside: array<f32, NW>;\nvar<private> shift: array<f32, {}>;\nvar<private> flights: array<Flight, {}>;\n\
+         var<private> gain: array<f32, NW>;\nvar<private> aside: array<f32, NW>;\nvar<private> shift: array<f32, {}>;\nvar<private> flights: array<Flight, {}>;\n\
          var<private> base: array<f32, {}>;\n",
         m.nq.max(1), nonzero.max(1), geoms.len().max(1), geoms.len().max(1), touches.len().max(1), if bouncy(m) { nv.max(1) } else { 1 }, (m.spins.len() + links.len()).max(1),
         (13 * still.len()).max(1),
@@ -756,6 +756,9 @@ impl Writer<'_> {
             let coasts = self.coasts() && !m.spinning[m.dof_body[k]];
             if coasts {
                 writeln!(s, "    work += o{k} * o{k} * inv{k};").unwrap();
+            }
+            if bouncy(m) {
+                writeln!(s, "    gain[{k}] = x{k} * di{k};").unwrap();
             }
             let v = |i: usize| if coasts { format!("(v[{i}] + select(0.0, gone[{i}], coasting))") } else { format!("v[{i}]") };
             write!(s, "    w[{k}] = x{k} * di{k} + ({}", v(k)).unwrap();

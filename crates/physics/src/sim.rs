@@ -151,6 +151,7 @@ struct Best {
     joint_held: Vec<[Held<1>; 3]>,
     shift: Vec<f64>,
     shifted: bool,
+    late: bool,
     too_deep: bool,
 }
 
@@ -173,8 +174,8 @@ pub struct Sim {
     /// Entries of `Model::pairs` that are close enough to look at.
     near: Vec<u32>,
     hits: Vec<Hit>,
-    /// Contacts that bounce in this step, and their target speeds without that.
-    bounces: Vec<(usize, f64)>,
+    /// Contacts that bounce in this step, their target speeds without that, and how fast the wall seems to move: see `solve_constraints`.
+    bounces: Vec<(usize, f64, f64)>,
     /// Near pairs of `Model::pair_flies` that move fast.
     fast: Vec<u32>,
     /// How far each of them was apart at least at the start of the step.
@@ -216,6 +217,8 @@ pub struct Sim {
     /// Velocities that moved the bodies out of each other in the last step, if any did.
     shift: Vec<f64>,
     shifted: bool,
+    /// Is that because a body bounced within the step? See `take_back`.
+    late: bool,
     /// Groups of trees, and sums over each: room for `weaken`.
     groups: Vec<u32>,
     sums: Vec<[f64; 2]>,
@@ -617,6 +620,7 @@ impl Sim {
             sums: vec![],
             too_deep: false,
             shifted: false,
+            late: false,
             again: false,
             anchor: (0, V3::ZERO),
             joint_held: vec![Default::default(); model.joints.len()],
@@ -1438,7 +1442,7 @@ impl Sim {
                 self.best.contacts.clone_from(&self.contacts);
                 self.best.joint_held.clone_from(&self.joint_held);
                 self.best.shift.clone_from(&self.shift);
-                self.best.shifted = self.shifted;
+                (self.best.shifted, self.best.late) = (self.shifted, self.late);
             }
             self.again = true;
             self.add_found();
@@ -1545,7 +1549,7 @@ impl Sim {
         std::mem::swap(&mut self.contacts, &mut best.contacts);
         std::mem::swap(&mut self.joint_held, &mut best.joint_held);
         std::mem::swap(&mut self.shift, &mut best.shift);
-        self.shifted = best.shifted;
+        (self.shifted, self.late) = (best.shifted, best.late);
         self.too_deep = best.too_deep;
     }
 
@@ -2056,11 +2060,24 @@ impl Sim {
             self.contacts[i].approach = -speed;
             // Hits this step, and fast enough to leave again: resting contacts stay quiet.
             if c.bounce > 0.0 && c.gap + speed * dt < 0.0 && speed < -BOUNCE_SPEED {
-                self.bounces.push((i, t.target[0]));
-                t.target[0] = t.target[0].max(-c.bounce * speed - drift);
+                if self.bounces.is_empty() {
+                    let mut gain = std::mem::take(&mut self.search_w);
+                    gain.clone_from(&self.tree.bias);
+                    self.whiten(&mut gain);
+                    self.search_w = gain;
+                }
+                // Velocities are those in the middle of a step. A body that touches after the part t of it has gained only
+                // what forces give until then, and gets the rest after the bounce: as if the wall moved at this speed.
+                let t = &mut self.touches[i];
+                let lead = (0.5 - (c.gap / (-speed * dt)).max(0.0)) * t.velocity(&self.packed, &self.packed_dof, &self.search_w)[0];
+                self.bounces.push((i, t.target[0], lead));
+                t.target[0] = t.target[0].max(-c.bounce * speed + (1.0 + c.bounce) * lead - drift);
             }
         }
 
+        if !self.bounces.is_empty() {
+            self.leave_the_rest();
+        }
         let mut first = self.solve_from_last();
         if !self.bounces.is_empty() {
             first = first.max(self.tame_bounces());
@@ -2087,6 +2104,111 @@ impl Sim {
         self.shifted = false;
         if pushed {
             self.part();
+        }
+        self.late = false;
+        if !self.shifted && !self.bounces.is_empty() {
+            self.take_back();
+        }
+    }
+
+    /// The pairs of geoms with contacts that bounce, if what moves of them is loose: the range of their contacts, the part of
+    /// the step after which the first one touches, and the bodies that move.
+    fn bouncing_pairs(&self) -> Vec<(std::ops::Range<usize>, f64, [Option<usize>; 2])> {
+        let (model, dt) = (&self.model, self.model.dt);
+        let pair = |c: &Contact| (c.geom_a, c.geom_b);
+        let mut out: Vec<(std::ops::Range<usize>, f64, [Option<usize>; 2])> = vec![];
+        for &(i, ..) in &self.bounces {
+            let c = &self.contacts[i];
+            let t = (c.gap / (c.approach * dt)).max(0.0);
+            if let Some(last) = out.last_mut().filter(|x| x.0.contains(&i)) {
+                last.1 = last.1.min(t);
+                continue;
+            }
+            let bodies = [c.geom_a, c.geom_b].map(|g| Some(model.geoms[g].body).filter(|&b| model.body_last_dof[b].is_some()));
+            if bodies.iter().flatten().all(|&b| model.spinning[b]) {
+                let first = self.contacts.partition_point(|x| pair(x) < pair(c));
+                out.push((first..first + self.contacts[first..].iter().take_while(|x| pair(x) == pair(c)).count(), t, bodies));
+            }
+        }
+        out
+    }
+
+    /// Does contact `i`, not one of these, touch one of these bodies?
+    fn meets(&self, i: usize, own: &std::ops::Range<usize>, bodies: &[Option<usize>; 2]) -> bool {
+        let c = &self.contacts[i];
+        !own.contains(&i) && [c.geom_a, c.geom_b].iter().any(|g| bodies.contains(&Some(self.model.geoms[*g].body)))
+    }
+
+    /// A corner that bounces turns the body, and others come down. They have only the rest of the step for that, from where
+    /// they are when the first one touches: see `take_back`.
+    fn leave_the_rest(&mut self) {
+        let dt = self.model.dt;
+        let rest_gap = REST_GAP * SOLVED * (self.model.gravity.norm() * dt).max(1e-3) * dt;
+        let closing = |gap: f64| (gap - rest_gap).max(0.0);
+        for (own, t, bodies) in self.bouncing_pairs() {
+            if own.len() == 1 || (0..self.contacts.len()).any(|i| self.meets(i, &own, &bodies)) {
+                continue;
+            }
+            for i in own {
+                let c = &self.contacts[i];
+                let gap = c.gap - t * dt * c.approach;
+                if gap > 0.0 && !self.bounces.iter().any(|b| b.0 == i) {
+                    let x = &mut self.touches[i].target[0];
+                    // The start of the target is the drift of moving bases.
+                    *x = x.min(*x + closing(c.gap) / dt - closing(gap) / ((1.0 - t).max(1e-3) * dt));
+                }
+            }
+        }
+    }
+
+    /// What bounces does so when it touches, within the step, and not from the start of it: it would rise too high by that.
+    /// Take back the way that its impulses add before. Only for a loose body that touches one other thing: impulses of
+    /// several that cancel out would no longer do so if they acted at different times.
+    fn take_back(&mut self) {
+        let model = self.shared_model();
+        let dt = model.dt;
+        self.shift.clear();
+        self.shift.resize(model.nv, 0.0);
+        for (own, mut t, bodies) in self.bouncing_pairs() {
+            if t == 0.0 || (0..self.contacts.len()).any(|i| self.contacts[i].impulse[0] != 0.0 && self.meets(i, &own, &bodies)) {
+                continue;
+            }
+            let mut back = std::mem::take(&mut self.search_w);
+            back.clear();
+            back.resize(model.nv, 0.0);
+            for t in &self.touches[own.clone()] {
+                t.push(t.lambda, &self.packed, &self.packed_dof, &mut back);
+            }
+            // No other corner may sink in by that.
+            for k in own {
+                let speed = |w: &[f64]| self.touches[k].velocity(&self.packed, &self.packed_dof, w)[0];
+                let c = &self.contacts[k];
+                let drift = if self.gliding {
+                    let [a, b] = [c.geom_a, c.geom_b].map(|g| self.base_velocity(model.geoms[g].body, c.p));
+                    c.n.dot(b - a)
+                } else {
+                    0.0
+                };
+                let (room, takes) = (c.gap + dt * (speed(&self.w) + drift), dt * speed(&back));
+                if takes > 0.0 && takes * t > room.max(0.0) {
+                    t = room.max(0.0) / takes;
+                }
+            }
+            self.shift.iter_mut().zip(&back).for_each(|(x, b)| *x -= t * b);
+            self.search_w = back;
+            self.late = true;
+        }
+        self.shifted = self.late;
+        if self.late {
+            self.unwhiten_shift();
+        }
+    }
+
+    /// From what the solver keeps to velocities of the coordinates.
+    fn unwhiten_shift(&mut self) {
+        for i in 0..self.shift.len() {
+            let x = self.shift[i] * self.tree.inv_root[i];
+            self.shift[i] = row(&self.tree.mass, &self.model, i).fold(x, |x, (l, j)| madd(-l, self.shift[j], x));
         }
     }
 
@@ -2162,13 +2284,19 @@ impl Sim {
                     sum[of(sim.packed_dof[t.at] as usize)] += 2.0 * (c.n * l[0] + t1 * l[1] + t2 * l[2]).dot(a - b);
                 }
             }
+            for &(i, _, lead) in &sim.bounces {
+                let t = &sim.touches[i];
+                if t.len > 0 {
+                    sum[of(sim.packed_dof[t.at] as usize)] += 2.0 * t.lambda[0] * lead;
+                }
+            }
             sum
         };
         let given = work(self);
         let more = |g: usize| full[g] - free[g] - given[g] > 1e-6 * (free[g] + given[g].abs());
         let mut bad: Vec<bool> = (0..model.trees).map(|g| more(g) || full[g].is_nan()).collect();
         let mut unsolved = vec![false; model.trees];
-        for &(i, plain) in &self.bounces {
+        for &(i, plain, _) in &self.bounces {
             let t = &self.touches[i];
             let speed = t.velocity(&self.packed, &self.packed_dof, &self.w)[0];
             if t.len > 0 && !(speed >= plain - 0.01 * t.target[0].abs()) {
@@ -2188,11 +2316,11 @@ impl Sim {
             }
         }
         let bounced = |i: usize| of(self.packed_dof[self.touches[i].at] as usize);
-        if !self.bounces.iter().any(|&(i, _)| self.touches[i].len > 0 && bad[bounced(i)]) {
+        if !self.bounces.iter().any(|&(i, ..)| self.touches[i].len > 0 && bad[bounced(i)]) {
             return 0.0;
         }
         let bouncing = (self.w.clone(), self.touches.iter().map(|t| t.lambda).collect::<Vec<_>>(), self.limits.iter().map(|r| r.lambda).collect::<Vec<_>>());
-        for &(i, target) in &self.bounces {
+        for &(i, target, _) in &self.bounces {
             self.touches[i].target[0] = target;
         }
         for (c, t) in self.contacts.iter().zip(&mut self.touches) {
@@ -2432,9 +2560,7 @@ impl Sim {
                 *old = *v;
             }
         }
-        for i in 0..n {
-            u[i] = row(&self.tree.mass, model, i).fold(u[i] * self.tree.inv_root[i], |x, (l, j)| madd(-l, u[j], x));
-        }
+        self.unwhiten_shift();
     }
 
     /// Move the bodies by what `part` found.
@@ -2452,10 +2578,23 @@ impl Sim {
                 continue;
             }
             let turn = Quat::from_rotvec(turn * dt);
-            let out = w.cross(Quat { w: q[0], v: at(q, 1) }.rotate(*com));
-            let v = at(&self.tree.v, a) + out - turn.rotate(out);
+            let arm = Quat { w: q[0], v: at(q, 1) }.rotate(*com);
+            let out = w.cross(arm);
+            let mut spin = turn.rotate(w);
+            if self.late {
+                // After a hit it is the direction of the angular momentum that stays, and the energy.
+                let now = Quat { w: q[0], v: at(q, 1) };
+                let (axes, moments) = model.bodies[j.body].inertia.principal();
+                let (now, then) = (now * axes, turn * now * axes);
+                let x = now.conj().rotate(w);
+                let momentum = now.rotate(v3(x.x * moments.x, x.y * moments.y, x.z * moments.z));
+                let x = then.conj().rotate(momentum);
+                let next = then.rotate(v3(x.x / moments.x, x.y / moments.y, x.z / moments.z));
+                spin = next * (momentum.dot(w) / momentum.dot(next)).sqrt();
+            }
+            let v = at(&self.tree.v, a) + out - spin.cross(turn.rotate(arm));
             self.tree.v[a..a + 3].copy_from_slice(&v.array());
-            self.tree.v[a + 3..a + 6].copy_from_slice(&turn.rotate(w).array());
+            self.tree.v[a + 3..a + 6].copy_from_slice(&spin.array());
         }
         let shift = std::mem::take(&mut self.shift);
         self.advance(&shift, dt);
@@ -3317,6 +3456,9 @@ impl Team {
                     s.tree.way[g] = t.way[g].lane(i);
                     s.tree.geom_pose[g] = t.geom_pose[g].lane(i);
                     known[i] |= s.tree.way[g] >= 0.5 * STILL;
+                }
+                if bouncy {
+                    scatter(&mut s.tree.bias, &t.bias, |x| x.lane(i));
                 }
                 if known[i] {
                     scatter(&mut s.tree.flights, &t.flights, |f| f.lane(i));
