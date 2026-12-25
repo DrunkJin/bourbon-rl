@@ -7,7 +7,7 @@
 use std::borrow::BorrowMut;
 use std::sync::Arc;
 
-use crate::collide::{collide, collide_between, collide_sunk, gap_between, Before, Hit, Sunk};
+use crate::collide::{collide, collide_between, collide_sunk, Path, apart_for, gap_between, Before, Hit, Sunk};
 use crate::math::*;
 use crate::model::*;
 use crate::lanes::{Lanes, Real, WIDTH};
@@ -1393,27 +1393,26 @@ impl Sim {
         let (a, b) = (self.contacts[contacts.start].geom_a, self.contacts[contacts.start].geom_b);
         let (sa, sb) = (&model.geoms[a].shape, &model.geoms[b].shape);
         let mut hits = std::mem::take(&mut self.hits);
-        let mut touch = |t: f64| {
+        let mut touch = |pa: &Pose, pb: &Pose| {
             hits.clear();
-            collide(sa, &self.flown_pose(a, t), sb, &self.flown_pose(b, t), 0.0, &mut hits);
+            collide(sa, pa, sb, pb, 0.0, &mut hits);
             hits.retain(|h| h.gap < 0.0);
             (!hits.is_empty(), hits.iter().any(|h| self.contacts[contacts.clone()].iter().any(|c| h.n.dot(c.n) > 0.5)))
         };
         // Most do so when the first contact closes, if nothing turned.
         let closed = self.contacts[contacts.clone()].iter().map(|c| c.gap / (-c.n.dot(v.velocity_at(c.p)) * model.dt));
         let first = closed.filter(|t| (0.0..=1.0).contains(t)).fold(1.0, f64::min);
-        let mut meet = touch((first + 1e-3).min(1.0)).1;
+        let paths = [a, b].map(|g| self.path(g));
+        let soon = (first + 1e-3).min(1.0);
+        let mut meet = touch(&paths[0].at(soon), &paths[1].at(soon)).1;
         let mut looks = 0;
-        // How far they come closer: straight on, and by turning.
         let mut t = 0.0;
-        let ways = [a, b].map(|g| model.geom_flight[g].map_or(V3::ZERO, |(k, _)| self.tree.landed(model, k).way));
-        let way = self.tree.way[a] + self.tree.way[b];
-        let turn = (way - ways[0].norm() - ways[1].norm()).max(0.0);
         while !meet {
-            let (gap, along) = gap_between(sa, &self.flown_pose(a, t), sb, &self.flown_pose(b, t));
+            let (pa, pb) = (paths[0].at(t), paths[1].at(t));
+            let (gap, along) = gap_between(sa, &pa, sb, &pb);
             // Contacts have the last word.
             if gap < 0.0 {
-                let (hit, facing) = touch(t);
+                let (hit, facing) = touch(&pa, &pb);
                 if hit {
                     meet = facing;
                     break;
@@ -1427,12 +1426,27 @@ impl Sim {
             if looks == 128 {
                 meet = true;
             }
-            // They cannot meet before they came as much closer along any direction as they are apart there.
-            let closer = along.map_or(way, |n| (n.dot(ways[0] - ways[1]).max(0.0) + turn).max(1e-9));
-            t = (t + (gap / closer).max(1.0 / 2048.0)).min(1.0);
+            let free = along.map_or(0.0, |n| apart_for(sa, &paths[0], sb, &paths[1], t, n, 1.0 - t));
+            t = (t + free.max(1.0 / 2048.0)).min(1.0);
         }
         self.hits = hits;
         meet
+    }
+
+    /// The even way of a geom from the start to the end of the step, as `find_sunk_pair` saw it last.
+    fn path(&self, geom: usize) -> Path {
+        if let Some((k, local)) = self.model.geom_flight[geom] {
+            let end = &self.landed[k].1;
+            let start = self.flown_pose(geom, 0.0);
+            return Path { start, center: end.from, way: end.way, turn: (end.pose.q * local.q * start.q.conj()).to_rotvec() };
+        }
+        let (body, start) = (self.model.geoms[geom].body, self.tree.geom_pose[geom]);
+        if !self.gliding || body == WORLD {
+            return Path { start, center: start.p, way: V3::ZERO, turn: V3::ZERO };
+        }
+        let root = self.model.root_of(body);
+        let (linear, angular) = self.glide[root];
+        Path { start, center: self.tree.pose[root].p, way: linear * self.model.dt, turn: angular * self.model.dt }
     }
 
     /// Pose of a geom after the part `t` of the step, as `find_sunk_pair` saw it last. The center of mass of a free body

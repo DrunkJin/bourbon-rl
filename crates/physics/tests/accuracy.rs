@@ -775,6 +775,42 @@ fn uneven_meshes_do_not_miss_each_other() {
     assert_eq!(missed, 0);
 }
 
+/// The edge of a cube that rolls over a plate passes it by a hair.
+#[test]
+fn edges_that_pass_closely_do_not_bounce() {
+    let (half, plate) = (0.05, v3(0.2, 0.4, 0.05));
+    for hull in [false, true] {
+        let shape = |half: V3| if hull { Shape::Hull(Arc::new(Hull::cuboid(half))) } else { Shape::Box { half } };
+        let mut m = Model::new();
+        (m.gravity, m.dt) = (V3::ZERO, 0.004);
+        let cube = m.body(WORLD, V3::ZERO);
+        m.joint(cube, Joint::free());
+        m.geom(cube, Geom::new(shape(v3(half, half, half)), 1.0).bounce(1.0).friction(0.0));
+        m.geom(WORLD, Geom::new(shape(plate), 1.0).bounce(1.0).friction(0.0));
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        for w in [30.0, 60.0] {
+            for k in 30..70 {
+                for apart in [1e-6, 1e-5, 1e-4] {
+                    // The edge is lowest after the part k / 100 of the step.
+                    let before = w * 0.004 * k as f64 * 0.01;
+                    let early = std::f64::consts::FRAC_PI_4 - before;
+                    // What starts a step within 0.1 mm counts as touching.
+                    if apart + half * 2f64.sqrt() * (1.0 - before.cos()) < 1.1e-4 {
+                        continue;
+                    }
+                    s.reset();
+                    s.set_free_pose(0, Pose { p: V3::Z * (plate.z + half * 2f64.sqrt() + apart), q: Quat::from_rotvec(V3::X * early) });
+                    s.v[3] = w;
+                    s.forward();
+                    s.step();
+                    s.step();
+                    assert!(s.v[2].abs() < 1e-9, "hull {hull}, {w} rad/s, {k}, {apart} m apart: {} m/s", s.v[2]);
+                }
+            }
+        }
+    }
+}
+
 /// Nothing of a moving base is left after a reset, neither for one that steps alone nor for a team.
 #[test]
 fn a_reset_forgets_moving_bases() {
