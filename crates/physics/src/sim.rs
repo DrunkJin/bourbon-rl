@@ -1717,7 +1717,11 @@ impl Sim {
                 // Nearly all go so little that the end tells everything.
                 if 2.0 * (closer.norm() + turn) <= thin {
                     let last = least(1.0, hits);
-                    if last >= -SUNK || last >= least(0.0, hits) - SUNK {
+                    // Unless they were closer to each other on the way, and part again.
+                    let parting = !hits.is_empty() && hits.iter().all(|h| h.n.dot(closer) > 0.0);
+                    if (last >= -SUNK || last >= least(0.0, hits) - SUNK)
+                        && !(parting && self.fast_apart[i] > SUNK && least(1.0 - 1e-3, hits) < last)
+                    {
                         return 0.0;
                     }
                 }
@@ -1729,20 +1733,50 @@ impl Sim {
                 let parts = (2.0 * rest * (closer.norm() + turn) / thin).ceil().clamp(1.0, 256.0);
                 let at = |i: usize| if i as f64 == parts { 1.0 } else { t + rest * i as f64 / parts };
                 let most = (1..=parts as usize).map(|i| least(at(i), hits)).fold(old, f64::min);
-                let deep = old - most;
+                let mut deep = old - most;
+                let mut until = None;
                 if deep <= SUNK {
-                    return 0.0;
+                    // They may graze each other between two looks. On a straight way the gap of convex shapes has one valley.
+                    // A ball of radius r that another surface cuts along x reaches x^2 / 8r into it at most.
+                    let (mut lo, mut hi) = (t, at(1));
+                    let along = (hi - lo) * (closer.norm() + turn);
+                    if along * along < 8.0 * thin * SUNK || least(t + 0.01 * (hi - t), hits) >= old {
+                        return 0.0;
+                    }
+                    for _ in 0..10 {
+                        let (x, y) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+                        if least(x, hits) <= least(y, hits) { hi = y } else { lo = x }
+                    }
+                    until = Some(0.5 * (lo + hi));
+                    deep = old - least(0.5 * (lo + hi), hits);
+                    if deep <= SUNK {
+                        return 0.0;
+                    }
                 }
                 sunk = sunk.max(deep);
-                if deep < CUT * thin && least(1.0, hits) == most {
+                // The contact at the end is good if they were apart across its plane at the start. Else they have passed
+                // each other already, and it would let them go on.
+                let stops = until.is_none() && deep < CUT * thin && least(1.0, hits) == most && {
+                    let v = |i: usize, p: V3| match model.geom_flight[[a, b][i]] {
+                        Some(_) => end[i].v.velocity_at(p),
+                        None => self.base_velocity(model.geoms[[a, b][i]].body, p),
+                    };
+                    hits.iter().filter(|h| h.gap < -SUNK).all(|h| h.gap - h.n.dot(v(1, h.p) - v(0, h.p)) * model.dt > -SUNK)
+                };
+                if stops {
                     1.0
                 } else {
                     // The side that they meet is clear only soon after they do. Where a capsule turns, a little later tells
                     // more about where that leads.
                     let turns = matches!(ga.shape, Shape::Capsule { .. }) || matches!(gb.shape, Shape::Capsule { .. });
                     let enough = old - if turns { SUNK.max((CUT * thin).min(0.5 * deep)) } else { SUNK };
-                    let i = (1..=parts as usize).find(|&i| least(at(i), hits) < enough).unwrap_or(1);
-                    let (mut lo, mut hi) = (at(i - 1), at(i));
+                    let (mut lo, mut hi) = match until {
+                        Some(end) => (t, end),
+                        None => {
+                            let i = (1..=parts as usize).find(|&i| least(at(i), hits) < enough).unwrap_or(1);
+                            (at(i - 1), at(i))
+                        }
+                    };
                     for _ in 0..8 {
                         let middle = 0.5 * (lo + hi);
                         if least(middle, hits) < enough { hi = middle } else { lo = middle }

@@ -1132,3 +1132,25 @@ fn fast_balls_and_capsules_meet() {
         }
     }
 }
+
+/// Balls that graze each other in the middle of a step hit as well, and those that miss by a hair do not.
+#[test]
+fn fast_balls_graze_each_other() {
+    for speed in [10.0, 30.0] {
+        let mut missed = 0;
+        for k in 0..400 {
+            for (off, touch) in [(0.0002 * (k % 100) as f64 + 0.079, true), (0.1005, false)] {
+                let at = v3(0.1 + 0.0021 * k as f64, off, 0.0);
+                let bodies = [(BALL, 0.0, V3::ZERO, V3::X * speed, V3::ZERO), (BALL, 0.0, at, V3::X * -speed, V3::ZERO)];
+                let mut s = flying(false, &[], &bodies, Integrator::SemiImplicit);
+                for _ in 0..40 {
+                    s.step();
+                }
+                let pushed = s.v[1].abs() > 1e-9;
+                assert!(touch || !pushed, "{speed} m/s, start {k}: pushed from afar");
+                missed += (touch && !pushed) as usize;
+            }
+        }
+        assert!(missed <= 2, "{speed} m/s: {missed} of 400 went through each other");
+    }
+}
