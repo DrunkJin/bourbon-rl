@@ -54,6 +54,8 @@ pub(crate) const MARGIN: f64 = 0.01;
 const STILL: f64 = 5e-3;
 /// Solve again if fast bodies sink further than this into each other in a step (m), and so often at most.
 const SUNK: f64 = 1e-4;
+/// Bodies that sink into each other by more than this part of the thinner one stop where they meet.
+const CUT: f64 = 0.25;
 const LOOKS: usize = 3;
 /// Marks the name of a contact that was found at the end of a step, where the name was taken already.
 const AGAIN: u32 = 1 << 31;
@@ -181,6 +183,8 @@ pub struct Sim {
     best: Best,
     /// Where free bodies come to, and for which look at them that was found.
     landed: Vec<(u32, Landed)>,
+    /// Where free bodies stop that would go through others, and their velocities there.
+    cut: Vec<(usize, ([f64; 7], [f64; 6]))>,
     look: u32,
     old_contacts: Vec<Contact>,
     /// Limits and dry friction of joints, and the numbers of their rows.
@@ -572,6 +576,7 @@ impl Sim {
             found: vec![],
             best: Best::default(),
             landed: vec![Default::default(); model.spins.len()],
+            cut: vec![],
             look: 0,
             old_contacts: vec![],
             limits: vec![],
@@ -803,6 +808,7 @@ impl Sim {
         // Where forces are nearly constant over the step, the mean velocity makes the position second-order accurate.
         let start = start.filter(|v0| !self.again && self.is_smooth(v0, &self.tree.v));
         self.tree.land(model, start.as_deref());
+        self.cut_flights();
         if self.shifted {
             self.shift_bodies();
         }
@@ -1202,8 +1208,8 @@ impl Sim {
             let v = &self.tree.v[j.vadr..j.vadr + 6];
             let (u, w) = (v3(v[0], v[1], v[2]), v3(v[3], v[4], v[5]));
             let f = &self.tree.flights[k];
-            let (speed, start) = (u + w.cross(f.arm), f.kick + w - f.w);
-            let spin = w.dot(w).max(start.dot(start)).sqrt();
+            let speed = u + w.cross(f.arm);
+            let spin = w.norm();
             let way = (speed.norm() + spin * SPIN_SPARE * radius) * model.dt;
             self.goes[g] = way;
             // Everything within the margin is among the contacts already.
@@ -1265,6 +1271,7 @@ impl Sim {
     fn settle(&mut self, flights: impl Fn(&mut Tree)) {
         self.shifted = false;
         self.again = false;
+        self.cut.clear();
         let model = self.shared_model();
         if model.flying.is_empty() {
             return self.solve_constraints();
@@ -1297,6 +1304,9 @@ impl Sim {
                 if !better && self.best.sunk.is_finite() {
                     self.take_best();
                 }
+                if sunk.min(self.best.sunk) > SUNK {
+                    self.stop_at_hits();
+                }
                 return;
             }
             last = sunk;
@@ -1317,6 +1327,76 @@ impl Sim {
             }
             self.shifted = false;
             self.solve_constraints();
+        }
+    }
+
+    /// Bodies that sink far into each other or go through each other, whatever contacts were added, stop where they meet
+    /// and go on in the next step. They lose time, but neither momentum nor energy: a free flight has as much of them
+    /// anywhere on its way as at its end.
+    fn stop_at_hits(&mut self) {
+        let model = self.shared_model();
+        self.find_ways();
+        self.look = self.look.wrapping_add(1);
+        for &(_, k, _) in &model.flying {
+            self.landed[k] = (self.look, self.tree.landed(model, k));
+        }
+        let mut hits = std::mem::take(&mut self.hits);
+        let mut parts = vec![1.0f64; model.spins.len()];
+        // What stops may be in the way of others.
+        for _ in 0..4 {
+            let mut done = true;
+            for &pair in &self.fast {
+                let (a, b) = model.pairs[pair as usize];
+                let (sa, sb) = (&model.geoms[a].shape, &model.geoms[b].shape);
+                let flies = [a, b].map(|g| model.geom_flight[g].map(|(k, _)| k));
+                let thin = sa.inner_radius().min(sb.inner_radius());
+                if matches!(sa, Shape::Plane | Shape::Terrain) || flies == [None; 2] || self.glides(a) || self.glides(b) {
+                    continue;
+                }
+                let part = flies.map(|k| k.map_or(1.0, |k| parts[k]));
+                let mut deep = |t: f64| {
+                    let (pa, pb) = (self.flown_pose(a, t.min(part[0])), self.flown_pose(b, t.min(part[1])));
+                    if (pb.p - pa.p).norm() > sa.bounding_radius() + sb.bounding_radius() {
+                        return 0.0;
+                    }
+                    hits.clear();
+                    collide(sa, &pa, sb, &pb, 0.0, &mut hits);
+                    hits.iter().fold(0.0f64, |deep, h| deep.max(-h.gap))
+                };
+                let steps = ((self.goes[a] + self.goes[b]) / thin).ceil().clamp(1.0, 1000.0) as usize;
+                let at = |i: usize| i as f64 / steps as f64;
+                // What overlaps already may stay so.
+                let before = deep(0.0);
+                if !(1..=steps).any(|i| deep(at(i)) > before + CUT * thin) {
+                    continue;
+                }
+                let Some(i) = (1..=steps).find(|&i| deep(at(i)) > before + SUNK) else { continue };
+                let (mut lo, mut hi) = (at(i - 1), at(i));
+                for _ in 0..12 {
+                    let t = 0.5 * (lo + hi);
+                    if deep(t) > before + SUNK { hi = t } else { lo = t }
+                }
+                for k in flies.into_iter().flatten() {
+                    parts[k] = parts[k].min(lo);
+                }
+                done = false;
+            }
+            if done {
+                break;
+            }
+        }
+        self.hits = hits;
+        for (k, &t) in parts.iter().enumerate().filter(|(_, t)| **t < 1.0) {
+            self.cut.push((k, self.tree.stopped(model, k, t)));
+        }
+    }
+
+    /// See `stop_at_hits`.
+    fn cut_flights(&mut self) {
+        for (k, (q, v)) in self.cut.drain(..) {
+            let j = &self.model.joints[self.model.spins[k].joint];
+            self.tree.q[j.qadr..j.qadr + 7].copy_from_slice(&q);
+            self.tree.v[j.vadr..j.vadr + 6].copy_from_slice(&v);
         }
     }
 
@@ -1444,8 +1524,7 @@ impl Sim {
     /// half a turn. A body with different moments of inertia tumbles.
     fn turns(&self, geom: usize) -> usize {
         let Some((k, _)) = self.model.geom_flight[geom] else { return 1 };
-        let (f, spin) = (&self.tree.flights[k], &self.model.spins[k]);
-        let w = f.kick + self.landed[k].1.v.a - f.w;
+        let (w, spin) = (self.landed[k].1.v.a, &self.model.spins[k]);
         let turn = w.norm() * self.model.dt;
         // An even turn between both ends of a time t is wrong by t^2 / 8 times the angular acceleration in between.
         let x = (self.tree.turned(&self.model, k, 0.0) * spin.axes).conj().rotate(w * self.model.dt);
@@ -1725,19 +1804,10 @@ impl Sim {
         }
         let group: Vec<usize> = (0..model.trees as u32).map(|t| find(&group, t) as usize).collect();
         let of = |d: usize| group[model.dof_tree[d] as usize];
-        // Impulses act before the bodies turn by themselves in this step, and so they change the energy.
-        let mut before = vec![0.0; model.nv];
-        for (spin, f) in model.spins.iter().zip(&self.tree.flights) {
-            let at = model.joints[spin.joint].vadr;
-            let turn = f.kick - f.w;
-            let shift = -turn.cross(f.arm);
-            before[at..at + 6].copy_from_slice(&[shift.x, shift.y, shift.z, turn.x, turn.y, turn.z]);
-        }
-        self.whiten(&mut before);
         let energy = |w: &[f64]| {
             let mut sum = vec![0.0; model.trees];
-            for (d, (w, b)) in w.iter().zip(&before).enumerate() {
-                sum[of(d)] += (w + b) * (w + b);
+            for (d, w) in w.iter().enumerate() {
+                sum[of(d)] += w * w;
             }
             sum
         };
@@ -1797,8 +1867,8 @@ impl Sim {
         let none = energy(&self.w);
         let least = work(self);
         let (mut cross, mut square) = (vec![0.0; model.trees], vec![0.0; model.trees]);
-        for (d, ((w0, w1), b)) in self.w.iter().zip(&bouncing.0).zip(&before).enumerate() {
-            cross[of(d)] += (w0 + b) * (w1 - w0);
+        for (d, (w0, w1)) in self.w.iter().zip(&bouncing.0).enumerate() {
+            cross[of(d)] += w0 * (w1 - w0);
             square[of(d)] += (w1 - w0) * (w1 - w0);
         }
         let share: Vec<f64> = (0..model.trees)
@@ -2858,10 +2928,13 @@ impl Team {
             }
             gather(&mut t.v, sims, |s| &s.v);
             t.land(model, None);
-            for (i, s) in sims.iter_mut().enumerate().filter(|(_, s)| s.shifted) {
+            for (i, s) in sims.iter_mut().enumerate().filter(|(_, s)| s.shifted || !s.cut.is_empty()) {
                 scatter(&mut s.tree.q, &t.q, |x| x.lane(i));
                 scatter(&mut s.tree.v, &t.v, |x| x.lane(i));
-                s.shift_bodies();
+                s.cut_flights();
+                if s.shifted {
+                    s.shift_bodies();
+                }
                 t.q.iter_mut().zip(&s.tree.q).for_each(|(to, x)| to.set_lane(i, *x));
                 t.v.iter_mut().zip(&s.tree.v).for_each(|(to, x)| to.set_lane(i, *x));
             }

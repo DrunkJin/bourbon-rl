@@ -834,6 +834,79 @@ fn tumbling_bodies_hit_on_the_way() {
     }
 }
 
+/// Rods of 8 mm that rush at each other at 14 to 24 m/s stop each other, whichever way they turn, and never gain energy, even
+/// where a hit makes them turn about themselves more than once in a step.
+#[test]
+fn rods_do_not_go_through_each_other() {
+    let h = v3(0.15, 0.004, 0.004);
+    let mut m = Model::new();
+    (m.gravity, m.dt) = (V3::ZERO, 0.004);
+    for _ in 0..2 {
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Box { half: h }, 1.0).friction(0.0));
+    }
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    let mut seed = 32u64;
+    let mut u = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 11) as f64 / 4503599627370496.0 - 1.0
+    };
+    let energy = |s: &Sim| -> f64 {
+        let part = |i: usize| {
+            let (u, w) = (v3(s.v[6 * i], s.v[6 * i + 1], s.v[6 * i + 2]), v3(s.v[6 * i + 3], s.v[6 * i + 4], s.v[6 * i + 5]));
+            let w = s.pose[i + 1].q.conj().rotate(w);
+            let spin = w.x * w.x * (h.y * h.y + h.z * h.z) + w.y * w.y * (h.x * h.x + h.z * h.z) + w.z * w.z * (h.x * h.x + h.y * h.y);
+            u.dot(u) + spin / 3.0
+        };
+        part(0) + part(1)
+    };
+    // On which side of the first rod is the second one, where they cross?
+    let side = |s: &Sim, t: f64, from: &[Pose; 2]| {
+        let at = [0, 1].map(|i| {
+            let (a, b) = (from[i], s.pose[i + 1]);
+            let q = if a.q.w * b.q.w + a.q.v.dot(b.q.v) < 0.0 { Quat { w: -b.q.w, v: -b.q.v } } else { b.q };
+            let q = Quat { w: a.q.w + (q.w - a.q.w) * t, v: a.q.v + (q.v - a.q.v) * t }.normalized();
+            (a.p + (b.p - a.p) * t, q.rotate(V3::X))
+        });
+        let (d, x) = (at[1].0 - at[0].0, at[0].1.cross(at[1].1));
+        let (a, b) = (d.cross(at[1].1).dot(x) / x.dot(x), d.cross(at[0].1).dot(x) / x.dot(x));
+        if x.dot(x) > 1e-3 && a.abs() < h.x && b.abs() < h.x { d.dot(x) } else { 0.0 }
+    };
+    let (mut through, count) = (0, 2000);
+    for _ in 0..count {
+        s.reset();
+        let mut z = 0.0;
+        for i in 0..2 {
+            let q = Quat::from_rotvec(v3(u() * 0.2, u() * 0.2, u()));
+            let c = q.matrix().c;
+            let high = c[0].z.abs() * h.x + c[1].z.abs() * h.y + c[2].z.abs() * h.z;
+            z += high;
+            s.set_free_pose(i, Pose { p: v3(u() * h.x * 0.8, u() * h.y * 0.8, z), q });
+            z += high + 0.0002;
+            let up = if i == 0 { 1.0 } else { -1.0 };
+            let v = [u() * 6.0, u() * 6.0, up * (7.0 + u() * 5.0), u() * 60.0, u() * 60.0, u() * 60.0];
+            s.v[6 * i..6 * i + 6].copy_from_slice(&v);
+        }
+        s.forward();
+        let (mut last, mut went, mut had) = (0.0, false, energy(&s));
+        for _ in 0..10 {
+            let from = [s.pose[1], s.pose[2]];
+            s.step();
+            let has = energy(&s);
+            assert!(has < had * (1.0 + 1e-9), "energy {had} -> {has}");
+            had = has;
+            for k in 1..=40 {
+                let now = side(&s, k as f64 / 40.0, &from);
+                went |= now * last < 0.0;
+                last = now;
+            }
+        }
+        through += went as i32;
+    }
+    assert!(through <= count / 100, "{through} of {count} went through each other");
+}
+
 /// Nothing of a moving base is left after a reset, neither for one that steps alone nor for a team.
 #[test]
 fn a_reset_forgets_moving_bases() {

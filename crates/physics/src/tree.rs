@@ -59,9 +59,8 @@ pub(crate) struct Flight<T = f64> {
     pub com: V3<T>,
     pub q: Quat<T>,
     pub speed: V3<T>,
+    /// After the forces of the step, before the body turns by itself.
     pub w: V3<T>,
-    /// Angular velocity after the forces of the step, before the body turns by itself.
-    pub kick: V3<T>,
     /// From the origin of the body to its center of mass when the step begins.
     pub arm: V3<T>,
 }
@@ -69,7 +68,7 @@ pub(crate) struct Flight<T = f64> {
 impl<T: Real> Flight<T> {
     pub(crate) fn lane(&self, i: usize) -> Flight {
         let at = |x: V3<T>| x.lane(i);
-        Flight { com: at(self.com), q: self.q.lane(i), speed: at(self.speed), w: at(self.w), kick: at(self.kick), arm: at(self.arm) }
+        Flight { com: at(self.com), q: self.q.lane(i), speed: at(self.speed), w: at(self.w), arm: at(self.arm) }
     }
 }
 
@@ -86,19 +85,34 @@ impl Tree {
         let (from, v) = (&self.q[j.qadr..j.qadr + 3], &self.v[j.vadr..j.vadr + 6]);
         let (from, u, w) = (v3(from[0], from[1], from[2]), v3(v[0], v[1], v[2]), v3(v[3], v[4], v[5]));
         let pose = Quat { w: self.q[j.qadr + 3], v: v3(self.q[j.qadr + 4], self.q[j.qadr + 5], self.q[j.qadr + 6]) };
-        let (q, _) = spin.fly(pose, f.kick + w - f.w, model.dt);
+        let (q, _) = spin.fly(pose, w, model.dt);
         let com = f.com + (u + w.cross(f.arm) - f.speed) * model.dt;
         Landed { pose: Pose { p: com - q.rotate(spin.com), q }, v: Sv { a: w, l: u - w.cross(from) }, from: from + f.arm, way: com - from - f.arm }
     }
 }
 
 impl Tree {
-    /// Orientation of that body after a part `t` of the step.
-    pub(crate) fn turned(&self, model: &Model, k: usize, t: f64) -> Quat {
+    /// Coordinates and velocities of that body after a part `t` of the step.
+    pub(crate) fn stopped(&self, model: &Model, k: usize, t: f64) -> ([f64; 7], [f64; 6]) {
         let (f, spin) = (&self.flights[k], &model.spins[k]);
         let j = &model.joints[spin.joint];
+        let (q, v) = (&self.q[j.qadr..j.qadr + 7], &self.v[j.vadr..j.vadr + 6]);
+        let w = v3(v[3], v[4], v[5]);
+        let speed = v3(v[0], v[1], v[2]) + w.cross(f.arm);
+        let from = v3(q[0], q[1], q[2]) + f.arm;
+        let com = from + (f.com + (speed - f.speed) * model.dt - from) * t;
+        let (new, w) = spin.fly(Quat { w: q[3], v: v3(q[4], q[5], q[6]) }.unit(), w, model.dt * t);
+        let arm = new.rotate(spin.com);
+        let (p, u) = (com - arm, speed - w.cross(arm));
+        ([p.x, p.y, p.z, new.w, new.v.x, new.v.y, new.v.z], [u.x, u.y, u.z, w.x, w.y, w.z])
+    }
+
+    /// Orientation of that body after a part `t` of the step.
+    pub(crate) fn turned(&self, model: &Model, k: usize, t: f64) -> Quat {
+        let spin = &model.spins[k];
+        let j = &model.joints[spin.joint];
         let (q, v) = (&self.q[j.qadr + 3..j.qadr + 7], &self.v[j.vadr + 3..j.vadr + 6]);
-        spin.fly(Quat { w: q[0], v: v3(q[1], q[2], q[3]) }, f.kick + v3(v[0], v[1], v[2]) - f.w, model.dt * t).0
+        spin.fly(Quat { w: q[0], v: v3(q[1], q[2], q[3]) }, v3(v[0], v[1], v[2]), model.dt * t).0
     }
 }
 
@@ -257,7 +271,7 @@ impl<T: Real> Tree<T> {
             way: vec![zero; model.geoms.len()],
             flights: {
                 let (o, q) = (V3::ZERO.all(), Quat::IDENTITY.all());
-                vec![Flight { com: o, q, speed: o, w: o, kick: o, arm: o }; model.spins.len()]
+                vec![Flight { com: o, q, speed: o, w: o, arm: o }; model.spins.len()]
             },
         }
     }
@@ -567,27 +581,26 @@ impl<T: Real> Tree<T> {
         q[qa + 6] = T::from_lanes(|i| new[i].v.z);
     }
 
-    /// Let free bodies turn by themselves for a time step. Afterwards `v` holds their velocities at its end, and
-    /// `flights` where they are then. Contacts start from there, and `land` adds what they change.
+    /// Let free bodies turn by themselves for a time step. Afterwards `flights` holds where they are at its end, and `land`
+    /// adds what contacts change. Those see the velocities at its start, where their impulses act: with the ones at the end
+    /// they could add energy to what turns fast.
     fn fly(&mut self, model: &Model) {
         let dt = T::of(model.dt);
         for (spin, flight) in model.spins.iter().zip(&mut self.flights) {
             let j = &model.joints[spin.joint];
-            let (q, v) = (&self.q[j.qadr..j.qadr + 7], &mut self.v[j.vadr..j.vadr + 6]);
-            let kick = v3(v[3], v[4], v[5]);
+            let (q, v) = (&self.q[j.qadr..j.qadr + 7], &self.v[j.vadr..j.vadr + 6]);
+            let w = v3(v[3], v[4], v[5]);
             let pose = Quat { w: q[3], v: v3(q[4], q[5], q[6]) }.normalized();
-            let (new, w) = spin.fly(pose, kick, model.dt);
+            let (new, _) = spin.fly(pose, w, model.dt);
             // The center of mass moves straight on.
             let arm = pose.rotate(spin.com.all());
-            let speed = v3(v[0], v[1], v[2]) + kick.cross(arm);
+            let speed = v3(v[0], v[1], v[2]) + w.cross(arm);
             let at = v3(q[0], q[1], q[2]) + arm + speed * dt;
-            *flight = Flight { com: at, q: new, speed, w, kick, arm };
-            let u = speed - w.cross(arm);
-            v.copy_from_slice(&[u.x, u.y, u.z, w.x, w.y, w.z]);
+            *flight = Flight { com: at, q: new, speed, w, arm };
         }
         for &(g, k, radius) in &model.flying {
-            let Flight { speed, w, kick, .. } = &self.flights[k];
-            let spin = w.dot(*w).clamp(kick.dot(*kick), T::of(f64::INFINITY)).root();
+            let Flight { speed, w, .. } = &self.flights[k];
+            let spin = w.dot(*w).root();
             self.way[g] = (speed.dot(*speed).root() + spin * T::of(SPIN_SPARE * radius)) * dt;
         }
     }
@@ -611,16 +624,16 @@ impl<T: Real> Tree<T> {
                 let v0 = &v0[j.vadr..j.vadr + 6];
                 let w0 = v3(v0[3], v0[4], v0[5]);
                 shift = (shift - (f.speed - v3(v0[0], v0[1], v0[2]) - w0.cross(f.arm))) * half;
-                turn = (turn - (f.kick - w0)) * half;
+                turn = (turn - (f.w - w0)) * half;
             }
             // Impulses change the angular momentum at the start of the step. From there the body turns by itself: to add
             // the change of the velocity to the one at the end would change the momentum of the turned body, and for a
             // thin rod the energy many times.
             let pose = Quat { w: q[3], v: v3(q[4], q[5], q[6]) }.unit();
             let (new, w) = if start.is_some() {
-                (spin.fly(pose, f.kick + turn, dt).0, spin.fly(pose, f.kick + (w - f.w), dt).1)
+                (spin.fly(pose, f.w + turn, dt).0, spin.fly(pose, w, dt).1)
             } else {
-                spin.fly(pose, f.kick + turn, dt)
+                spin.fly(pose, w, dt)
             };
             let com = f.com + shift * T::of(dt);
             let arm = new.rotate(spin.com.all());
