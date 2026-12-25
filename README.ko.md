@@ -90,6 +90,8 @@ run = bb.train(Balance, live=True)
 - **성공과 실패 구분**: `succeeded(self, s)`는 성공으로, `terminated(self, s)`는 실패로 에피소드를 끝냅니다. 평가에 `success_rate`가 나옵니다.
 - **충돌 속도**: `s.impact("ship", "pad")`는 부딪히기 직전 속도(m/s)입니다.
 - **이어서 학습**: `bb.train(Balance, resume=run)` 또는 `resume="runs/Balance"`.
+- **시간을 정해 학습**: `bb.train(Balance, minutes=5)`. 반복 수로 정하려면 `iterations=300`.
+- **저장한 결과 불러오기**: 다른 프로그램에서도 `bb.evaluate(Balance, "runs/Balance")`처럼 폴더 이름을 줍니다.
 - **URDF 로봇**: 모터는 직접 붙입니다. `robot.efforts.items()`마다 `robot.motor(joint, force=effort)`를 부르세요.
 - **목표를 피한다면**: 매 스텝 보상을 주면서 목표 도달 때 에피소드를 끝내면 버티는 쪽이 이득입니다. 마지막 보상을 남은 스텝의 보상보다 크게 하세요.
 - **이미 만든 Gymnasium 환경**: `run = bb.train(gym.make("CartPole-v1"))`처럼 바로 학습합니다. `bb.evaluate`, `bb.check`,
@@ -97,6 +99,7 @@ run = bb.train(Balance, live=True)
   `VectorEnv`도 됩니다. 관측은 한 줄로 펴고(이미지용 합성곱은 없습니다), 행동은 -1~1을 원래 범위로 바꿉니다. `live`와 `record`는
   bourbon 세계에서만 됩니다.
 - **다른 학습 라이브러리**: `bb.to_gym(Balance)`는 Gymnasium 환경, `bb.to_gym(Balance, 64)`는 벡터 환경입니다.
+- **물리만 쓰기**: `sim = bb.Sim(world, 4096)`을 만들고 `sim.step(ctrl, substeps=5)`로 진행합니다. `ctrl`의 모양은 (4096, 모터 수)입니다. 상태는 `sim.read("q")`, `"v"`, `"position"`, `"contact"`로 읽고 `sim.write(mask, q, v)`로 씁니다.
 - **물리가 필요 없는 환경**: `bb.Learner(obs_dim, choices=(3,))` 또는 `bb.Learner(obs_dim, act_dim)`로 PPO만 쓸 수 있습니다.
 
 | 예제 | 내용 | 학습 결과 |
@@ -193,6 +196,17 @@ x86용 휠에는 빌드가 두 벌 있어서, AVX2를 쓸 수 있는 컴퓨터�
 
 직접 재려면 `PYTHONPATH=python python benchmarks/speed.py --mujoco`와 `benchmarks/piles.py`를 실행하세요.
 
+Apple 칩이 든 Mac에서는 macOS의 라이브러리를 통해 칩의 행렬 장치로 학습합니다. M1에서 물리까지 포함한 학습 전체의 초당 반복 수입니다.
+
+| | 직접 만든 벡터 코드만 | 행렬 장치 사용 | |
+|---|---|---|---|
+| cartpole | 90 | 113 | 1.26배 |
+| arm | 22.0 | 28.6 | 1.30배 |
+| quadruped | 3.20 | 5.08 | 1.59배 |
+| biped-rough | 2.31 | 3.21 | 1.39배 |
+
+환경 변수 `BOURBON_OWN_PRODUCTS=1`로 끌 수 있습니다. 시드가 같으면 매번 같은 정책이 나오지만, 켰을 때와 껐을 때의 정책은 서로 다릅니다.
+
 ### GPU에서 돌리기
 
 ```python
@@ -200,7 +214,7 @@ bb.train(Walk, num_envs=8192, device="gpu")     # make, evaluate, to_gym, bb.Sim
 ```
 
 물리 계산과 학습을 모두 GPU에서 합니다.
-어떤 칩을 어떻게 쓰는지는 `bb.gpu_name()`이 알려줍니다.
+어떤 칩을 어떻게 쓰는지는 `bb.gpu_name()`이 알려줍니다. 칩이 없으면 `bb.Error`가 납니다.
 
 | 칩 | 실행 방식 |
 |---|---|
@@ -233,7 +247,7 @@ M1에서 [hound.py](examples/hound.py)의 학습 반복 한 번에 걸린 초입
 
 - 환경이 적으면 물리는 CPU에 두는 편이 빠릅니다: `bb.train(bb.make(Walk, 1024), device="gpu")`.
 - 과제 코드(`observe`, `reward` 등)는 CPU에서 돕니다.
-- 단정밀도로 계산하고, 강한 충돌은 CPU보다 적은 반복으로 풉니다. 빠른 상자와 메시가 얇은 물체를 뚫거나, 여러 곳에서 한꺼번에 튀며 에너지가 늘 수도 있습니다. CPU는 둘 다 막습니다. 학습은 CPU와 같은 단계를 밟습니다. 다만 PPO가 표본을 경계에서 딱 잘라내므로, 반올림만 달라도 정책이 몇 퍼센트 달라질 수 있습니다.
+- 단정밀도로 계산하고, 강한 충돌은 CPU보다 적은 반복으로 풉니다. 빠른 상자와 메시가 얇은 물체를 뚫거나, 여러 곳에서 한꺼번에 튀며 에너지가 늘 수도 있습니다. CPU는 둘 다 막습니다. 한 걸음의 반복은 기본 10번이고, 물체가 서로 쌓인 곳에서는 40번까지 늘어납니다. 상자 여덟 개짜리 탑은 서 있습니다. 더 높으면 `solver_iterations`를 올리세요. 학습은 CPU와 같은 단계를 밟습니다. 다만 PPO가 표본을 경계에서 딱 잘라내므로, 반올림만 달라도 정책이 몇 퍼센트 달라질 수 있습니다.
 - `@bourbon.task`의 기능은 `integrator="rk4"`만 빼고 모두 됩니다. 내장 과제는 CPU에서만 돕니다.
 - **Apple M1과, CUDA로 NVIDIA Tesla T4에서 시험했습니다.** T4에서는 전체 시험이 아니라 [Kaggle 노트북](https://www.kaggle.com/code/cocoyachi/bourbon-rl-build-train-and-test-a-simulator)의 확인 항목만 돌렸습니다. Vulkan과 Direct3D 12는 CPU로 GPU를 흉내 내는 드라이버에서 시험을 통과했고, 실제 칩에서는 돌려보지 않았습니다. 다른 GPU 시뮬레이터와도 아직 비교하지 않았습니다.
 
