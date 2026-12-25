@@ -34,10 +34,12 @@ pub struct Extras {
 /// What the shader keeps of each contact and can keep elsewhere. `want` is the wanted velocity, then the inverse of what
 /// the contact feels of its own impulse along the normal; `across` that inverse for both tangents, and what they feel of
 /// the normal impulse; `search` the search direction, and the friction; `y` the rows of the solver.
-const PARTS: [(&str, &str); 13] = [
-    ("cpair", "u32"), ("ckey", "u32"), ("cp", "vec3f"), ("cn", "vec3f"), ("cgap", "f32"), ("old_key", "u32"), ("old_lam", "vec3f"),
+const PARTS: [(&str, &str); 14] = [
+    ("cpair", "u32"), ("ckey", "u32"), ("cp", "vec3f"), ("cn", "vec3f"), ("cgap", "f32"), ("late", "f32"), ("old_key", "u32"), ("old_lam", "vec3f"),
     ("need", "f32"), ("approach", "f32"), ("want", "vec4f"), ("across", "vec4f"), ("search", "vec4f"), ("y", "vec3f"),
 ];
+/// How often a pair of fast bodies may be looked at on its way through a step.
+const LOOKS: usize = 16;
 fn numbers(kind: &str) -> usize {
     match kind {
         "vec4f" => 4,
@@ -150,6 +152,22 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     let mut kinds: Vec<(u32, u32)> = vec![];
     let pairs = ints.len();
     let mut floats: Vec<f32> = vec![];
+    // Which loose bodies the shapes of a pair belong to, and whether they are balls around the center of mass, if the pair
+    // is one for `look_ahead`: 0 for all others.
+    let loose = |a: usize, b: usize| {
+        let mut both = 0;
+        for (i, g) in [a, b].into_iter().enumerate() {
+            let g = &m.geoms[g];
+            match m.spins.iter().position(|s| m.joints[s.joint].body == g.body) {
+                _ if matches!(g.shape, Shape::Terrain) => return 0,
+                Some(k) => both |= (k as u32 + 1) << (12 * i),
+                None if g.body == WORLD || !extras.bases && m.stands_still(g.body) => {}
+                None => return 0,
+            }
+            both |= (matches!(g.shape, Shape::Sphere { .. }) as u32) << (24 + i);
+        }
+        if both & 0xffffff == 0 { 0 } else { both }
+    };
     let (mut width, mut possible) = (1, 0);
     for (&(a, b), friction) in m.pairs.iter().zip(&m.pair_friction) {
         let (ga, gb) = (&m.geoms[a], &m.geoms[b]);
@@ -168,7 +186,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         width = width.max(ca.len() + cb.len());
         possible += most_contacts(&ga.shape, &gb.shape);
         ints.extend([
-            local(a), local(b), ga.body as u32, gb.body as u32, shared as u32, case as u32, touch as u32, 0,
+            local(a), local(b), ga.body as u32, gb.body as u32, shared as u32, case as u32, touch as u32, loose(a, b),
         ]);
         floats.extend([*friction as f32, ga.bounce.max(gb.bounce) as f32]);
     }
@@ -273,9 +291,15 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     }
     writeln!(s, "const TWO_SIDED = {two};\nconst BOUNCY = {};", bouncy(m)).unwrap();
     let g = m.gravity.norm();
+    // No point of a loose body is further from its center of mass.
+    let span = m.spins.iter().flat_map(|s| {
+        let body = m.joints[s.joint].body;
+        m.geoms.iter().filter(move |g| g.body == body).map(|g| (g.local.p - s.com).norm() + g.shape.bounding_radius())
+    }).fold(0.0, f64::max);
+    let looks = if (0..m.pairs.len()).any(|i| ints[pairs + 8 * i + 7] != 0) { LOOKS } else { 1 };
     for (name, x) in [
         ("DT", m.dt), ("ERP", 0.2), ("SLOP", 5e-4), ("MAX_PUSH", 1.0), ("BOUNCE_SPEED", 0.2), ("MARGIN", 0.01),
-        ("PUSH_ERROR", physics::PUSH_ERROR), ("PUSH_LEAST", physics::PUSH_LEAST),
+        ("TOUCH", 1e-3), ("SPAN", span), ("PUSH_ERROR", physics::PUSH_ERROR), ("PUSH_LEAST", physics::PUSH_LEAST),
         ("TOLERANCE", TOLERANCE * (g * m.dt).max(1e-3)),
     ] {
         writeln!(s, "const {name} = {};", f(x)).unwrap();
@@ -287,7 +311,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         ("KEYS", key_at), ("BASES", bases_at), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb), ("STACKED", STACKED),
         ("PUSH_ITERATIONS", m.solver_iterations.div_ceil(4 * PASSES).max(1)),
         ("NLIMIT", limited.len()), ("NDRY", dry.len()), ("LIMITS", limit_at), ("LIMITF", limit_f), ("LWIDTH", limit_width),
-        ("TREE", tree_at), ("NTREE", trees.iter().max().map_or(1, |t| t + 1)),
+        ("TREE", tree_at), ("LOOKS", looks), ("NFLIGHT", m.spins.len()), ("NTREE", trees.iter().max().map_or(1, |t| t + 1)),
     ] {
         writeln!(s, "const {name} = {x}u;").unwrap();
     }
@@ -920,8 +944,20 @@ impl Writer<'_> {
             let (a, d) = (m.joints[i].qadr, m.joints[i].vadr);
             writeln!(s, "        let turn{i} = rotvec(DT * vec3f(aside[{}], aside[{}], aside[{}]));", d + 3, d + 4, d + 5).unwrap();
             writeln!(s, "        let spin{i} = vec3f(v[{}], v[{}], v[{}]);", d + 3, d + 4, d + 5).unwrap();
-            writeln!(s, "        let out{i} = cross(spin{i}, rot(vec4f(q[{}], q[{}], q[{}], q[{}]), {}));", a + 4, a + 5, a + 6, a + 3, v3s(*com)).unwrap();
-            writeln!(s, "        let lag{i} = out{i} - rot(turn{i}, out{i});\n        let new{i} = rot(turn{i}, spin{i});").unwrap();
+            writeln!(s, "        let pose{i} = vec4f(q[{}], q[{}], q[{}], q[{}]);", a + 4, a + 5, a + 6, a + 3).unwrap();
+            writeln!(s, "        let arm{i} = rot(pose{i}, {});\n        var new{i} = rot(turn{i}, spin{i});", v3s(*com)).unwrap();
+            // Hits on the way turn it so much that its angular momentum would turn as well.
+            let body = m.joints[i].body;
+            if m.spins.iter().any(|s| s.joint == i) {
+                let (axes, moments) = m.bodies[body].inertia.principal();
+                let table = |x: V3| {
+                    let i = M3::diag(x).rotated(axes.matrix()).c;
+                    format!("mat3x3f({}, {}, {})", v3s(i[0]), v3s(i[1]), v3s(i[2]))
+                };
+                let one = v3(1.0 / moments.x, 1.0 / moments.y, 1.0 / moments.z);
+                writeln!(s, "        if LOOKS > 1u && taken {{ new{i} = turned_spin(pose{i}, turn{i}, spin{i}, {}, {}); }}", table(moments), table(one)).unwrap();
+            }
+            writeln!(s, "        let lag{i} = cross(spin{i}, arm{i}) - cross(new{i}, rot(turn{i}, arm{i}));").unwrap();
             for (k, x) in ["x", "y", "z"].iter().enumerate() {
                 writeln!(s, "        v[{}] += lag{i}.{x}; v[{}] = new{i}.{x};", d + k, d + 3 + k).unwrap();
             }

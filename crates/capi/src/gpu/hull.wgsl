@@ -28,7 +28,7 @@ fn plane_hull(pp: vec3f, pq: vec4f, b: u32) {
     for (var i = 0u; i < s.nv; i++) {
         let p = corner(s, i);
         let gap = d + dot(local, p);
-        if gap < MARGIN { add(gp[b] + rot(gq[b], p) - n * (0.5 * gap), n, gap, i); }
+        add(gp[b] + rot(gq[b], p) - n * (0.5 * gap), n, gap, i);
     }
     keep();
 }
@@ -92,7 +92,7 @@ fn capsule_hull(c: vec3f, d: vec3f, r: f32, b: u32) {
         let m = plane(s, f);
         let x = dot(m.xyz, lp) - m.w; let y = dot(m.xyz, lq) - m.w;
         let gap = min(x, y) - r;
-        if gap >= MARGIN { return; }
+        if gap >= margin { between_them = vec4f(-now_flip * rot(gq[b], m.xyz), gap); return; }
         if gap > best { best = gap; n = m.xyz; }
         if x > 0.0 && y > 0.0 { t0 = 2.0; }
         else if x > 0.0 { t0 = max(t0, x / (x - y)); }
@@ -173,7 +173,7 @@ fn face_axis(s: Solid, other: u32, first: bool, to: vec3f, filled: f32) -> vec2f
         let n = plane(s, f);
         if dot(n.xyz, to) - filled - n.w <= best.x + 1e-6 { continue; }
         let gap = face_gap(n, other, first);
-        if gap >= MARGIN { return vec2f(1.0, 0.0); }
+        if gap >= margin { between_them = vec4f(n.xyz, gap); return vec2f(1.0, 0.0); }
         if gap > best.x + 1e-6 { best = vec2f(gap, f32(f)); }
     }
     return best;
@@ -194,13 +194,14 @@ fn hull_hull(ga: u32, gb: u32) {
     let seen = (gp[ga] - gp[gb]) * rb;  // and of a seen from b.
     for (var i = 0u; i < b.nv; i++) { in_a[i] = m * corner(b, i) + to; }
     let fa = face_axis(a, b.nv, true, to, inner(b));
-    if fa.x == 1.0 { return; }
+    if fa.x == 1.0 { between_them = vec4f(now_flip * (ra * between_them.xyz), between_them.w); return; }
     for (var i = 0u; i < a.nv; i++) { in_b[i] = back * corner(a, i) + seen; }
     let fb = face_axis(b, a.nv, false, seen, inner(a));
-    if fb.x == 1.0 { return; }
+    if fb.x == 1.0 { between_them = vec4f(-now_flip * (rb * between_them.xyz), between_them.w); return; }
     let of_a = fb.x <= fa.x + 1e-6;
     let least = select(fb.x, fa.x, of_a);
     let face = u32(select(fb.y, fa.y, of_a));
+    between_them = vec4f(now_flip * select(-(rb * plane(b, face).xyz), ra * plane(a, face).xyz, of_a), least);
 
     // Pairs of edges, in the frame of b.
     var many = 0u;
@@ -235,6 +236,7 @@ fn hull_hull(ga: u32, gb: u32) {
             if gap > best { best = gap; bn = n; bi = i; bk = worthy[j]; }
         }
     }
+    if best > least { between_them = vec4f(now_flip * (rb * bn), best); }
     spots = 0u;
     if best <= least + 1e-3 { hull_faces(a, b, m, of_a, face, ga, gb); }
     if spots == 0u && best > -1e29 {

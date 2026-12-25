@@ -525,3 +525,52 @@ def test_light_balls_carry_heavy_ones():
         at = sim.read("q").reshape(64, 8, 7)[..., :3]
         deep.append(np.maximum((.16 - np.linalg.norm(at[:, i] - at[:, j], axis=-1)).max(1), (.08 - at[..., 2]).max(1)))
     assert np.quantile(deep, .99) < .012, np.quantile(deep, .99)
+
+
+@pytest.mark.parametrize("shape", ["ball", "box", "capsule", "mesh"])
+def test_fast_bodies_do_not_go_through_walls(shape):
+    n, speed = 256, 30
+    w = bb.World(dt=.004, gravity=(0, 0, 0), ground=False)
+    w.fixed.box((.02, 2, 2), at=(0, 0, 0))
+    b = w.body("b", at=(-1, 0, 0), free=True)
+    if shape == "ball":
+        b.sphere(.05, mass=1)
+    elif shape == "box":
+        b.box((.1, .1, .1), mass=1)
+    elif shape == "capsule":
+        b.capsule((0, 0, -.1), (0, 0, .1), radius=.03, mass=1)
+    else:
+        b.mesh([(.06, 0, 0), (-.06, 0, 0), (0, .06, 0), (0, -.06, 0), (0, 0, .06), (0, 0, -.06)], mass=1)
+    s, r = bb.Sim(w, n, device="gpu"), np.random.default_rng(0)
+    q, v = np.tile(s.q0, (n, 1)), np.zeros((n, 6))
+    turn = r.normal(size=(n, 4))
+    q[:, 0], q[:, 3:7], v[:, 0] = -.2 - r.uniform(0, speed * .004, n), turn / np.linalg.norm(turn, axis=1)[:, None], speed
+    s.write(np.ones(n, bool), q, v)
+    for _ in range(12):
+        s.step()
+        assert (s.read("q")[:, 0] < 0).all()
+
+
+def test_fast_hits_keep_momentum_and_gain_no_energy():
+    # Balls that hit each other off center on the way through a step: friction makes them spin.
+    n = 256
+    w = bb.World(dt=.004, gravity=(0, 0, 0), ground=False)
+    for name in "ab":
+        w.body(name, at=(0, 0, 0), free=True).sphere(.05, mass=1)
+    s, r = bb.Sim(w, n, device="gpu"), np.random.default_rng(0)
+    q, v = np.tile(s.q0, (n, 1)), np.zeros((n, 12))
+    q[:, 7], q[:, 1:3], v[:, 0], v[:, 6] = .2 + r.uniform(0, .08, n), r.uniform(-.06, .06, (n, 2)), 10, -10
+    s.write(np.ones(n, bool), q, v)
+
+    def state():
+        q, v = s.read("q").astype(float), s.read("v").astype(float)
+        p, u, spin = q.reshape(n, 2, 7)[:, :, :3], v.reshape(n, 2, 6)[:, :, :3], v.reshape(n, 2, 6)[:, :, 3:]
+        inertia = .4 * .05 ** 2
+        return u.sum(1), (np.cross(p, u) + inertia * spin).sum(1), (u ** 2).sum((1, 2)) + inertia * (spin ** 2).sum((1, 2))
+
+    push, turn, energy = state()
+    for _ in range(8):
+        s.step()
+        p, l, e = state()
+        assert np.abs(p - push).max() < 1e-4 and np.abs(l - turn).max() < 1e-4 and (e < energy * 1.0001).all()
+    assert (np.abs(s.read("v") - v).max(1) > .1).all()  # all of them hit

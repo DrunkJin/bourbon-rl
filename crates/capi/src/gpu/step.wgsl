@@ -130,9 +130,16 @@ var<private> old_at: u32;
 var<private> now_pair: u32;
 var<private> now_flip: f32;
 var<private> lost: u32;
+/// Across which plane the shapes of this pair are apart, seen from the first one, and how far. See look_ahead().
+var<private> between_them: vec4f;
+/// Contacts count up to this gap.
+var<private> margin: f32;
+/// Did any bodies touch only on the way through this step? If not, `late_of` says nothing.
+var<private> any_late: bool;
 
 fn hit(p: vec3f, n: vec3f, gap: f32, feature: u32) {
-    if !(gap < MARGIN) { return; }
+    if gap < between_them.w { between_them = vec4f(n * now_flip, gap); }
+    if !(gap < margin) { return; }
     if nc >= MAXC { lost += 1u; return; }
     set_cpair(nc, now_pair);
     set_ckey(nc, (now_pair << 20u) | (feature & 0xfffffu));
@@ -276,7 +283,9 @@ fn box_box(pa: vec3f, qa: vec4f, ha: vec3f, pb: vec3f, qb: vec4f, hb: vec3f) {
         let s = select(sb[i % 3u], sa[i % 3u], i < 3u);
         if s > fs + 1e-6 { fs = s; face = i; }
     }
-    if fs >= MARGIN { return; }
+    let out = select(rb[face % 3u], ra[face % 3u], face < 3u);
+    between_them = vec4f(select(-out, out, dot(out, d) >= 0.0), fs);
+    if fs >= margin { return; }
     var es = -1e30; var ei = 0u; var ej = 0u; var en = vec3f();
     for (var i = 0u; i < 3u; i++) {
         for (var j = 0u; j < 3u; j++) {
@@ -291,6 +300,7 @@ fn box_box(pa: vec3f, qa: vec4f, ha: vec3f, pb: vec3f, qb: vec4f, hb: vec3f) {
     if es > fs + 1e-3 {
         var n = en;
         if dot(n, d) < 0.0 { n = -n; }
+        between_them = vec4f(n, es);
         var a = pa; var b = pb;
         for (var k = 0u; k < 3u; k++) {
             if k != ei { a += ra[k] * ha[k] * select(-1.0, 1.0, dot(ra[k], n) >= 0.0); }
@@ -406,8 +416,13 @@ fn build_rows() {
         let n = cn_of(c); let t1 = tangent(n);
         let dirs = mat3x3f(n, t1, cross(n, t1));
         let at = c * WIDTH;
-        let la = side_rows(at, a, cp_of(c), dirs, -1.0);
-        let lb = side_rows(at + la, b, cp_of(c), dirs, 1.0);
+        var pa = cp_of(c); var pb = pa;
+        if LOOKS > 1u && any_late {
+            let both = flown(c);
+            pa = seen_from(c, both.x); pb = seen_from(c, both.y);
+        }
+        let la = side_rows(at, a, pa, dirs, -1.0);
+        let lb = side_rows(at + la, b, pb, dirs, 1.0);
         let both = select(vec3u(a, select(b, 0u, lb == 0u), la), vec3u(b, 0u, 0u), la == 0u);
         sides[c] = both.x | both.y << 12u | both.z << 24u;
         let loose = TWO_SIDED && both.y != 0u && tree_of(both.x) != tree_of(both.y);
@@ -691,26 +706,159 @@ fn move_apart() {
     }
 }
 
+/// How a geom of a loose body goes on in this step if nothing touches it: its middle, and how far turning takes any of
+/// its points beyond that. `loose` is the number of its flight plus one, or 0 for what stands still.
+fn going(g: u32, loose: u32, ball: bool) -> vec4f {
+    if loose == 0u { return vec4f(); }
+    let f = flights[loose - 1u];
+    let arm = length(gp[g] - f.com + DT * f.speed);
+    return vec4f(DT * f.speed, DT * length(f.w) * (arm + select(tf[GEOMS + 4u * g + 3u], 0.0, ball)));
+}
+fn go_on(g: u32, loose: u32, p: vec3f, r: vec4f, t: f32) {
+    if loose == 0u { return; }
+    let f = flights[loose - 1u];
+    let com = f.com - DT * f.speed;
+    let turned = rotvec(t * DT * f.w);
+    gp[g] = com + t * DT * f.speed + rot(turned, p - com);
+    gq[g] = qmul(turned, r);
+}
+/// Contacts of one pair. What is fast may be past a thin thing at the end of the step, or deep in a thick one. So fast
+/// pairs without contacts now go on, never further than they may without touching, until they touch. Those contacts act
+/// from then on: see take_back().
+fn look_ahead(i: u32, a: u32, b: u32, go: vec4f, both: vec2u) {
+    let head = nc; let missed = lost;
+    let pa = gp[a]; let qa = gq[a]; let pb = gp[b]; let qb = gq[b];
+    let far = length(go.xyz) + go.w;
+    let fast = far > MARGIN;
+    var t = 0.0;
+    margin = MARGIN;
+    for (var look = 0u; look < LOOKS; look++) {
+        nc = head; lost = missed;
+        between_them = vec4f(0.0, 0.0, 0.0, 1e30);
+        collide(ti[PAIRS + 8u * i + 5u], a, b);
+        if !fast || margin > MARGIN { break; }
+        if nc > head && (look == 0u || between_them.w < TOUCH) {
+            // Other corners may get there in the rest of the step.
+            margin = max((1.0 - t) * far, 1.001 * MARGIN);
+            continue;
+        }
+        let closer = go.w - dot(between_them.xyz, go.xyz);
+        let next = t + max(between_them.w, TOUCH) / max(closer, 1e-9);
+        if !(next < 1.0) { nc = head; lost = missed; break; }
+        t = next;
+        go_on(a, both.x, pa, qa, t);
+        go_on(b, both.y, pb, qb, t);
+    }
+    if t > 0.0 { gp[a] = pa; gq[a] = qa; gp[b] = pb; gq[b] = qb; }
+    if !any_late {
+        if t == 0.0 || nc == head { return; }
+        any_late = true;
+        for (var c = 0u; c < head; c++) { set_late(c, 0.0); }
+    }
+    for (var c = head; c < nc; c++) {
+        set_late(c, t);
+        // What is not there yet has only the rest of the step to come.
+        if t > 0.0 && cgap_of(c) > 0.0 { set_cgap(c, cgap_of(c) / max(1.0 - t, 1e-3)); }
+    }
+}
+fn flown(c: u32) -> vec2u { let k = ti[PAIRS + 8u * cpair_of(c) + 7u]; return vec2u(k, k >> 12u) & vec2u(4095u); }
+/// Velocity of what is at `p` after the part `t` of the step.
+fn going_at(p: vec3f, loose: u32, t: f32) -> vec3f {
+    if loose == 0u { return vec3f(); }
+    let f = flights[loose - 1u];
+    return f.speed + cross(f.w, p - f.com + (1.0 - t) * DT * f.speed);
+}
+/// Only two that touch nothing else can take their impulse from the moment on that they touch. What is caught between
+/// others gets large ones that cancel out, and would jump if they acted at different times. For those the gap is what it
+/// has to be now for them to touch at the end of the step.
+fn part_company() {
+    for (var c = 0u; c < nc; c++) {
+        let t = late_of(c);
+        if t == 0.0 { continue; }
+        let mine = flown(c);
+        var alone = true;
+        for (var d = 0u; d < nc && alone; d++) {
+            if cpair_of(d) == cpair_of(c) { continue; }
+            let pair = PAIRS + 8u * cpair_of(d);
+            let own = PAIRS + 8u * cpair_of(c);
+            // Bodies by their number: the other pair may be one that is never looked at on the way.
+            alone = !((mine.x != 0u && (ti[pair + 2u] == ti[own + 2u] || ti[pair + 3u] == ti[own + 2u]))
+                || (mine.y != 0u && (ti[pair + 2u] == ti[own + 3u] || ti[pair + 3u] == ti[own + 3u])));
+        }
+        if alone { continue; }
+        let p = cp_of(c);
+        var gap = cgap_of(c);
+        if gap > 0.0 { gap *= max(1.0 - t, 1e-3); }
+        set_cgap(c, gap - t * DT * dot(cn_of(c), going_at(p, mine.y, t) - going_at(p, mine.x, t)));
+        var back = vec3f();
+        if mine.x != 0u { back += flights[mine.x - 1u].speed; }
+        if mine.y != 0u { back += flights[mine.y - 1u].speed; }
+        if mine.x != 0u && mine.y != 0u { back *= 0.5; }
+        set_cp(c, p - t * DT * back);
+        set_late(c, 0.0);
+    }
+}
+/// Where a contact is, seen from a body as it is now: until they touched, the body went on without turning much.
+fn seen_from(c: u32, loose: u32) -> vec3f {
+    if loose == 0u { return cp_of(c); }
+    return cp_of(c) - late_of(c) * DT * flights[loose - 1u].speed;
+}
+/// Angular velocity of a body that is turned by `by` and keeps its angular momentum, but gains no energy. `q` is how it lies
+/// before, `inertia` and `inverse` are in its own axes.
+fn turned_spin(q: vec4f, by: vec4f, w: vec3f, inertia: mat3x3f, inverse: mat3x3f) -> vec3f {
+    let momentum = rot(q, inertia * unrot(q, w));
+    let now = qmul(by, q);
+    let next = rot(now, inverse * unrot(now, momentum));
+    let had = dot(momentum, w); let has = dot(momentum, next);
+    return next * sqrt(min(had / max(has, 1e-30), 1.0));
+}
+/// Did any body touch another one on the way?
+var<private> taken: bool;
+/// Impulses of bodies that touched on the way act from then on only.
+fn take_back() {
+    var first = true;
+    for (var c = 0u; c < nc; c++) {
+        let late = late_of(c);
+        if late == 0.0 || all(lam[c] == vec3f()) { continue; }
+        if first && !pushed { set_aside(); }
+        first = false;
+        taken = true;
+        pushed = true;
+        push(c, -late * lam[c]);
+    }
+}
+
 fn advance() {
     dynamics();
+    var fastest = 0.0;
+    if LOOKS > 1u { for (var k = 0u; k < NFLIGHT; k++) { fastest = max(fastest, length(flights[k].speed) + SPAN * length(flights[k].w)); } }
     old_n = nc;
     for (var c = 0u; c < nc; c++) { set_old_key(c, ckey_of(c)); set_old_lam(c, lam[c]); }
-    nc = 0u; old_at = 0u;
+    nc = 0u; old_at = 0u; any_late = false;
     for (var i = 0u; i < NPAIRS; i++) {
         let a = ti[PAIRS + 8u * i]; let b = ti[PAIRS + 8u * i + 1u];
-        let reach = tf[GEOMS + 4u * a + 3u] + tf[GEOMS + 4u * b + 3u] + MARGIN;
+        let loose = ti[PAIRS + 8u * i + 7u];
+        let both = vec2u(loose, loose >> 12u) & vec2u(4095u);
+        var go = vec4f();
+        if loose != 0u && 2.0 * DT * fastest > MARGIN {
+            let ga = going(a, both.x, (loose & (1u << 24u)) != 0u); let gb = going(b, both.y, (loose & (1u << 25u)) != 0u);
+            go = vec4f(gb.xyz - ga.xyz, ga.w + gb.w);
+        }
+        let reach = tf[GEOMS + 4u * a + 3u] + tf[GEOMS + 4u * b + 3u] + max(MARGIN, length(go.xyz) + go.w);
         let d = gp[a] - gp[b];
         if dot(d, d) > reach * reach { continue; }
         while old_at < old_n && (old_key_of(old_at) >> 20u) < i { old_at += 1u; }
         now_pair = i;
         now_flip = 1.0;
         let head = nc;
-        collide(ti[PAIRS + 8u * i + 5u], a, b);
+        look_ahead(i, a, b, go, both);
         recall(head);
     }
+    if LOOKS > 1u && any_late { part_company(); }
     build_rows();
     solve_contacts();
     if pushed { move_apart(); }
+    if LOOKS > 1u { taken = false; if any_late { take_back(); } }
     for (var c = 0u; c < nc; c++) {
         if lam[c].x > 0.0 {
             let n = cn_of(c); let t1 = tangent(n);

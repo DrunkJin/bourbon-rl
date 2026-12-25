@@ -298,7 +298,7 @@ Seconds per training iteration of [hound.py](examples/hound.py) on the M1 (128 x
   slow next to it, like the one with the T4, where only physics was timed. `bb.train(bb.make(Walk, 1024), device="gpu")` keeps the physics on the CPU.
 - Your task code (`observe`, `reward`, ...) stays on the CPU.
 - Numbers have single precision, and hard impacts are solved with fewer passes than on the CPU.
-  Fast boxes and meshes can still pass through thin things there. The CPU checks for that.
+  Fast bodies do not go through thin walls, but what spins fast after a hit overlaps more than on the CPU.
   A step takes 10 passes by default, up to 40 where bodies lie on each other, and up to 160 where light ones carry
   others hundreds of times as heavy. Towers of eight boxes stand;
   for higher ones raise `solver_iterations`. Heaps of 48 boxes run on an M1. If a copy needs more
