@@ -706,20 +706,26 @@ fn move_apart() {
     }
 }
 
-/// How a geom of a loose body goes on in this step if nothing touches it: its middle, and how far turning takes any of
-/// its points beyond that. `loose` is the number of its flight plus one, or 0 for what stands still.
+/// How a geom goes on in this step if nothing touches it: the center of mass of its body, and how far turning takes any of
+/// its points beyond that. `loose` is the number of its flight plus one, or 0 for what stands still. Behind the NSPIN loose
+/// bodies come those on joints.
 fn going(g: u32, loose: u32, ball: bool) -> vec4f {
     if loose == 0u { return vec4f(); }
     let f = flights[loose - 1u];
     let arm = length(gp[g] - f.com + DT * f.speed);
-    return vec4f(DT * f.speed, DT * length(f.w) * (arm + select(tf[GEOMS + 4u * g + 3u], 0.0, ball)));
+    var turned = arm + select(tf[GEOMS + 4u * g + 3u], 0.0, ball);
+    if loose > NSPIN { turned += DT * length(f.speed); }
+    return vec4f(DT * f.speed, DT * length(f.w) * turned);
 }
 fn go_on(g: u32, loose: u32, p: vec3f, r: vec4f, t: f32) {
     if loose == 0u { return; }
     let f = flights[loose - 1u];
     let com = f.com - DT * f.speed;
     let turned = rotvec(t * DT * f.w);
-    gp[g] = com + t * DT * f.speed + rot(turned, p - com);
+    var way = t * DT * f.speed;
+    // Joints lead it along an arc.
+    if loose > NSPIN { way += 0.5 * t * DT * cross(f.w, way); }
+    gp[g] = com + way + rot(turned, p - com);
     gq[g] = qmul(turned, r);
 }
 /// Contacts of one pair. What is fast may be past a thin thing at the end of the step, or deep in a thick one. So fast
@@ -768,6 +774,10 @@ fn going_at(p: vec3f, loose: u32, t: f32) -> vec3f {
     let f = flights[loose - 1u];
     return f.speed + cross(f.w, p - f.com + (1.0 - t) * DT * f.speed);
 }
+/// Are two bodies the same, or joined?
+fn tied_to(a: u32, b: u32) -> bool {
+    return a == b || (ti[CHAIN + 2u * a + 1u] != 0u && ti[CHAIN + 2u * b + 1u] != 0u && tree_of(a) == tree_of(b));
+}
 /// Only two that touch nothing else can take their impulse from the moment on that they touch. What is caught between
 /// others gets large ones that cancel out, and would jump if they acted at different times. For those the gap is what it
 /// has to be now for them to touch at the end of the step.
@@ -782,8 +792,8 @@ fn part_company() {
             let pair = PAIRS + 8u * cpair_of(d);
             let own = PAIRS + 8u * cpair_of(c);
             // Bodies by their number: the other pair may be one that is never looked at on the way.
-            alone = !((mine.x != 0u && (ti[pair + 2u] == ti[own + 2u] || ti[pair + 3u] == ti[own + 2u]))
-                || (mine.y != 0u && (ti[pair + 2u] == ti[own + 3u] || ti[pair + 3u] == ti[own + 3u])));
+            alone = !((mine.x != 0u && (tied_to(ti[pair + 2u], ti[own + 2u]) || tied_to(ti[pair + 3u], ti[own + 2u])))
+                || (mine.y != 0u && (tied_to(ti[pair + 2u], ti[own + 3u]) || tied_to(ti[pair + 3u], ti[own + 3u]))));
         }
         if alone { continue; }
         let p = cp_of(c);
@@ -791,16 +801,17 @@ fn part_company() {
         if gap > 0.0 { gap *= max(1.0 - t, 1e-3); }
         set_cgap(c, gap - t * DT * dot(cn_of(c), going_at(p, mine.y, t) - going_at(p, mine.x, t)));
         var back = vec3f();
-        if mine.x != 0u { back += flights[mine.x - 1u].speed; }
-        if mine.y != 0u { back += flights[mine.y - 1u].speed; }
+        if mine.x > NSPIN { back += going_at(p, mine.x, t); } else if mine.x != 0u { back += flights[mine.x - 1u].speed; }
+        if mine.y > NSPIN { back += going_at(p, mine.y, t); } else if mine.y != 0u { back += flights[mine.y - 1u].speed; }
         if mine.x != 0u && mine.y != 0u { back *= 0.5; }
         set_cp(c, p - t * DT * back);
         set_late(c, 0.0);
     }
 }
-/// Where a contact is, seen from a body as it is now: until they touched, the body went on without turning much.
+/// Where a contact is, seen from a body as it is now: until they touched, the body went on without turning much. One on
+/// joints turned about them instead, and they hardly moved.
 fn seen_from(c: u32, loose: u32) -> vec3f {
-    if loose == 0u { return cp_of(c); }
+    if loose == 0u || loose > NSPIN { return cp_of(c); }
     return cp_of(c) - late_of(c) * DT * flights[loose - 1u].speed;
 }
 /// Angular velocity of a body that is turned by `by` and keeps its angular momentum, but gains no energy. `q` is how it lies
@@ -817,6 +828,7 @@ var<private> taken: bool;
 /// Impulses of bodies that touched on the way act from then on only.
 fn take_back() {
     var first = true;
+    for (var t = 0u; t < NTREE; t++) { parts[t] = vec2f(); }
     for (var c = 0u; c < nc; c++) {
         let late = late_of(c);
         if late == 0.0 || all(lam[c] == vec3f()) { continue; }
@@ -825,7 +837,11 @@ fn take_back() {
         taken = true;
         pushed = true;
         push(c, -late * lam[c]);
+        let both = flown(c); let pair = PAIRS + 8u * cpair_of(c);
+        if both.x > NSPIN { parts[tree_of(ti[pair + 2u])].x = late; }
+        if both.y > NSPIN { parts[tree_of(ti[pair + 3u])].x = late; }
     }
+    if taken { take_back_limits(); }
 }
 
 fn advance() {
@@ -857,6 +873,7 @@ fn advance() {
     if LOOKS > 1u && any_late { part_company(); }
     build_rows();
     solve_contacts();
+    if LOOKS > 1u && any_late { keep_limits(); }
     if pushed { move_apart(); }
     if LOOKS > 1u { taken = false; if any_late { take_back(); } }
     for (var c = 0u; c < nc; c++) {

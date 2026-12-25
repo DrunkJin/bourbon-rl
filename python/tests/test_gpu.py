@@ -551,6 +551,31 @@ def test_fast_bodies_do_not_go_through_walls(shape):
         assert (s.read("q")[:, 0] < 0).all()
 
 
+@pytest.mark.parametrize("held", [False, True])
+def test_fast_balls_do_not_go_through_arms(held):
+    # A paddle on an arm swings at the ball, or dry friction holds the arm: then it must not give way.
+    n, swing = 256, 0 if held else 20
+    w = bb.World(dt=.004, gravity=(0, 0, 0), ground=False)
+    arm = w.body("arm", at=(0, 0, 0)).hinge("swing", axis="y", friction=1e4 if held else 0)
+    arm.capsule((0, 0, 0), (0, 0, .4), radius=.015, mass=.5).box((.01, .16, .16), at=(0, 0, .5), mass=.1)
+    w.body("ball", at=(1, 0, .5), free=True).sphere(.02, mass=.003, bounce=.8)
+    for speed in (10, 40):
+        found = []
+        for device in ("cpu", "gpu"):
+            s = bb.Sim(w, n, device=device)
+            q, v, time = np.tile(s.q0, (n, 1)), np.zeros((n, s.nv)), .024 + np.linspace(0, .004, n)
+            q[:, 0], q[:, 1], v[:, 0], v[:, 1] = -swing * time, speed * time + .025, swing, -speed
+            s.write(np.ones(n, bool), q, v)
+            for _ in range(12):
+                s.step()
+            found.append((s.read("q"), s.read("v")))
+        (_, cpu), (q, gpu) = found
+        assert (gpu[:, 1] > .7 * speed).all()
+        np.testing.assert_allclose(gpu[:, 1], cpu[:, 1], rtol=.01)
+        if held:
+            assert np.abs(q[:, 0]).max() < 1e-3
+
+
 def test_fast_hits_keep_momentum_and_gain_no_energy():
     # Balls that hit each other off center on the way through a step: friction makes them spin.
     n = 256

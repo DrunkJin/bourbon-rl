@@ -152,21 +152,38 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     let mut kinds: Vec<(u32, u32)> = vec![];
     let pairs = ints.len();
     let mut floats: Vec<f32> = vec![];
-    // Which loose bodies the shapes of a pair belong to, and whether they are balls around the center of mass, if the pair
+    // Bodies on joints that a loose body may meet. They get flights as well, behind those of the loose bodies.
+    let spin_of = |b: usize| m.spins.iter().position(|s| m.joints[s.joint].body == b);
+    let jointed = |b: usize| !chains[b].is_empty() && spin_of(b).is_none() && !(extras.bases && still.contains(&m.root_of(b)));
+    let mut links: Vec<usize> = m.pairs.iter().map(|&(a, b)| (m.geoms[a].body, m.geoms[b].body))
+        .flat_map(|(a, b)| [(a, b), (b, a)])
+        .filter(|&(a, b)| jointed(a) && spin_of(b).is_some())
+        .map(|(a, _)| a)
+        .collect();
+    links.sort_unstable();
+    links.dedup();
+    // Which of these the shapes of a pair belong to, and whether they are balls around the center of mass, if the pair
     // is one for `look_ahead`: 0 for all others.
     let loose = |a: usize, b: usize| {
         let mut both = 0;
+        if [a, b].iter().all(|g| spin_of(m.geoms[*g].body).is_none()) {
+            return 0;
+        }
         for (i, g) in [a, b].into_iter().enumerate() {
             let g = &m.geoms[g];
-            match m.spins.iter().position(|s| m.joints[s.joint].body == g.body) {
+            match spin_of(g.body) {
                 _ if matches!(g.shape, Shape::Terrain) => return 0,
                 Some(k) => both |= (k as u32 + 1) << (12 * i),
+                None if jointed(g.body) => {
+                    both |= ((m.spins.len() + links.binary_search(&g.body).unwrap()) as u32 + 1) << (12 * i);
+                    continue;
+                }
                 None if g.body == WORLD || !extras.bases && m.stands_still(g.body) => {}
                 None => return 0,
             }
             both |= (matches!(g.shape, Shape::Sphere { .. }) as u32) << (24 + i);
         }
-        if both & 0xffffff == 0 { 0 } else { both }
+        both
     };
     let (mut width, mut possible) = (1, 0);
     for (&(a, b), friction) in m.pairs.iter().zip(&m.pair_friction) {
@@ -291,10 +308,9 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     }
     writeln!(s, "const TWO_SIDED = {two};\nconst BOUNCY = {};", bouncy(m)).unwrap();
     let g = m.gravity.norm();
-    // No point of a loose body is further from its center of mass.
-    let span = m.spins.iter().flat_map(|s| {
-        let body = m.joints[s.joint].body;
-        m.geoms.iter().filter(move |g| g.body == body).map(|g| (g.local.p - s.com).norm() + g.shape.bounding_radius())
+    // No point of a body that has a flight is further from its center of mass.
+    let span = m.spins.iter().map(|s| (m.joints[s.joint].body, s.com)).chain(links.iter().map(|&b| (b, m.bodies[b].com))).flat_map(|(body, com)| {
+        m.geoms.iter().filter(move |g| g.body == body).map(move |g| (g.local.p - com).norm() + g.shape.bounding_radius())
     }).fold(0.0, f64::max);
     let looks = if (0..m.pairs.len()).any(|i| ints[pairs + 8 * i + 7] != 0) { LOOKS } else { 1 };
     for (name, x) in [
@@ -311,7 +327,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         ("KEYS", key_at), ("BASES", bases_at), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb), ("STACKED", STACKED),
         ("PUSH_ITERATIONS", m.solver_iterations.div_ceil(4 * PASSES).max(1)),
         ("NLIMIT", limited.len()), ("NDRY", dry.len()), ("LIMITS", limit_at), ("LIMITF", limit_f), ("LWIDTH", limit_width),
-        ("TREE", tree_at), ("LOOKS", looks), ("NFLIGHT", m.spins.len()), ("NTREE", trees.iter().max().map_or(1, |t| t + 1)),
+        ("TREE", tree_at), ("LOOKS", looks), ("NSPIN", m.spins.len()), ("NFLIGHT", m.spins.len() + links.len()), ("NTREE", trees.iter().max().map_or(1, |t| t + 1)),
     ] {
         writeln!(s, "const {name} = {x}u;").unwrap();
     }
@@ -326,7 +342,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
          var<private> touch: array<vec4f, {}>;\n\
          var<private> aside: array<f32, NW>;\nvar<private> shift: array<f32, {}>;\nvar<private> flights: array<Flight, {}>;\n\
          var<private> base: array<f32, {}>;\n",
-        m.nq.max(1), nonzero.max(1), geoms.len().max(1), geoms.len().max(1), touches.len().max(1), if bouncy(m) { nv.max(1) } else { 1 }, m.spins.len().max(1),
+        m.nq.max(1), nonzero.max(1), geoms.len().max(1), geoms.len().max(1), touches.len().max(1), if bouncy(m) { nv.max(1) } else { 1 }, (m.spins.len() + links.len()).max(1),
         (13 * still.len()).max(1),
     ).unwrap();
     let mut at = parts_at;
@@ -399,7 +415,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         s.push_str("    for (var k = 0u; k < NBASE; k++) { state[(BASES + k) * n + env] = base[k]; }\n");
     }
     s.push_str("}\n");
-    w.dynamics(&mut s, &geoms, wrench_at, move_at);
+    w.dynamics(&mut s, &geoms, &links, wrench_at, move_at);
     w.finish(&mut s);
     w.outputs(&mut s, touches.len());
     w.drift(&mut s);
@@ -447,6 +463,8 @@ fn shrink_limits() {}
 fn jump_limits(beta: f32, keep: f32) {}
 fn need_limits() -> f32 { return 0.0; }
 fn part_limits() -> vec2f { return vec2f(); }
+fn keep_limits() {}
+fn take_back_limits() {}
 ";
 
 /// Pick the collision routine of a pair of shapes; the normal points from the first to the second.
@@ -590,7 +608,7 @@ impl Writer<'_> {
     }
 
     /// Unconstrained new velocity as `w`, and what the contacts need: axes, factor, shape poses.
-    fn dynamics(&self, s: &mut String, geoms: &[usize], wrench_at: usize, move_at: usize) {
+    fn dynamics(&self, s: &mut String, geoms: &[usize], links: &[usize], wrench_at: usize, move_at: usize) {
         let m = self.m;
         let (nb, dt) = (m.bodies.len(), m.dt);
         s.push_str("fn dynamics() {\n");
@@ -723,6 +741,18 @@ impl Writer<'_> {
                     writeln!(s, "    shift[{k}] -= w[{k}];").unwrap();
                 }
             }
+        }
+        // How the bodies on joints go on that loose ones may meet.
+        let mut dofs: Vec<usize> = links.iter().flat_map(|&b| self.chains[b].iter().copied()).collect();
+        dofs.sort_unstable();
+        dofs.dedup();
+        for &d in &dofs {
+            self.velocity(s, d);
+        }
+        for (n, &b) in links.iter().enumerate() {
+            let sum = |axis: &str| self.chains[b].iter().map(|d| format!("{axis}[{d}] * v{d}")).collect::<Vec<_>>().join(" + ");
+            writeln!(s, "    let ta{b} = {};\n    let tl{b} = {} + cross(ta{b}, com{b});", sum("sa"), sum("sl")).unwrap();
+            writeln!(s, "    flights[{}] = Flight(org[{b}] + com{b} + DT * tl{b}, vec4f(), tl{b}, ta{b}, vec3f(), vec4f(), vec3f(), vec3f());", m.spins.len() + n).unwrap();
         }
         if self.extras.bases {
             for i in 0..self.still.len() {

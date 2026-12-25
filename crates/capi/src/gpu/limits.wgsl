@@ -80,6 +80,16 @@ fn work_limits() {
 fn shrink_limits() {
     for (var l = 0u; l < nl; l++) { llam[l].x *= parts[ti[TREE + ti[LIMITS + 4u * ljoint[l] + 2u]]].x; }
 }
+/// The impulses of the step, for take_back_limits(): move_apart() needs their place.
+var<private> lkept: array<f32, ROWS>;
+fn keep_limits() { for (var l = 0u; l < nl; l++) { lkept[l] = llam[l].x; } }
+/// What holds a joint answers a hit when it comes: see take_back(). `parts` has the time of that for each tree.
+fn take_back_limits() {
+    for (var l = 0u; l < nl; l++) {
+        let late = parts[ti[TREE + ti[LIMITS + 4u * ljoint[l] + 2u]]].x;
+        if late != 0.0 && lkept[l] != 0.0 { push_limit(l, -late * lkept[l]); }
+    }
+}
 /// The same for move_apart(). First how fast each limit still has to open, and the largest such speed.
 fn need_limits() -> f32 {
     var largest = 0.0;
