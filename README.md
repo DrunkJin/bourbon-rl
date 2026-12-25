@@ -291,6 +291,8 @@ Seconds per training iteration of [hound.py](examples/hound.py) on the M1 (128 x
 - Numbers have single precision, and hard impacts are solved with fewer passes than on the CPU.
   Fast boxes and meshes can still pass through thin things there, and bounces in several places at once
   can gain energy. The CPU checks for both.
+  A step takes 10 passes by default, and up to 40 where bodies lie on each other. Towers of eight boxes stand;
+  for higher ones raise `solver_iterations`.
   Learning takes the same steps as on the CPU. Rounding can
   still move a policy by some percent: PPO cuts off samples at a sharp edge, and one may fall on the other side.
 - It runs `@bourbon.task` classes with everything they can do, except `integrator="rk4"`. Built-in tasks

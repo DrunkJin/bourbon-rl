@@ -375,3 +375,34 @@ def test_only_the_learning_on_the_gpu(tmp_path):
     env = bb.make(Stay, 64)
     assert len(bb.train(env, 2, device="gpu", dir=tmp_path, verbose=False).history) == 2
     assert "(" in bb.gpu_name()
+
+
+def heap(masses, sizes, gap, shift=0.0, count=16):
+    w = bb.World(dt=0.004, ground=True)
+    for i, (m, s) in enumerate(zip(masses, sizes)):
+        w.body(f"b{i}", at=(shift * i, 0, gap + (gap + s) * i + s / 2), free=True).box((s, s, s), mass=m)
+    return bb.Sim(w, count, device="gpu")
+
+
+def test_a_tower_of_eight_boxes_stands():
+    s = heap([1.0] * 8, [0.2] * 8, 0.01, shift=0.02)
+    v = s.read("v")
+    v += np.random.default_rng(3).normal(0, 0.02, v.shape)
+    s.write(np.ones(16, bool), s.read("q"), v)
+    s.step(substeps=300)
+    z = s.read("q").reshape(16, 8, 7)[..., 2]
+    assert np.abs(z - (0.1 + 0.2 * np.arange(8))).max() < 0.01
+
+
+def test_heavy_bodies_on_light_ones_gain_no_energy():
+    mass, size = np.array([0.1, 100.0] * 3), [0.15, 0.2] * 3
+    s = heap(mass, size, 0.1, shift=0.03)
+    last = None
+    for _ in range(250):
+        s.step()
+        q, v = (s.read(x).astype(float).reshape(16, 6, -1) for x in "qv")
+        moving = (v[..., :3] ** 2).sum(-1) / 2 + np.array(size) ** 2 / 12 * (v[..., 3:] ** 2).sum(-1)
+        energy = (mass * (moving + 9.81 * q[..., 2])).sum(1)
+        # As much as lifts all bodies by 2 mm.
+        assert last is None or (energy - last).max() < mass.sum() * 9.81 * 0.002
+        last = energy

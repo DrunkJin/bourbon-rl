@@ -421,8 +421,11 @@ fn push(c: u32, d: vec3f) {
     push_on(side.x, rows_at(at), d);
     if TWO_SIDED && side.y != 0u { push_on(side.y, rows_at(at + side.z), d); }
 }
+/// Contacts between bodies that no joints connect.
+var<private> stacked: u32;
 fn build_rows() {
     pushed = false;
+    stacked = 0u;
     for (var c = 0u; c < nc; c++) {
         let pair = PAIRS + 8u * cpair[c];
         let a = ti[pair + 2u]; let b = ti[pair + 3u];
@@ -433,6 +436,7 @@ fn build_rows() {
         let lb = side_rows(at + la, b, cp[c], dirs, 1.0);
         let both = select(vec3u(a, select(b, 0u, lb == 0u), la), vec3u(b, 0u, 0u), la == 0u);
         sides[c] = both.x | both.y << 12u | both.z << 24u;
+        if TWO_SIDED && both.y != 0u && tree_of(both.x) != tree_of(both.y) { stacked += 1u; }
         // Joints that carry both sides.
         for (var k = 0u; k < ti[pair + 4u]; k++) {
             y[at + la + k] += y[at + k];
@@ -516,7 +520,9 @@ fn solve_contacts() {
     // Nonlinear conjugate gradient step between the sweeps. Each contact takes its part of it when the next
     // sweep comes to it, so that its numbers are read once.
     var beta = 0.0; var keep = 0.0;
-    for (var it = 0u; it < ITERATIONS; it++) {
+    // Loads take many passes to get down through a stack.
+    let most = ITERATIONS * min(1u + stacked / 4u, STACKED);
+    for (var it = 0u; it < most; it++) {
         var energy = 0.0; var change = 0.0;
         if limits {
             let r = sweep_limits();
@@ -571,7 +577,7 @@ fn solve_contacts() {
         }
         iterations += 1u;
         if change <= TOLERANCE { return; }
-        if it + 1u == ITERATIONS { break; }
+        if it + 1u == most { break; }
         beta = energy / last;
         last = energy;
         if it == 0u || !(beta <= 1.0) { beta = 0.0; }

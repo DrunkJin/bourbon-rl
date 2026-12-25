@@ -260,7 +260,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         ("NQ", m.nq), ("NV", nv), ("NW", nv.max(1)), ("NPAIRS", m.pairs.len()), ("MAXC", most), ("WIDTH", width),
         ("YSIZE", most * width + deepest), ("DEPTH", deepest), ("NBASE", 13 * still.len()), ("NTOUCH", touches.len()), ("CHAIN", 0),
         ("LROW", lrow), ("PAIRS", pairs), ("PAIRF", 0), ("GEOMS", geom_at), ("COUNT", count_at),
-        ("KEYS", key_at), ("BASES", bases_at), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb),
+        ("KEYS", key_at), ("BASES", bases_at), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb), ("STACKED", STACKED),
         ("PUSH_ITERATIONS", m.solver_iterations.div_ceil(4 * PASSES).max(1)),
         ("NLIMIT", limited.len()), ("NDRY", dry.len()), ("LIMITS", limit_at), ("LIMITF", limit_f), ("LWIDTH", limit_width),
         ("TREE", tree_at), ("NTREE", trees.iter().max().map_or(1, |t| t + 1)),
@@ -354,9 +354,10 @@ fn trees(m: &Model) -> Vec<usize> {
 }
 
 /// All copies in a group wait for the slowest one, so each step does a fifth of the passes the CPU
-/// may do: 10 by default. The next steps continue where it stopped. Moving bodies apart gets a quarter of
+/// may do: 10 by default, and up to 4 times as many where bodies lie on each other. The next steps continue where it stopped. Moving bodies apart gets a quarter of
 /// them: few copies need it at a time, but all in the group wait.
 const PASSES: usize = 5;
+const STACKED: usize = 4;
 /// Contacts are solved once a pass changes no contact speed by more than this part of what gravity
 /// adds in a step. Single precision allows no more.
 const TOLERANCE: f64 = 1e-3;
