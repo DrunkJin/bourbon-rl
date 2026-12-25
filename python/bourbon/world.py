@@ -23,6 +23,14 @@ PLANE, SPHERE, CAPSULE, BOX, HULL = 0, 1, 2, 3, 4
 GROUND = (0, -1)  # Stands for the ground or terrain among (body, shape) numbers.
 
 
+def read_xml(source, text=False):
+    """The first element of an XML file, or of the text itself."""
+    try:
+        return ET.fromstring(source) if text else ET.parse(source).getroot()
+    except ET.ParseError as e:
+        raise ValueError(f"{'the text' if text else source} is not complete XML: {e}") from None
+
+
 def _axis(a):
     if isinstance(a, str):
         if a not in AXES:
@@ -404,7 +412,7 @@ def load_urdf(source, floating=True, at=(0, 0, 0), skip_meshes=False, cylinders=
     `options` go to World.
     """
     text = str(source).lstrip().startswith("<")
-    root = ET.fromstring(source) if text else ET.parse(source).getroot()
+    root = read_xml(source, text)
     if root.tag != "robot":
         raise ValueError(f"{'the text' if text else source} is not URDF")
     if cylinders not in ("capsule", "hull"):

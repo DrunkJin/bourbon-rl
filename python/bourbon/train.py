@@ -11,7 +11,7 @@ import numpy as np
 
 from . import _lib
 from ._lib import Handle, array, encode, lib
-from .env import Env, join, make, parts, split
+from .env import Env, join, make, parts, split, tasks
 from .gym import is_gym
 
 RECORD = ("off", "replay", "video", "both")
@@ -20,7 +20,8 @@ PRESETS = {"quick": 0.5, "normal": 1.0, "long": 3.0}
 
 
 def _config(num_envs, threads, seed, settings):
-    c = _lib.Config(envs=num_envs or 0, threads=threads, seed=seed)
+    # To the library a seed of 0 is "not given" and the same as 1.
+    c = _lib.Config(envs=num_envs or 0, threads=threads, seed=seed or 1 << 63)
     hidden = settings.pop("hidden", None)
     if hidden is not None:
         try:
@@ -35,6 +36,13 @@ def _config(num_envs, threads, seed, settings):
     for k, v in settings.items():
         if k not in names:
             raise TypeError(f"unknown setting {k!r}; available: {', '.join(sorted(names))}, hidden")
+        if v == 0:
+            # The library takes 0 as "not given". Where 0 means something, the least there is does the same.
+            if k not in ("gamma", "lam", "entropy"):
+                raise ValueError(f"{k} must be more than 0")
+            v = 1e-30
+        elif isinstance(getattr(c, k, None), int) and v < 0:
+            raise ValueError(f"{k} must be at least 1, not {v!r}")
         setattr(c, "lambda_" if k == "lam" else k, v)
     return c
 
@@ -144,6 +152,8 @@ class Policy:
 
     def __call__(self, obs):
         o = np.ascontiguousarray(obs, np.float32)
+        if not np.isfinite(o).all():
+            raise ValueError("observations contain nan or inf")
         rows = o.reshape(-1, self.obs_dim) if o.ndim == 1 else o
         rows = array(rows, np.float32, (len(rows), self.obs_dim), "observations")
         a = np.empty((len(rows), self.act_dim), np.float32)
@@ -319,7 +329,8 @@ def train(task, iterations=None, num_envs=None, preset="normal", dir=None, resum
 def _default_iterations(task):
     n = lib.rl_task_iterations(encode(task))
     if n == 0:
-        raise ValueError(f"unknown task {task!r}")
+        raise ValueError(f"unknown task {task!r}; built in are {', '.join(tasks())}. Give your own as its "
+                         "class, and one of Gymnasium as gym.make(name)")
     return n
 
 

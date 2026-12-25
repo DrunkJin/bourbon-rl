@@ -492,6 +492,36 @@ def test_likely_mistakes_are_named():
     bb.make(bb.task(cart())(ZeroOrOne), 2).step(np.zeros((2, 1)))
 
 
+def test_a_zero_is_no_missing_value(tmp_path):
+    def rewards(**k):
+        return [h["reward_per_step"] for h in bb.train("cartpole", 2, num_envs=32, dir=tmp_path, verbose=False, **k).history]
+
+    assert rewards(seed=0) != rewards(seed=1) and rewards(seed=0) == rewards(seed=0)
+
+    def spread(**k):  # Of the choices after updates in which all rewards are equal: only entropy acts.
+        l = bb.Learner(1, choices=(2,), num_envs=64, horizon=8, learning_rate=.01, **k)
+        for _ in range(3):
+            for _ in range(8):
+                l.act(np.ones((64, 1)))
+                l.record(np.zeros(64), np.ones(64, bool), np.zeros(64, bool), np.ones((64, 1)))
+            l.update(np.ones((64, 1)))
+        l.save(tmp_path / "p.policy")
+        return (tmp_path / "p.policy").read_bytes()
+
+    assert spread(entropy=0) != spread() and spread(entropy=0.01) == spread()
+    for name in ("horizon", "minibatches", "epochs", "clip", "learning_rate", "target_kl"):
+        with pytest.raises(ValueError, match=f"{name} must be more than 0"):
+            bb.Learner(3, 1, **{name: 0})
+    with pytest.raises(ValueError, match="built in are cartpole"):
+        bb.train("cartpol", 1)
+    with pytest.raises(ValueError, match="nan or inf"):
+        bb.Learner(3, 1).policy()(np.full((1, 3), np.nan))
+    (tmp_path / "cut.xml").write_text("<mujoco><worldbody>")
+    for load in (bb.load_mjcf, bb.load_urdf):
+        with pytest.raises(ValueError, match="cut.xml is not complete XML"):
+            load(tmp_path / "cut.xml")
+
+
 def test_a_resumed_run_keeps_its_log_and_a_wrong_network_is_explained(tmp_path):
     def rows(name="log.csv"):
         return [line.split(",")[0] for line in (tmp_path / name).read_text().splitlines()]
