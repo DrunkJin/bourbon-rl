@@ -365,7 +365,8 @@ fn box_box(pa: vec3f, qa: vec4f, ha: vec3f, pb: vec3f, qb: vec4f, hb: vec3f) {
 // wide as the chain of joints behind the contact.
 var<private> y: array<vec3f, YSIZE>;
 /// Bodies of each contact that move, and where the rows of the second one start.
-var<private> sides: array<vec3u, MAXC>;
+var<private> sides: array<u32, MAXC>;
+fn sides_of(c: u32) -> vec3u { return (vec3u(sides[c]) >> vec3u(0u, 12u, 24u)) & vec3u(4095u, 4095u, 255u); }
 /// Wanted velocity, then the inverse of what the contact feels of its own impulse along the normal.
 var<private> want: array<vec4f, MAXC>;
 /// That inverse for both tangents, and what they feel of the normal impulse.
@@ -410,13 +411,13 @@ fn side_rows(at: u32, body: u32, p: vec3f, dirs: mat3x3f, sign: f32) -> u32 {
     return len;
 }
 fn velocity(c: u32) -> vec3f {
-    let side = sides[c]; let at = c * WIDTH;
+    let side = sides_of(c); let at = c * WIDTH;
     var s = speed_of(side.x, rows_at(at));
     if TWO_SIDED && side.y != 0u { s += speed_of(side.y, rows_at(at + side.z)); }
     return s;
 }
 fn push(c: u32, d: vec3f) {
-    let side = sides[c]; let at = c * WIDTH;
+    let side = sides_of(c); let at = c * WIDTH;
     push_on(side.x, rows_at(at), d);
     if TWO_SIDED && side.y != 0u { push_on(side.y, rows_at(at + side.z), d); }
 }
@@ -430,7 +431,8 @@ fn build_rows() {
         let at = c * WIDTH;
         let la = side_rows(at, a, cp[c], dirs, -1.0);
         let lb = side_rows(at + la, b, cp[c], dirs, 1.0);
-        sides[c] = select(vec3u(a, select(b, 0u, lb == 0u), la), vec3u(b, 0u, 0u), la == 0u);
+        let both = select(vec3u(a, select(b, 0u, lb == 0u), la), vec3u(b, 0u, 0u), la == 0u);
+        sides[c] = both.x | both.y << 12u | both.z << 24u;
         // Joints that carry both sides.
         for (var k = 0u; k < ti[pair + 4u]; k++) {
             y[at + la + k] += y[at + k];
@@ -460,7 +462,50 @@ fn build_rows() {
         approach[c] = -speed;
     }
 }
+/// For each tree: work and square of what the impulses changed, then in `x` the part of them to take. And the least number
+/// of the trees that hang together with it.
+var<private> parts: array<vec2f, NTREE>;
+var<private> tied: array<u32, NTREE>;
+fn tree_of(body: u32) -> u32 { return ti[TREE + ti[ti[CHAIN + 2u * body]]]; }
+fn first_tied(tree: u32) -> u32 {
+    var t = tree;
+    while tied[t] != t { t = tied[t]; }
+    return t;
+}
+/// Unfinished impulses may do more work than there is to do: then take the part of them that is best. As `weaken` on the CPU.
+fn weaken() {
+    for (var t = 0u; t < NTREE; t++) { parts[t] = vec2f(); tied[t] = t; }
+    gained();
+    work_limits();
+    for (var c = 0u; c < nc; c++) {
+        if lam[c].x == 0.0 { continue; }
+        let side = sides_of(c);
+        let t = tree_of(side.x);
+        parts[t].x -= dot(lam[c], want[c].xyz);
+        if TWO_SIDED && side.y != 0u {
+            let one = first_tied(t); let other = first_tied(tree_of(side.y));
+            tied[max(one, other)] = min(one, other);
+        }
+    }
+    for (var t = 0u; t < NTREE; t++) {
+        tied[t] = first_tied(t);
+        if tied[t] != t { parts[tied[t]] += parts[t]; }
+    }
+    var weak = false;
+    for (var t = 0u; t < NTREE; t++) {
+        if tied[t] != t { parts[t] = parts[tied[t]]; continue; }
+        let square = parts[t].y; let linear = parts[t].x;
+        let gains = 0.5 * square + linear > 0.0;
+        weak |= gains;
+        parts[t].x = select(1.0, clamp(-linear / square, 0.0, 1.0), gains);
+    }
+    if !weak { return; }
+    shrink();
+    shrink_limits();
+    for (var c = 0u; c < nc; c++) { lam[c] *= parts[tree_of(sides_of(c).x)].x; }
+}
 fn solve_contacts() {
+    keep_free();
     for (var c = 0u; c < nc; c++) {
         if lam[c].x != 0.0 { push(c, lam[c]); }
     }
@@ -478,7 +523,7 @@ fn solve_contacts() {
             energy = r.x; change = r.y;
         }
         for (var c = 0u; c < nc; c++) {
-            let side = sides[c]; let at = c * WIDTH;
+            let side = sides_of(c); let at = c * WIDTH;
             let goal_of = want[c]; let more = across[c]; let along = search[c];
             let jump = beta * along.xyz;
             let old = lam[c] + jump;
@@ -525,7 +570,8 @@ fn solve_contacts() {
             }
         }
         iterations += 1u;
-        if change <= TOLERANCE || it + 1u == ITERATIONS { break; }
+        if change <= TOLERANCE { return; }
+        if it + 1u == ITERATIONS { break; }
         beta = energy / last;
         last = energy;
         if it == 0u || !(beta <= 1.0) { beta = 0.0; }
@@ -533,6 +579,7 @@ fn solve_contacts() {
         jump_limits(beta, keep);
         leap(beta, keep);
     }
+    weaken();
 }
 
 /// Find how bodies that sank into each other move apart: the smallest motion that opens each contact and

@@ -221,6 +221,9 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         floats.extend([lo as f32, hi as f32]);
     }
     floats.extend(dry.iter().map(|j| (j.friction * m.dt) as f32));
+    let trees = trees(m);
+    let tree_at = ints.len();
+    ints.extend(trees.iter().map(|t| *t as u32));
     let (count_at, key_at) = (m.nq + nv, m.nq + nv + 1);
     let bases_at = key_at + 4 * most;
     let state = bases_at + 13 * still.len();
@@ -260,6 +263,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         ("KEYS", key_at), ("BASES", bases_at), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb),
         ("PUSH_ITERATIONS", m.solver_iterations.div_ceil(4 * PASSES).max(1)),
         ("NLIMIT", limited.len()), ("NDRY", dry.len()), ("LIMITS", limit_at), ("LIMITF", limit_f), ("LWIDTH", limit_width),
+        ("TREE", tree_at), ("NTREE", trees.iter().max().map_or(1, |t| t + 1)),
     ] {
         writeln!(s, "const {name} = {x}u;").unwrap();
     }
@@ -340,6 +344,15 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     Ok(Shader { source: s, ints, floats, state, outputs, inputs, contacts: most, possible: possible.max(1), touches, still })
 }
 
+/// For each degree of freedom, the number of its tree: those of bodies that joints connect.
+fn trees(m: &Model) -> Vec<usize> {
+    let mut out: Vec<usize> = vec![];
+    for d in 0..m.nv {
+        out.push(m.dof_parent[d].map_or(out.iter().max().map_or(0, |t| t + 1), |p| out[p]));
+    }
+    out
+}
+
 /// All copies in a group wait for the slowest one, so each step does a fifth of the passes the CPU
 /// may do: 10 by default. The next steps continue where it stopped. Moving bodies apart gets a quarter of
 /// them: few copies need it at a time, but all in the group wait.
@@ -350,6 +363,8 @@ const TOLERANCE: f64 = 1e-3;
 
 const NO_LIMITS: &str = "fn find_limits() -> bool { return false; }
 fn sweep_limits() -> vec2f { return vec2f(); }
+fn work_limits() {}
+fn shrink_limits() {}
 fn jump_limits(beta: f32, keep: f32) {}
 fn need_limits() -> f32 { return 0.0; }
 fn part_limits() -> vec2f { return vec2f(); }
@@ -688,6 +703,10 @@ impl Writer<'_> {
             s.push_str("}\n");
         };
         each("start_search()", &|i| format!("search_w[{i}] = 0.0; start_w[{i}] = w[{i}];"));
+        let trees = trees(self.m);
+        each("keep_free()", &|i| format!("true_w[{i}] = w[{i}];"));
+        each("gained()", &|i| format!("let g{i} = w[{i}] - true_w[{i}]; parts[{}] += vec2f(true_w[{i}], g{i}) * g{i};", trees[i]));
+        each("shrink()", &|i| format!("w[{i}] = true_w[{i}] + parts[{}].x * (w[{i}] - true_w[{i}]);", trees[i]));
         each("set_aside()", &|i| format!("true_w[{i}] = w[{i}]; w[{i}] = 0.0;"));
         each("leap(beta: f32, keep: f32)", &|i| format!(
             "let j{i} = beta * search_w[{i}]; search_w[{i}] = keep * (j{i} + w[{i}] - start_w[{i}]); w[{i}] += j{i}; start_w[{i}] = w[{i}];"
