@@ -1,5 +1,6 @@
 """ctypes binding of the C interface (crates/capi/include/bourbon.h)."""
 import ctypes as C
+import operator
 import os
 import sys
 from pathlib import Path
@@ -198,8 +199,21 @@ class Handle:
             self.pointer = None
 
 
+def whole(x, what):
+    """A whole number of at least 1, or a readable error."""
+    try:
+        n = operator.index(x)
+    except TypeError:
+        n = 0
+    if n < 1:
+        raise ValueError(f"{what} must be a whole number of at least 1, not {x!r}")
+    return n
+
+
 def array(x, dtype, shape, what):
     """Contiguous array of exactly `shape`, or a readable error."""
+    if x is None:
+        raise ValueError(f"{what} must have shape {tuple(shape)}, got None")
     a = np.ascontiguousarray(x, dtype=dtype)
     if a.shape != tuple(shape):
         raise ValueError(f"{what} must have shape {tuple(shape)}, got {a.shape}")

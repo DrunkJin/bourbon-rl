@@ -72,7 +72,7 @@ run = bb.train(Balance, live=True)
 - **메시**: `.mesh("part.stl", mass=1, scale=.001)`. STL, OBJ, MSH 파일이나 점 배열을 받습니다. 꼭짓점이 최대 64개인 볼록 껍질로 부딪히므로
   오목한 곳은 메워집니다. 속이 빈 물체는 여러 메시로 나누어 주세요. 끝이 평평한 원기둥은 `.cylinder(시작, 끝, radius=r)`입니다.
 - **선택하는 행동**: 과제에 `choices = {"move": ["left", "stay", "right"]}`를 적고 `s.chose("move", "left")`로 읽습니다.
-- **모터 없이 밀기**: `control`에서 `s.push("player", force)`
+- **모터 없이 밀기**: `control`에서 `s.push("player", force)`. 힘은 제어 한 번(1/`control_hz`초) 동안 그대로이므로, 빳빳한 스프링과 감쇠는 `servo`나 관절의 `damping=`에 맡기세요
 - **여러 에이전트**: `@bb.task(world, agents=2)`. 신경망 하나가 모든 에이전트를 맡아 자기 자신과 겨룹니다. 한쪽이 얻는 만큼 다른 쪽이 잃는 과제라면 학습 중에 무작위 상대와 겨룬 점수를 보여 줍니다. `bb.evaluate(Duel, [run, "random"])`으로 두 정책을 붙입니다.
 - **역할별 신경망**: `@bb.task(world, roles={"tagger": 1, "runner": 2})`. 역할마다 관측, 행동, 보상, 신경망이 따로입니다. 예제: [examples/tag.py](examples/tag.py)
 - **지형**: `world.terrain(heights, cell=0.1)`

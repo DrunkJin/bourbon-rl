@@ -96,7 +96,7 @@ run.record("balance.html")              # a 3D replay in one file; .mp4 makes a 
 
 | | |
 |---|---|
-| Joint position and speed | `s.angle("tilt")`, `s.speed("tilt")`: shape (n,) |
+| Joint position and speed | `s.angle("tilt")`, `s.speed("tilt")`: shape (n,). Positions count from the pose you built: a slide of a body at x = 3 starts at 0 |
 | Body position and velocity | `s.body("ball").position`, `.velocity`, `.angular_velocity`, `.quaternion`: rows of 3 or 4 |
 | Contact | `s.touching("ball", "hand")`: True or False; `s.contact("ball", "hand")`, `s.body("foot").contact_force`: mean force over the control step, shape (n, 3). The ground is called `"world"` |
 | Impact speed | `s.impact("ship", "pad")`: how fast they met, just before the contact slowed them (m/s) |
@@ -107,7 +107,7 @@ run.record("balance.html")              # a 3D replay in one file; .mp4 makes a 
 | Body frame | `s.body("car").up`, `.to_local(vectors)`, `.to_world(vectors)`, `.point(offset)` |
 | Remember something per episode | `memory = {"goal": 3}` gives `s.goal` with shape (n, 3) |
 | Buttons instead of motors | `choices = {"move": ["left", "stay", "right"]}` and `s.chose("move", "left")` |
-| Free-form control | `actions = 2`, then `control(self, s)` reads `s.action`, calls `s.push("ball", force, torque)` in world axes, or returns motor commands |
+| Free-form control | `actions = 2`, then `control(self, s)` reads `s.action`, calls `s.push("ball", force, torque)` in world axes, or returns motor commands. A force holds for a whole control step of 1/`control_hz` s, so stiff springs and dampers belong in a servo or joint |
 | Players sharing one policy | `@bb.task(world, agents=2)`: `observe(self, s, me)`, `reward(self, s, me)`. `s.action` has shape (n, 2, actions). If one wins what the other loses, training shows the return against random players. `bb.evaluate(Duel, [run, "random"])` lets two policies meet |
 | Roles with their own policies | `@bb.task(world, roles={"tagger": 1, "runner": 2})`: `observe(self, s, role, me)`, `reward(self, s, role, me)`. Each role needs `actions = {"tagger": 2, "runner": 2}` or `choices` by role, and `control` turns them into forces, see [tag.py](examples/tag.py). `bb.evaluate(Tag, {"tagger": run.policy["tagger"], "runner": "random"})` mixes them |
 | Camera | `view = 8` (meters), `camera(self, s)` returns the point to look at, `goal(self, s)` a point to mark |

@@ -90,12 +90,13 @@ pub fn train(
     mut report: impl FnMut(&Stats) -> bool,
 ) -> Result<PathBuf, String> {
     make(task)?;
-    let dir = o.dir.clone().unwrap_or_else(|| fresh_dir(task));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let mut trainer = Trainer::new(|| envs::make(task).unwrap(), o.config.clone());
     if let Some(p) = &o.resume {
         trainer.resume(p).map_err(|e| format!("cannot resume from {}: {e}", p.display()))?;
     }
+    // Only now: a run that cannot start leaves no empty folder.
+    let dir = o.dir.clone().unwrap_or_else(|| fresh_dir(task));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let mut log = Log::open(&dir)?;
     let live = o.live.as_deref().map(|at| Live::start(at, task, &[])).transpose()?;
     if let Some(l) = &live {

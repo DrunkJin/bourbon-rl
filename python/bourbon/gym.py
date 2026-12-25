@@ -203,7 +203,11 @@ def to_gym(task, num_envs=None, seed=1, threads=0, device="cpu"):
         acts = spaces.Box(-1.0, 1.0, (env.act_dim,), np.float32)
 
     def rows(actions):
-        return np.asarray(actions).reshape(env.num_envs, env.act_dim)
+        a = np.asarray(actions)
+        if a.size != env.num_envs * env.act_dim:
+            raise ValueError(f"actions must have shape {(env.act_dim,) if num_envs is None else (num_envs, env.act_dim)}, "
+                             f"got {a.shape}")
+        return a.reshape(env.num_envs, env.act_dim)
 
     if num_envs is None:
         class One(gym.Env):
@@ -216,6 +220,9 @@ def to_gym(task, num_envs=None, seed=1, threads=0, device="cpu"):
             def step(self, action):
                 _, reward, term, trunc, info = env.step(rows(action))
                 return (info["final_obs"][0], float(reward[0]), bool(term[0]), bool(trunc[0]), {})
+
+            def render(self):
+                raise NotImplementedError("to_gym() draws no pictures; use bourbon.show(task) or bourbon.record(task)")
         return One()
 
     class Many(VectorEnv):

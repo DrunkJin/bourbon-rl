@@ -1,5 +1,6 @@
 import json
 import math
+import re
 import threading
 import time
 import urllib.request
@@ -452,9 +453,9 @@ def test_likely_mistakes_are_named():
         (lambda: bb.World(solver_iterations=10_737_418_236), ValueError, "solver_iterations"),
         (lambda: sim.read("pos"), ValueError, "available: q, v, position"),
         (lambda: bb.task(cart(), seconds=0), ValueError, "seconds"),
-        (lambda: bb.train("cartpole", 0), ValueError, "iterations must be at least 1, not 0"),
-        (lambda: bb.train("cartpole", 1, num_envs=0), ValueError, "num_envs must be at least 1"),
-        (lambda: bb.evaluate("cartpole", "random", 0), ValueError, "episodes must be at least 1"),
+        (lambda: bb.train("cartpole", 0), ValueError, "iterations must be a whole number of at least 1, not 0"),
+        (lambda: bb.train("cartpole", 1, num_envs=0), ValueError, "num_envs must be a whole number of at least 1"),
+        (lambda: bb.evaluate("cartpole", "random", 0), ValueError, "episodes must be a whole number of at least 1"),
     ]:
         with pytest.raises(error, match=words):
             call()
@@ -1025,3 +1026,70 @@ def test_an_earlier_run_in_the_same_folder_is_kept(tmp_path, capsys):
     assert (tmp_path / "a" / "latest-1.policy").read_bytes() == old and "kept its files" in capsys.readouterr().out
     bb.train(cls, iterations=1, num_envs=8, dir=tmp_path / "a", resume=tmp_path / "a")
     assert not (tmp_path / "a" / "latest-2.policy").exists()
+
+
+def _cart(motors=1, **settings):
+    w = bb.World("cart", dt=.005)
+    w.body("cart", at=(0, 0, 1)).slide("x", axis="x").box((.2, .2, .2), mass=1)
+    for _ in range(motors):
+        w.motor("x", force=5)
+
+    @bb.task(w, **settings)
+    class Cart:
+        def reset(self, s, rng):
+            s.set("x", rng.uniform(-1, 1, s.n))
+
+        def observe(self, s):
+            return [s.angle("x")]
+
+        def reward(self, s):
+            return -abs(s.angle("x"))
+    return Cart
+
+
+def test_a_simulation_that_blows_up_says_so():
+    for speed, text in ((1e3, "blew up in step .* control_hz"), (None, "gave nan or inf as a force")):
+        cart = _cart()
+        cart.control = (lambda self, s: s.push("cart", np.stack([-speed * s.speed("x") + 1, 0 * s.time, 0 * s.time], 1))) \
+            if speed else (lambda self, s: s.push("cart", np.full((s.n, 3), np.nan)))
+        with pytest.raises((bb.Error, ValueError), match=text):
+            bb.evaluate(cart, None, episodes=2)
+        assert any(re.search(text, t) for _, t in bb.check(cart, seconds=10, verbose=False))
+
+
+def test_a_quaternion_of_zeros_is_an_error():
+    w = bb.World()
+    w.body("a", at=(0, 0, 1), free=True).sphere(.1, mass=1)
+    s = bb.Sim(w, 2)
+    with pytest.raises(bb.Error, match="quaternion"):
+        s.write([True, True], np.zeros((2, 7)), np.zeros((2, 6)))
+    s.write([False, False], np.zeros((2, 7)), np.zeros((2, 6)))  # Not used.
+
+
+def test_wrong_numbers_and_policies_are_named(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    run = bb.train(_cart(control_hz=1000), iterations=1, num_envs=4)
+    assert "control_hz=1000 becomes 200" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="gives 1 actions and the task takes 2"):
+        bb.evaluate(_cart(2), run)
+    for call in (lambda: bb.train(_cart(), num_envs=2.5), lambda: bb.train(_cart(), iterations="3"),
+                 lambda: bb.evaluate(_cart(), run, episodes=0)):
+        with pytest.raises(ValueError, match="must be a whole number of at least 1"):
+            call()
+    with pytest.raises(bb.Error, match="another task"):
+        bb.train("cartpole", resume=run, iterations=1)
+    assert not Path("runs/cartpole").exists()
+    assert run.policy.export("new/folder/a.onnx").exists()
+    with pytest.raises(TypeError, match=r"@bb.task\(world\)"):
+        bb.task(_cart())
+
+
+def test_the_command_line_shows_the_lines_of_a_broken_task(tmp_path, monkeypatch, capsys):
+    from bourbon.__main__ import main
+    monkeypatch.chdir(tmp_path)
+    for text, says in (("def f(:\n", "line 1 of"), ("import bourbon\nx = nothing\n", "NameError"), ("1 / 0\n", "ZeroDivisionError")):
+        Path("a.py").write_text(text)
+        assert main(["check", "a.py"]) == 1
+        said = capsys.readouterr().err
+        assert says in said and "a.py" in said and "importlib" not in said
+    assert main(["new", "game"]) == 0 and Path("game.py").exists()

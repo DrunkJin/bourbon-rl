@@ -6,7 +6,7 @@ import warnings
 
 import numpy as np
 
-from ._lib import Error, Handle, Stats, array, check_device, encode, gpu_engine, lib
+from ._lib import Error, Handle, Stats, array, check_device, encode, gpu_engine, lib, whole
 from .world import FREE, World
 
 
@@ -128,7 +128,8 @@ class Sim:
     """
 
     def __init__(self, world, count=1, threads=0, device="cpu"):
-        self.world, self.count, self.device = world, count, check_device(device)
+        self.world, self.count, self.device = world, whole(count, "count"), check_device(device)
+        count = self.count
         if device == "gpu":
             self._h = Handle("sim", lib.rl_sim_create_gpu, world.build(), count, gpu_engine())
         else:
@@ -182,6 +183,9 @@ class Sim:
         return min(max(2.5 * reach, 1.5), 25)
 
     def read(self, field):
+        """"q" or "v": joint positions and speeds, (count, nq) and (count, nv). "position", "quaternion", "linear",
+        "angular" (velocities), or "contact" (force): one row per body, (count, bodies, 3 or 4). bodies[name], q_of[joint],
+        and v_of[joint] tell the places. Joint positions count from the pose in which the world was built."""
         if field not in FIELDS:
             raise ValueError(f"cannot read {field!r}; available: {', '.join(FIELDS)}")
         i = FIELDS.index(field)
@@ -192,7 +196,7 @@ class Sim:
         return out.reshape(self.count, self.nb, -1)
 
     def write(self, mask, q, v):
-        """Overwrite q and v of the simulations selected by `mask`."""
+        """Overwrite q and v of the simulations selected by `mask`, one True or False each."""
         mask = array(mask, np.uint8, (self.count,), "mask")
         q = array(q, float, (self.count, self.nq), "q")
         v = array(v, float, (self.count, self.nv), "v")
@@ -510,6 +514,14 @@ KNOWN = ("observe", "reward", "terminated", "succeeded", "reset", "metrics", "co
          "choices", "actions", "view", "memory")
 
 
+def rounded(env):
+    """What to say where control_hz does not fit the time step of the world, or None."""
+    if not isinstance(env, TaskEnv) or abs((hz := env.task._bourbon["control_hz"]) * env.control_dt - 1) <= .01:
+        return None
+    return (f"control_hz={hz:g} becomes {1 / env.control_dt:.4g}: a control step is a whole number of "
+            f"steps of dt={env.sim.world.dt:g} s")
+
+
 def misspelled(cls):
     """Names in a task class that nothing uses and that look like one that is missing: [(name, meant)]."""
     out = []
@@ -538,6 +550,9 @@ def task(world, control_hz=50, seconds=10, agents=1, roles=None):
                          control(), or with `actions` or `choices`, motors stay at rest
       camera(s), goal(s) points (3 numbers) for recordings of environment 0
 
+    `control_hz` is rounded so that a control step is a whole number of steps of the world's `dt` (2 ms unless given).
+    Forces from s.push(...) stay the same for a whole control step.
+
     Class attributes:
       choices = {"move": ["left", "stay", "right"]}   pick options, read with s.chose(...)
       actions = 2                 number of continuous actions, when not one per motor
@@ -552,6 +567,8 @@ def task(world, control_hz=50, seconds=10, agents=1, roles=None):
     methods are observe(s, role, me) and reward(s, role, me), and actions are read with
     s.action["tagger"][:, me] and s.chose("move", "left", "runner")[:, me].
     """
+    if isinstance(world, type) and callable(getattr(world, "observe", None)):
+        raise TypeError(f"@bb.task needs the world: write @bb.task(world) above class {world.__name__}")
     if not isinstance(world, World) and not callable(world):
         raise TypeError("the first argument of @task must be a World")
     if not seconds > 0 or not control_hz > 0:
@@ -796,10 +813,47 @@ class TaskEnv(Env):
             ctrl = self._home + self._span * np.concatenate(
                 [t.now.reshape(self.worlds, -1) for t in self._teams.values()], 1)
         if s._pushed or was:
+            self._given("a force", s._wrench)
             self.sim.push(s._wrench)
         if s._moved or moved:
+            self._given("a velocity", s._glide)
             self.sim.move(s._glide)
+        self._given("a motor command", ctrl)
         return ctrl
+
+    def _sound(self):
+        """Stop with the cause where speeds grew without end: the observations would overflow next."""
+        v = self.state.v
+        if v.size == 0 or v.max() < 1e15 and v.min() > -1e15:  # Not true for nan either.
+            return
+        world, column = np.argwhere(~(np.abs(v) < 1e15))[0]
+        joint = next(j for j, at in self.sim.v_of.items()
+                     if (at.start <= column < at.stop if isinstance(at, slice) else at == column))
+        body = next(b.name for b in self.sim.world.bodies for j in b.joints if j["name"] == joint)
+        raise Error(f"the simulation blew up {self._when(world)}: the speed of {body!r} grew to {abs(v[world, column]):.2g}. "
+                    + self._stiff())
+
+    def _when(self, world):
+        return f"in step {int(self.state.steps[world]) + 1} of environment {world}"
+
+    def _stiff(self):
+        if hasattr(self.task, "control"):
+            return ("Often a force from control() is too stiff: it holds for a whole control step, so `-c * speed` grows "
+                    f"without end if c is above 2 * mass (or inertia) * {1 / self.control_dt:.4g}, the control_hz. Lower c, "
+                    "raise control_hz, or use a servo or the damping of a joint")
+        return ("Look for bodies that start inside each other, very light bodies with strong motors, or try a smaller "
+                "`dt` in the World")
+
+    def _given(self, what, x):
+        """What control() asks for must be numbers."""
+        if x is None or np.isfinite(x).all():
+            return
+        world = np.argwhere(~np.isfinite(x))[0][0]
+        fast = np.abs(self.state.v[world]).max()
+        if fast > 1e4:
+            raise Error(f"the simulation blew up {self._when(world)}: speeds reached {fast:.2g}. " + self._stiff())
+        raise ValueError(f"{self.name}.control gave nan or inf as {what} {self._when(world)}; look for a division by 0, "
+                         "or a root or logarithm of a number below 0")
 
     def step(self, actions):
         if self.roles and set(actions) != set(self.roles):
@@ -809,6 +863,7 @@ class TaskEnv(Env):
         s = self.state
         self.sim.step(self._control(), self.substeps)
         s._cache.clear()
+        self._sound()
         s.steps += 1
         s.time[:] = s.steps * self.control_dt
         term = np.zeros(self.worlds, bool)
@@ -878,8 +933,7 @@ def make(task, num_envs=1, seed=1, threads=0, device="cpu"):
     """
     from .gym import GymEnv, is_gym
     check_device(device)
-    if num_envs < 1:
-        raise ValueError("num_envs must be at least 1")
+    num_envs = whole(num_envs, "num_envs")
     if is_gym(task):
         return GymEnv(task, num_envs, seed)
     if isinstance(task, str):

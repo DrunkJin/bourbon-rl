@@ -697,6 +697,12 @@ pub unsafe extern "C" fn rl_sim_write(
         if q.iter().chain(v).any(|x| !x.is_finite()) {
             return Err("q and v must be finite".into());
         }
+        for j in s.model.joints.iter().filter(|j| j.kind == physics::JointKind::Free) {
+            let zero = |q: &[f64]| q[j.qadr + 3..j.qadr + 7].iter().map(|x| x * x).sum::<f64>() < 1e-12;
+            if q.chunks_exact(s.model.nq).zip(mask).any(|(q, m)| *m != 0 && zero(q)) {
+                return Err("the quaternion of a free body must not be all zeros; (1, 0, 0, 0) means not turned".into());
+            }
+        }
         s.write(mask, q, v)
     })
 }
@@ -1109,6 +1115,11 @@ pub unsafe extern "C" fn rl_train(
         let task = text(task, "task")?;
         run::make(task)?;
         let mut o = run::Options::for_task(task);
+        // Before the work, not after it: the name of a run is short, a directory given has its own length.
+        let given = options.as_ref().map_or(Ok(None), |x| optional(x.dir, "dir"))?;
+        if !dir_out.is_null() && dir_len < given.map_or(64, |d| d.len() + 1) {
+            return Err(format!("the buffer for the run directory is too small: {dir_len} bytes; give 4096"));
+        }
         if let Some(x) = options.as_ref() {
             o.config = x.config.over(o.config)?;
             if x.iterations > 0 {

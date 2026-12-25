@@ -2,9 +2,11 @@
 import argparse
 import importlib.util
 import sys
+import traceback
 from pathlib import Path
 
 import bourbon as bb
+from bourbon.check import own_lines
 
 
 def find(name):
@@ -81,6 +83,7 @@ def main(argv=None):
     try:
         if command == "new":
             path = Path(a["file"])
+            path = path if path.suffix else path.with_suffix(".py")
             if path.exists():
                 raise ValueError(f"{path} already exists")
             source = examples().get(a["example"], Path(__file__).parent / "template.py")
@@ -99,8 +102,18 @@ def main(argv=None):
             print("saved", bb.Policy.load(a["policy"]).export(a["out"]))
         else:
             return int(any(level == "error" for level, _ in bb.check(find(a["task"]))))
-    except (bb.Error, ValueError, TypeError, OSError) as e:
-        print(f"error: {e}", file=sys.stderr)
+    except SyntaxError as e:
+        print(f"error: {e.msg} (line {e.lineno} of {e.filename})", file=sys.stderr)
+        return 1
+    except Exception as e:
+        # A mistake in the task shows the lines of the task, without those of bourbon in between.
+        lines = own_lines(e)
+        if not lines and not isinstance(e, (bb.Error, ValueError, TypeError, OSError)):
+            raise
+        if lines:
+            print("".join(traceback.format_list(lines)), end="", file=sys.stderr)
+        known = isinstance(e, (bb.Error, ValueError, OSError))
+        print(f"error: {e}" if known else f"error: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
     return 0
 

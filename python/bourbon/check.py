@@ -1,10 +1,11 @@
 """Find common mistakes in a task before spending time on training."""
+import sysconfig
 import traceback
 from pathlib import Path
 
 import numpy as np
 
-from .env import join, make, misspelled, parts, split
+from .env import join, make, misspelled, parts, rounded, split
 from .gym import is_gym
 from .world import HINGE
 
@@ -29,11 +30,15 @@ def check(task, seconds=4, num_envs=32, seed=1, verbose=True, threads=0):
     return found
 
 
+def own_lines(e):
+    """The lines of the user's own code that an error went through."""
+    others = [str(Path(p).resolve()) for p in (Path(__file__).parent, sysconfig.get_paths()["stdlib"])]
+    return [f for f in traceback.extract_tb(e.__traceback__) if f.filename[0] != "<" and "site-packages" not in f.filename
+            and not str(Path(f.filename).resolve()).startswith(tuple(others))]
+
+
 def _where(e):
-    """The last line of the user's own code that an error went through."""
-    here = str(Path(__file__).resolve().parent)
-    steps = [f for f in traceback.extract_tb(e.__traceback__)
-             if not str(Path(f.filename).resolve()).startswith(here) and "site-packages" not in f.filename]
+    steps = own_lines(e)
     return f" (line {steps[-1].lineno} of {Path(steps[-1].filename).name}, in {steps[-1].name})" if steps else ""
 
 
@@ -47,9 +52,8 @@ def _run(task, seconds, n, seed, threads, say):
         for name, meant in misspelled(task):
             say("warning", f"nothing uses {task.__name__}.{name}; did you mean `{meant}`?")
     env = make(task, n, seed, threads)
-    if hasattr(env, "sim") and abs((hz := task._bourbon["control_hz"]) * env.control_dt - 1) > .01:
-        say("note", f"control_hz={hz:g} becomes {1 / env.control_dt:.4g}: a control step is a whole number of "
-                    f"steps of dt={env.sim.world.dt:g} s")
+    if text := rounded(env):
+        say("note", text)
     n = getattr(env, "worlds", env.num_envs)
     teams = parts(env)
     steps = max(20, round(seconds / env.control_dt))

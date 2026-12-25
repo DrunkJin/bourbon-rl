@@ -81,6 +81,8 @@ int rl_model_hull(rl_model *, size_t body, const double *points, size_t count, s
 int rl_model_pair(rl_model *, size_t geom_a, size_t geom_b, double friction);
 int rl_model_terrain(rl_model *, size_t nx, size_t ny, double cell, double x, double y,
                      const float *heights, size_t heights_len);
+/* drive: RL_FORCE gives a force of gain * control, RL_POSITION a spring of stiffness gain that pulls to control, a
+ * position of the joint. Neither gives more than max_force. */
 int rl_model_actuator(rl_model *, size_t joint, int drive, double gain, double max_force,
                       size_t *id);
 void rl_model_free(rl_model *);

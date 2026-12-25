@@ -2,6 +2,7 @@
 import ctypes as C
 import csv
 import operator
+import signal
 import sys
 import threading
 import time
@@ -11,7 +12,7 @@ import numpy as np
 
 from . import _lib
 from ._lib import Error, Handle, array, encode, lib
-from .env import Env, Role, join, make, parts, split, tasks
+from .env import Env, Role, join, make, parts, rounded, split, tasks
 from .gym import is_gym
 
 RECORD = ("off", "replay", "video", "both")
@@ -133,8 +134,8 @@ class Policy:
         if not isinstance(source, Handle):
             path = Path(source.path if isinstance(source, Run) else source)
             if not path.exists():
-                raise Error(f"there is no policy file or run folder {str(path)!r}; for random "
-                            'actions say "random"')
+                raise Error(f"there is no policy file or run folder {str(path)!r}" + (
+                    '; "random" is no trained policy, it only works where a policy plays' if str(source) == "random" else ""))
             if path.is_dir():
                 path = path / "latest.policy"
             source = Handle("policy", lib.rl_policy_load, encode(path))
@@ -150,6 +151,7 @@ class Policy:
     def export(self, path):
         """Write an ONNX model for game engines, browsers, or robots. It maps "obs" (n, obs_dim) to
         "action" (n, act_dim), the same as calling this policy. Returns the path."""
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
         lib.rl_policy_export(self._h, encode(path))
         return Path(path)
 
@@ -322,9 +324,8 @@ def train(task, iterations=None, num_envs=None, preset="normal", dir=None, resum
         raise ValueError(f"preset must be one of {', '.join(PRESETS)}, not {preset!r}")
     if minutes is not None and not minutes > 0:
         raise ValueError(f"minutes must be more than 0, not {minutes!r}")
-    for name, x in (("iterations", iterations), ("num_envs", num_envs)):
-        if x is not None and x < 1:
-            raise ValueError(f"{name} must be at least 1, not {x!r}")
+    iterations, num_envs = (x if x is None else _lib.whole(x, name) for name, x in (
+        ("iterations", iterations), ("num_envs", num_envs)))
     page = None
     if live is True:
         from .show import free_port
@@ -378,13 +379,20 @@ def _train_builtin(task, iterations, num_envs, dir, resume, live, record, record
             last, say = pace.step()
             if verbose and say:
                 _line(s)
-            return int(callback is not None and callback(s) is False or last)
+            return int(callback is not None and callback(s) is False or last or bool(failure))
         except BaseException as e:
             failure.append(e)
             return 1
 
     out = C.create_string_buffer(4096)
-    lib.rl_train(encode(task), C.byref(o), report, None, out, len(out))
+    # Ctrl-C only leaves a note: raised inside the native code's call of report(), it would print an error.
+    main = threading.current_thread() is threading.main_thread()
+    usual = signal.signal(signal.SIGINT, lambda *_: failure.append(KeyboardInterrupt())) if main else None
+    try:
+        lib.rl_train(encode(task), C.byref(o), report, None, out, len(out))
+    finally:
+        if main:
+            signal.signal(signal.SIGINT, usual or signal.default_int_handler)
     if failure and not isinstance(failure[0], KeyboardInterrupt):
         raise failure[0]
     run = Run(task, out.value.decode(), history, bool(failure))
@@ -411,6 +419,8 @@ def _train_env(task, iterations, num_envs, dir, resume, live, record, record_eve
     horizons = {l.horizon for l in learners.values()}
     if len(horizons) > 1:
         raise ValueError("all roles need the same horizon")
+    if verbose and (text := rounded(env)):
+        print(text)
     path = Path(dir) if dir else _fresh(env.name)
     path.mkdir(parents=True, exist_ok=True)
     if verbose and not dir and path.name != env.name:
@@ -626,6 +636,14 @@ def _policy(policy, roles=()):
     return policy if callable(policy) else Policy.load(policy)
 
 
+def _fits(p, t):
+    """A trained policy must have the actions of the task, or of the player's role."""
+    if isinstance(p, Policy) and p.act_dim != t.act_dim:
+        raise ValueError(f"this policy gives {p.act_dim} actions and the task takes {t.act_dim}; was it trained on another "
+                         "task, or did its motors, `actions`, or `choices` change since?")
+    return p
+
+
 _MISSING = object()
 
 
@@ -647,7 +665,7 @@ def _player(policy, env, seed):
         if len(policy) != agents or _MISSING in each:
             raise ValueError(f'give one policy per player, {agents} in all, such as [run, "random"]')
         one = Role(env.worlds, env.obs_dim, env.act_dim, env.choices)
-        each = [simple(p, one) if p is None or isinstance(p, str) and p == "random" else _policy(p) for p in each]
+        each = [simple(p, one) if p is None or isinstance(p, str) and p == "random" else _fits(_policy(p), one) for p in each]
 
         def everyone(obs):
             return np.stack([p(obs[i::agents]) for i, p in enumerate(each)], 1).reshape(len(obs), -1)
@@ -657,15 +675,20 @@ def _player(policy, env, seed):
         if set(policy) != set(teams):
             raise ValueError(f"policies are needed for the roles {', '.join(teams)}")
         return Policies({r: simple(p, teams[r]) if p is None or isinstance(p, str)
-                         and p == "random" else _policy(p) for r, p in policy.items()})
+                         and p == "random" else _fits(_policy(p), teams[r]) for r, p in policy.items()})
     if policy is None or isinstance(policy, str) and policy == "random":
         out = Policies({k: simple(policy, t) for k, t in teams.items()})
         return out if env.roles else out[None]
-    return _policy(policy, tuple(env.roles))
+    p = _policy(policy, tuple(env.roles))
+    if isinstance(p, Policies):
+        return Policies({r: _fits(x, teams[r]) for r, x in p.items()}) if set(p) == set(teams) else p
+    return _fits(p, env)
 
 
 def record(task, policy=None, out="replay.html", seconds=10, seed=1, threads=0, **video):
     """Play a policy and save a clip as .html or .mp4. See evaluate() for what a policy can be."""
+    if not seconds > 0:
+        raise ValueError(f"seconds must be more than 0, not {seconds!r}")
     env = make(task, 1, seed, 1)
     if threads:
         video["threads"] = threads
@@ -689,8 +712,7 @@ def evaluate(task, policy, episodes=100, seed=1, threads=0, device="cpu"):
     `seed` drives reset() and "random". If reset() uses no randomness, a trained policy plays the
     same episode every time.
     """
-    if episodes < 1:
-        raise ValueError(f"episodes must be at least 1, not {episodes!r}")
+    episodes = _lib.whole(episodes, "episodes")
     env = make(task, episodes, seed, threads, device)
     if is_gym(task):
         episodes = env.num_envs  # A VectorEnv has its own number.
