@@ -148,6 +148,24 @@ fn add_product<const FUSED: bool>(c: &mut [f32], a: Rows, b: &[f32], n: usize) {
         return;
     }
     let (m, depth) = (c.len() / n, b.len() / n);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if m * n * depth >= apple::WORTH && (a.1 == 1 || a.2 == 1) {
+        if let Some(product) = apple::product() {
+            assert!(c.len() == m * n && b.len() == depth * n && (m - 1) * a.1 + (depth - 1) * a.2 < a.0.len());
+            let (turned, apart) = if a.2 == 1 { (111, a.1.max(depth)) } else { (112, a.2.max(m)) };
+            let [m, n, k, apart] = [m, n, depth, apart].map(|x| x as i32);
+            // SAFETY: the assert covers all places that these sizes and distances reach.
+            unsafe { product(101, turned, 111, m, n, k, 1.0, a.0.as_ptr(), apart, b.as_ptr(), n, 1.0, c.as_mut_ptr(), n) };
+            return;
+        }
+    }
+    add_tiles::<FUSED>(c, a, b, n)
+}
+
+/// `add_product` on the vector units, which every CPU has.
+#[inline(always)]
+fn add_tiles<const FUSED: bool>(c: &mut [f32], a: Rows, b: &[f32], n: usize) {
+    let (m, depth) = (c.len() / n, b.len() / n);
     // Every place that the tiles below touch lies inside.
     assert!(c.len() == m * n && b.len() == depth * n);
     assert!(depth == 0 || (m - 1) * a.1 + (depth - 1) * a.2 < a.0.len());
@@ -184,6 +202,42 @@ fn add_product<const FUSED: bool>(c: &mut [f32], a: Rows, b: &[f32], n: usize) {
             }
             j += width;
         }
+    }
+}
+
+/// The matrix units of Apple chips, which only the Accelerate framework of macOS may use. It is part of the system, and is
+/// loaded with the first large product, so that programs that do not learn start as fast as before.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod apple {
+    use std::ffi::{c_char, c_int, c_void};
+    use std::sync::OnceLock;
+
+    /// `cblas_sgemm`: order, turned a, turned b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc.
+    type Product = unsafe extern "C" fn(
+        c_int, c_int, c_int, c_int, c_int, c_int, f32, *const f32, c_int, *const f32, c_int, f32, *mut f32, c_int,
+    );
+    unsafe extern "C" {
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+
+    /// Multiplications from which on a call pays.
+    pub const WORTH: usize = 32768;
+
+    pub fn product() -> Option<Product> {
+        static PRODUCT: OnceLock<Option<Product>> = OnceLock::new();
+        *PRODUCT.get_or_init(|| {
+            if std::env::var_os("BOURBON_OWN_PRODUCTS").is_some() {
+                return None;
+            }
+            let path = c"/System/Library/Frameworks/Accelerate.framework/Accelerate";
+            // SAFETY: a library of the system, and the type of this function in its header.
+            unsafe {
+                let library = dlopen(path.as_ptr(), 1);
+                let f = if library.is_null() { library } else { dlsym(library, c"cblas_sgemm".as_ptr()) };
+                (!f.is_null()).then(|| std::mem::transmute::<*mut c_void, Product>(f))
+            }
+        })
     }
 }
 
@@ -249,6 +303,29 @@ impl Adam {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_products_agree() {
+        let mut rng = Rng::new(5);
+        // Rows, depth, columns: small ones, odd ones, and those of a usual network.
+        for (m, k, n) in [(3, 5, 2), (33, 65, 17), (40, 41, 43), (192, 48, 128), (128, 192, 128), (300, 700, 9)] {
+            let mut random = |n: usize| (0..n).map(|_| rng.normal() as f32).collect::<Vec<_>>();
+            let (a, b, start) = (random(m * k), random(k * n), random(m * n));
+            for (row, column) in [(k, 1), (1, m)] {
+                let (mut one, mut other) = (start.clone(), start.clone());
+                add_product::<true>(&mut one, Rows(&a, row, column), &b, n);
+                add_tiles::<true>(&mut other, Rows(&a, row, column), &b, n);
+                for i in 0..m {
+                    for j in 0..n {
+                        let exact = (0..k).fold(start[i * n + j] as f64, |x, l| x + a[i * row + l * column] as f64 * b[l * n + j] as f64);
+                        for x in [one[i * n + j], other[i * n + j]] {
+                            assert!((x as f64 - exact).abs() < 2e-6 * k as f64, "{m} {k} {n}: {x} and not {exact}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn gradients_match_finite_differences() {

@@ -232,6 +232,19 @@ from 0.2 to 5 kg; in brackets the 95 % interval over models.
 
 Measure it yourself: `PYTHONPATH=python python benchmarks/speed.py --mujoco` and `benchmarks/piles.py`.
 
+Training on Macs with Apple chips uses their matrix units, through a library of macOS. Whole training runs on an M1, physics
+included, in iterations per second:
+
+| | own vector code only | with matrix units | |
+|---|---|---|---|
+| cartpole | 90 | 113 | 1.26x |
+| arm | 22.0 | 28.6 | 1.30x |
+| quadruped | 3.20 | 5.08 | 1.59x |
+| biped-rough | 2.31 | 3.21 | 1.39x |
+
+`BOURBON_OWN_PRODUCTS=1` in the environment turns them off. The same seed gives the same policy each time, but not the same one
+with and without them.
+
 On x86 the wheels bring two builds and load the one for AVX2 where it can run. One thread of an Intel Xeon 8573C
 steps the three scenes of the table at 2,403,000, 245,000, and 188,000, and MuJoCo at 413,000, 114,000, and 125,000.
 
