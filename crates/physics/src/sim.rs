@@ -1966,7 +1966,41 @@ impl Sim {
             }
         }
         let by_influence = self.count_influence();
-        self.solve(by_influence)
+        let first = self.solve(by_influence);
+        // What was nearly solved from the start needs no check.
+        if first > SMALL {
+            self.weaken();
+        }
+        first
+    }
+
+    /// With the impulses l and the velocities w = f + d that they lead to, the solution has
+    /// d^2 / 2 + f d - l (target speeds) < 0, whatever the friction, bounces and moving bases: otherwise the impulses do
+    /// more work than there is to do. Those of the last step may be far too strong after a hit, and the solver may stop
+    /// before it has made them good. Then take the part of them for which this is least.
+    fn weaken(&mut self) {
+        let (mut linear, mut square) = (0.0, 0.0);
+        for (w, f) in self.w.iter().zip(&self.tree.free_w) {
+            linear += f * (w - f);
+            square += (w - f) * (w - f);
+        }
+        for t in self.touches.iter().filter(|t| t.lambda[0] != 0.0) {
+            linear -= (0..4).map(|k| t.target[k] * t.lambda[k]).sum::<f64>();
+        }
+        linear -= self.limits.iter().map(|r| r.target * r.lambda).sum::<f64>();
+        if 0.5 * square + linear <= 0.0 || square.is_nan() {
+            return;
+        }
+        let part = (-linear / square).clamp(0.0, 1.0);
+        for t in &mut self.touches {
+            t.lambda.iter_mut().for_each(|l| *l *= part);
+        }
+        for r in &mut self.limits {
+            r.lambda *= part;
+        }
+        for (w, f) in self.w.iter_mut().zip(&self.tree.free_w) {
+            *w = f + part * (*w - f);
+        }
     }
 
     /// Move bodies that sank into each other apart, by the smallest motion that opens each contact and
