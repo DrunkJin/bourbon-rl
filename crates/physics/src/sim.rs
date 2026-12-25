@@ -1814,6 +1814,9 @@ impl Sim {
             c.impulse = [t.lambda[0], t.lambda[1], t.lambda[2]];
             c.held.note(c.impulse, first);
         }
+        if self.gliding {
+            self.turn_held();
+        }
         for r in &mut self.limits {
             r.held.note([r.lambda], first);
             self.joint_held[r.joint][r.kind] = r.held;
@@ -1829,6 +1832,25 @@ impl Sim {
         if pushed {
             self.part();
         }
+    }
+
+    /// Bodies that turn together, as on a turntable, take the friction between them along. The tangents of a contact stay
+    /// where they are. Only for worlds with moving bases: in a `Team` the others have no fresh `body_v` here.
+    fn turn_held(&mut self) {
+        let mut contacts = std::mem::take(&mut self.contacts);
+        for c in contacts.iter_mut().filter(|c| c.impulse[1] != 0.0 || c.impulse[2] != 0.0) {
+            let [a, b] = [c.geom_a, c.geom_b].map(|g| {
+                let body = self.model.geoms[g].body;
+                if body == WORLD { 0.0 } else { self.angular_velocity(body).dot(c.n) }
+            });
+            if a * b > 0.0 {
+                let turn = if a.abs() < b.abs() { a } else { b };
+                let (sin, cos) = (turn * self.model.dt).sin_cos();
+                let along = |x: [f64; 3]| [x[0], cos * x[1] - sin * x[2], sin * x[1] + cos * x[2]];
+                (c.held.start, c.held.mean) = (along(c.held.start), along(c.held.mean));
+            }
+        }
+        self.contacts = contacts;
     }
 
     /// Bodies that hit several others at once cannot always leave each of them as fast as they came. In a narrow slot
@@ -3618,6 +3640,31 @@ mod tests {
             assert!(solved < 100, "{boxes} boxes: {solved} of 1000 steps had to be solved for");
             let top = s.v.iter().fold(0.0f64, |a, v| a.max(v.abs()));
             assert!(top < 5e-5, "{boxes} boxes still move at {top} m/s");
+        }
+    }
+
+    /// The friction in a tower that turns with its base turns along, and is no news for the solver. On a faster table
+    /// (0.05 rad/s) other errors are large enough to solve for.
+    #[test]
+    fn a_tower_on_a_turntable_is_left_alone() {
+        for turn in [0.005, -0.005, 0.02, -0.02] {
+            let mut m = Model::new();
+            m.dt = 0.004;
+            let table = m.body(WORLD, v3(0.0, 0.0, 0.1));
+            m.geom(table, Geom::new(Shape::Box { half: v3(1.0, 1.0, 0.1) }, 0.0));
+            for i in 0..5 {
+                let b = m.body(WORLD, v3(0.2, 0.01 * (i % 2) as f64, 0.3 + 0.2 * i as f64));
+                m.joint(b, Joint::free());
+                m.geom(b, Geom::new(Shape::Box { half: v3(0.1, 0.1, 0.1) }, 1.0));
+            }
+            let mut s = Sim::new(Arc::new(m.finalize()));
+            s.glide(table, V3::ZERO, V3::Z * turn);
+            let mut solved = 0;
+            for i in 0..1500 {
+                s.step();
+                solved += (i >= 1000 && s.contacts.iter().any(|c| c.held.quiet == 0)) as usize;
+            }
+            assert!(solved < 50, "{turn} rad/s: {solved} of 500 steps had to be solved for");
         }
     }
 
