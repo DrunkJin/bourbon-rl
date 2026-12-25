@@ -109,7 +109,7 @@ run.record("balance.html")              # a 3D replay in one file; .mp4 makes a 
 | Buttons instead of motors | `choices = {"move": ["left", "stay", "right"]}` and `s.chose("move", "left")` |
 | Free-form control | `actions = 2`, then `control(self, s)` reads `s.action`, calls `s.push("ball", force, torque)` in world axes, or returns motor commands |
 | Players sharing one policy | `@bb.task(world, agents=2)`: `observe(self, s, me)`, `reward(self, s, me)` |
-| Roles with their own policies | `@bb.task(world, roles={"tagger": 1, "runner": 2})`: `observe(self, s, role, me)`, `reward(self, s, role, me)` |
+| Roles with their own policies | `@bb.task(world, roles={"tagger": 1, "runner": 2})`: `observe(self, s, role, me)`, `reward(self, s, role, me)`. Each role needs `actions = {"tagger": 2, "runner": 2}` or `choices` by role, and `control` turns them into forces, see [tag.py](examples/tag.py). `bb.evaluate(Tag, {"tagger": run.policy["tagger"], "runner": "random"})` mixes them |
 | Camera | `view = 8` (meters), `camera(self, s)` returns the point to look at, `goal(self, s)` a point to mark |
 
 ### MuJoCo files
@@ -133,6 +133,8 @@ which include the Ant, Half Cheetah, Hopper, Walker, and Humanoid files of Gymna
 run = bb.train(Balance)                         # saved in runs/Balance
 more = bb.train(Balance, resume=run)            # or resume="runs/Balance"
 bb.evaluate(Balance, more, episodes=200, seed=5, threads=2)
+bb.evaluate(Balance, "runs/Balance")            # in another program: name the folder
+bb.train(Balance, minutes=5)                    # stop after a time; or iterations=300
 ```
 
 `seed` drives `reset` and `"random"`. If `reset` uses no randomness, a trained policy plays the same
@@ -186,6 +188,8 @@ newest. Any saved policy can be recorded later: `bourbon record biped runs/biped
   cannot be copied, or a `VectorEnv` that restarts in the same step. Observations are flattened, there are no
   convolutions for images, and actions from -1 to 1 cover the action space. `live` and `record` need a bourbon world.
 - **Our tasks in other Gymnasium libraries**: `bb.to_gym(Balance)` or, vectorized, `bb.to_gym(Balance, 64)`.
+- **Physics alone**: `sim = bb.Sim(world, 4096)`, then `sim.step(ctrl, substeps=5)` with `ctrl` of shape
+  (4096, motors), and `sim.read("q")`, `"v"`, `"position"`, or `"contact"`. `sim.write(mask, q, v)` sets a state.
 - **Your own loop**: `bb.Learner(obs_dim, act_dim)` or `bb.Learner(obs_dim, choices=(3,))` is PPO alone.
   `help(bb.Learner)` shows the loop and every array shape.
 - **Game engines, browsers, robots**: `run.policy.export("walk.onnx")`, or `bourbon export runs/biped --out walk.onnx`,
@@ -255,7 +259,7 @@ bb.train(Walk, num_envs=8192, device="gpu")     # also in make, evaluate, to_gym
 ```
 
 Physics and learning then run on the graphics chip.
-`bb.gpu_name()` tells which chip is used and how:
+`bb.gpu_name()` tells which chip is used and how, or raises `bb.Error` if there is none:
 
 | Chip | Runs through |
 |---|---|

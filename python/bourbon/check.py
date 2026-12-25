@@ -37,7 +37,7 @@ def _run(task, seconds, n, seed, threads, say):
                      "use the `rng` argument for all randomness")
     if n > 1 and all(np.ptp(first[k].reshape(n, -1), axis=0).max() == 0 for k in teams):
         say("note", "every episode starts the same; use `rng` in reset() for variety, or "
-                    "evaluate() repeats one episode")
+                    "evaluate() repeats one episode with a trained policy")
     if hasattr(env, "sim"):
         _start_pose(env, say)
 
@@ -61,7 +61,10 @@ def _run(task, seconds, n, seed, threads, say):
                     if not np.isfinite(x).all():
                         i = int(np.argwhere(~np.isfinite(x.reshape(len(x), -1)))[0][1])
                         where = f" (observation column {i})" if what == "observe" else ""
-                        say("error", f"{what}{of} returned nan or inf at step {step + 1}{where}")
+                        row = int(np.argwhere(~np.isfinite(x.reshape(len(x), -1)))[0][0])
+                        say("error", f"{what}{of} returned nan or inf at step {step + 1}{where}, first in "
+                                     f"row {row}; look for a division by 0, or a root or logarithm of "
+                                     "a number below 0")
                         return
                 if term[k].any():
                     ended.add(k)
@@ -97,6 +100,12 @@ def _start_pose(env, say):
     """Contacts and limits at the start: a body stuck in the ground jumps at step one."""
     sim, world = env.sim, env.sim.world
     q = sim.read("q")
+    moves = {0: False}
+    for b in world.bodies[1:]:
+        moves[b.index] = bool(b.joints) or moves[b.parent.index]
+        if not moves[b.index] and any(s[4] for s in b.shapes):
+            say("warning", f"body {b.name!r} has a mass but nothing lets it move; for a loose body write "
+                           f"world.body({b.name!r}, free=True), or give it a hinge() or slide()")
     for b in world.bodies:
         for j in b.joints:
             if j["lo"] < j["hi"]:

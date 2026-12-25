@@ -768,3 +768,49 @@ def test_wrong_layer_sizes_are_said(hidden, error):
 def test_one_number_is_one_hidden_layer():
     c = _config(4, 1, 0, dict(hidden=64))
     assert (c.hidden_units, c.hidden_layers) == (64, 1)
+
+
+def test_training_stops_after_the_given_time(tmp_path):
+    w = bb.World()
+    w.body("cart", at=(0, 0, .2)).slide("x").box((.2, .2, .2), mass=1)
+    w.motor("x", force=5)
+
+    @bb.task(w)
+    class Center:
+        def observe(self, s):
+            return [s.q, s.v]
+
+        def reward(self, s):
+            return 1 - np.abs(s.q[:, 0])
+
+    begin = time.monotonic()
+    for task in ("cartpole", Center):
+        run = bb.train(task, minutes=.02, num_envs=16, dir=tmp_path / ("a" if task is Center else "b"), verbose=False)
+        assert 1 <= len(run.history) < 10_000 and (run.path / "latest.policy").exists()
+    assert time.monotonic() - begin < 20
+    with pytest.raises(ValueError, match="more than 0"):
+        bb.train(Center, minutes=0)
+
+
+def test_check_names_a_body_that_cannot_move():
+    w = bb.World()
+    w.body("ball", at=(0, 0, 1)).sphere(.1, mass=1)
+    w.body("cart", at=(0, 3, .2)).slide("x").box((.2, .2, .2), mass=1)
+    w.motor("x", force=5)
+
+    @bb.task(w)
+    class Watch:
+        def observe(self, s):
+            return [s.q, s.v]
+
+        def reward(self, s):
+            return s.body("ball").position[:, 2]
+
+    found = bb.check(Watch, seconds=.2, verbose=False)
+    assert any("'ball'" in text and "free=True" in text for _, text in found)
+    assert not any("'cart'" in text for _, text in found)
+
+
+def test_mistakes_in_masses_name_the_body():
+    with pytest.raises(ValueError, match="body 'ball': mass must be 0 or more, not -1"):
+        bb.World().body("ball", free=True).sphere(.1, mass=-1)

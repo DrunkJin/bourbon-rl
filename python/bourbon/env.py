@@ -615,7 +615,8 @@ class TaskEnv(Env):
                     raise ValueError(f"`{what}` must be a dict with the roles {', '.join(roles)}")
             for k in roles:
                 if (k in actions) == (k in choices):
-                    raise ValueError(f"role {k!r} needs either `actions` or `choices`")
+                    raise ValueError(f"role {k!r} needs either `actions` or `choices`, such as actions = "
+                                     "{" + ", ".join(f"{r!r}: 1" for r in roles) + "} for one number each")
         else:
             roles = {None: spec["agents"]}
             if choices and actions is not None:

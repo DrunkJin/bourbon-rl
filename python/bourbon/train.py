@@ -15,6 +15,7 @@ from .env import Env, join, make, parts, split
 from .gym import is_gym
 
 RECORD = ("off", "replay", "video", "both")
+FOREVER = 10 ** 9
 PRESETS = {"quick": 0.5, "normal": 1.0, "long": 3.0}
 
 
@@ -230,9 +231,29 @@ def _line(s, roles=()):
     print(f"iter {s['iteration']:5.0f}{text}", flush=True)
 
 
+class _Pace:
+    """When to stop, and when to print a line: about 20 times in a run."""
+
+    def __init__(self, iterations, minutes):
+        self.iterations, self.seconds = iterations, minutes and 60 * minutes
+        self.start, self.done, self.lines = time.monotonic(), 0, 0
+
+    def step(self):
+        """After each iteration: (was it the last one, print it)."""
+        self.done += 1
+        part = self.done / self.iterations
+        if self.seconds:
+            part = max(part, (time.monotonic() - self.start) / self.seconds)
+        last = part >= 1
+        say = self.done == 1 or last or part * 20 >= self.lines + 1
+        if say:
+            self.lines = int(part * 20)
+        return last, say
+
+
 def train(task, iterations=None, num_envs=None, preset="normal", dir=None, resume=None, live=None,
           record="off", record_every=0, clip_seconds=8.0, keep=0, seed=1, threads=0, device="cpu",
-          verbose=True, callback=None, **settings):
+          verbose=True, callback=None, minutes=None, **settings):
     """Train a built-in task (by name), a @task class, a Gymnasium environment, or any Env.
     Ctrl-C stops and saves.
 
@@ -240,6 +261,7 @@ def train(task, iterations=None, num_envs=None, preset="normal", dir=None, resum
     works too, and so does a VectorEnv. Such environments run in Python, one after the other.
 
     preset      "quick", "normal", or "long": how many iterations, unless given
+    minutes     stop after this time instead, or after `iterations` if that comes first
     live        True: watch in a browser while training. Or a port, or "address:port"
     record      "off", "replay" (small 3D pages), "video" (MP4), or "both"
     keep        keep only this many newest clips; 0 keeps all
@@ -258,6 +280,8 @@ def train(task, iterations=None, num_envs=None, preset="normal", dir=None, resum
         raise ValueError(f"record must be one of {', '.join(RECORD)}, not {record!r}")
     if preset not in PRESETS:
         raise ValueError(f"preset must be one of {', '.join(PRESETS)}, not {preset!r}")
+    if minutes is not None and not minutes > 0:
+        raise ValueError(f"minutes must be more than 0, not {minutes!r}")
     page = None
     if live is True:
         from .show import free_port
@@ -272,13 +296,17 @@ def train(task, iterations=None, num_envs=None, preset="normal", dir=None, resum
     if isinstance(task, str):
         if resume is not None and resume.is_dir():
             resume = resume / "latest.policy"
-        iterations = iterations or max(1, round(_default_iterations(task) * PRESETS[preset]))
+        usual = max(1, round(_default_iterations(task) * PRESETS[preset]))
+        record_every = record_every or -(-(iterations or usual) // 10)
+        iterations = iterations or (FOREVER if minutes else usual)
         return _train_builtin(task, iterations, num_envs, dir, resume, live, record, record_every,
-                              clip_seconds, keep, seed, threads, verbose, callback, settings, page)
-    iterations = iterations or round(200 * PRESETS[preset])
+                              clip_seconds, keep, seed, threads, verbose, callback, settings, page, minutes)
+    usual = round(200 * PRESETS[preset])
+    record_every = record_every or -(-(iterations or usual) // 10)
+    iterations = iterations or (FOREVER if minutes else usual)
     return _train_env(task, iterations, num_envs or (64 if is_gym(task) else 256), dir, resume, live, record,
-                      record_every or -(-iterations // 10), clip_seconds, keep, seed, threads,
-                      device, verbose, callback, settings, page)
+                      record_every, clip_seconds, keep, seed, threads,
+                      device, verbose, callback, settings, page, minutes)
 
 
 def _default_iterations(task):
@@ -289,12 +317,12 @@ def _default_iterations(task):
 
 
 def _train_builtin(task, iterations, num_envs, dir, resume, live, record, record_every,
-                   clip_seconds, keep, seed, threads, verbose, callback, settings, page):
+                   clip_seconds, keep, seed, threads, verbose, callback, settings, page, minutes):
     o = _lib.Train(config=_config(num_envs, threads, seed, settings), iterations=iterations,
                    dir=encode(dir), resume=encode(resume), live=encode(live),
                    record=encode(record), record_every=record_every, clip_seconds=clip_seconds,
                    keep=keep)
-    history, failure = [], []
+    history, failure, pace = [], [], _Pace(iterations, minutes)
 
     @_lib.Report
     def report(stats, _user):
@@ -303,9 +331,10 @@ def _train_builtin(task, iterations, num_envs, dir, resume, live, record, record
             history.append(s)
             if page and len(history) == 1:
                 _open(page)
-            if verbose and (len(history) == 1 or len(history) % max(1, iterations // 20) == 0):
+            last, say = pace.step()
+            if verbose and say:
                 _line(s)
-            return int(callback is not None and callback(s) is False)
+            return int(callback is not None and callback(s) is False or last)
         except BaseException as e:
             failure.append(e)
             return 1
@@ -321,7 +350,7 @@ def _train_builtin(task, iterations, num_envs, dir, resume, live, record, record
 
 
 def _train_env(task, iterations, num_envs, dir, resume, live, record, record_every, clip_seconds,
-               keep, seed, threads, device, verbose, callback, settings, page):
+               keep, seed, threads, device, verbose, callback, settings, page, minutes):
     unseen = isinstance(task, Env) or is_gym(task)
     if unseen and (record != "off" or live is not None):
         raise ValueError("live and record need a task class or name, not an Env object or a "
@@ -369,6 +398,7 @@ def _train_env(task, iterations, num_envs, dir, resume, live, record, record_eve
     log = open(path / "log.csv", "w", newline="", encoding="utf-8")
     try:
         obs, writer, saved = env.reset(), None, time.monotonic()
+        pace = _Pace(iterations, minutes)
         for k in range(iterations):
             ended = {}
             for _ in range(*horizons):
@@ -389,8 +419,8 @@ def _train_env(task, iterations, num_envs, dir, resume, live, record, record_eve
                 writer = csv.DictWriter(log, s.keys())
                 writer.writeheader()
             writer.writerow(s)
-            last, i = k == iterations - 1, int(s["iteration"])
-            if verbose and (k == 0 or last or (k + 1) % max(1, iterations // 20) == 0):
+            (last, say), i = pace.step(), int(s["iteration"])
+            if verbose and say:
                 _line(s, env.roles)
             if time.monotonic() - saved > 30:
                 save()
@@ -401,7 +431,7 @@ def _train_env(task, iterations, num_envs, dir, resume, live, record, record_eve
             keep_it = record != "off" and (k == 0 or last or (k + 1) % record_every == 0)
             if keep_it or view and (last or view.wanted(i)):
                 clip(i, keep_it)
-            if callback is not None and callback(s) is False:
+            if callback is not None and callback(s) is False or last:
                 break
     except KeyboardInterrupt:
         stopped = True

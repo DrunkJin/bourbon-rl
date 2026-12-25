@@ -131,6 +131,9 @@ class Body:
     # Shapes -------------------------------------------------------------
     def _shape(self, shape, size, at, rotation, mass, friction, color, collide,
                bounce=0.0):
+        for what, x in (("mass", mass), ("friction", friction)):
+            if not x >= 0:
+                raise ValueError(f"body {self.name!r}: {what} must be 0 or more, not {x!r}")
         self.shapes.append((shape, size, at, rotation, mass, friction, color, collide, bounce))
         return self
 
