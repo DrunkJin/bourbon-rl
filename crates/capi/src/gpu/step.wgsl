@@ -554,10 +554,12 @@ fn iterate(limits: bool) -> bool {
     // Nonlinear conjugate gradient step between the sweeps. Each contact takes its part of it when the next
     // sweep comes to it, so that its numbers are read once.
     var beta = 0.0; var keep = 0.0;
+    // Part of each pass to take back, and how many got no closer: see `go_slowly` on the CPU.
+    var back = 0.0; var circles = 0u;
     // Loads take many passes to get down through a stack, and more if light bodies carry heavy ones.
     let most = u32(f32(ITERATIONS * min(1u + stacked / 4u, STACKED)) * clamp(sqrt(uneven / 50.0), 1.0, 4.0));
     for (var it = 0u; it < most; it++) {
-        var energy = 0.0; var change = 0.0;
+        var energy = 0.0; var change = 0.0; var turn = 0.0;
         if limits {
             let r = sweep_limits();
             energy = r.x; change = r.y;
@@ -565,9 +567,10 @@ fn iterate(limits: bool) -> bool {
         for (var c = 0u; c < nc; c++) {
             let side = sides_of(c); let at = c * WIDTH;
             let goal_of = want_of(c); let more = across_of(c); let along = search_of(c);
-            let jump = beta * along.xyz;
+            let before = change_of[c];
+            let jump = beta * along.xyz - back * before;
             let old = lam[c] + jump;
-            set_search(c, vec4f(keep * (jump + change_of[c]), along.w));
+            set_search(c, vec4f(keep * (jump + before), along.w));
             let rows = rows_at(at);
             var speed = speed_of(side.x, rows);
             var rows2: array<vec3f, DEPTH>;
@@ -606,18 +609,26 @@ fn iterate(limits: bool) -> bool {
                 let inverse = vec3f(goal_of.w, more.xy);
                 let s = select(vec3f(), d / inverse, inverse > vec3f());
                 energy += dot(d, s);
+                turn += dot(before, s);
                 change = max(change, max(abs(s.x), max(abs(s.y), abs(s.z))));
             }
         }
         iterations += 1u;
         if change <= TOLERANCE { return true; }
         if it + 1u == most { break; }
-        beta = energy / last;
+        let ratio = energy / last;
+        beta = ratio;
         last = energy;
         if it == 0u || !(beta <= 1.0) { beta = 0.0; }
         keep = f32(it == 0u || beta > 0.0);
-        jump_limits(beta, keep);
-        leap(beta, keep);
+        if it > 0u && ratio > 0.5 && turn < -0.5 * energy && change > ROUND * TOLERANCE {
+            // It took back what the last one did.
+            circles += 1u;
+            if circles >= CIRCLES { back = 0.5 * (1.0 + back); }
+        }
+        if back > 0.0 { beta = 0.0; keep = 0.0; }
+        jump_limits(beta, keep, back);
+        leap(beta, keep, back);
     }
     return false;
 }
@@ -724,8 +735,8 @@ fn move_apart() {
             change_of[c].x += jump;
             change_of[c].z = keep * (jump + change_of[c].y);
         }
-        jump_limits(beta, keep);
-        leap(beta, keep);
+        jump_limits(beta, keep, 0.0);
+        leap(beta, keep, 0.0);
     }
 }
 

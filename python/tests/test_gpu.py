@@ -763,3 +763,20 @@ def test_balls_in_2d_rise_as_high_as_they_should(bounce):
         if i > 50:
             top = np.maximum(top, s.read("q")[:, 1] - s.q0[1] + 1)
     np.testing.assert_allclose(top / (1 + start), bounce**2, atol=4e-3)
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+@pytest.mark.parametrize("friction", [.9, 1.2, 1.5])
+def test_a_ball_that_spins_in_a_corner_stays_there(device, friction):
+    # Above 1, the friction of the floor and of the wall press on each other: solved in turns they go in circles.
+    w, r = bb.World(dt=.002, ground_friction=friction), .1
+    w.fixed.box((.2, 4, 2), at=(-.1 - r, 0, 1), friction=friction)
+    w.body("ball", at=(0, 0, r), free=True).sphere(r, mass=1, friction=friction)
+    s, v = bb.Sim(w, 1, device=device), np.zeros((1, 6))
+    v[0, 4] = -400
+    s.write(np.ones(1, bool), s.q0[None], v)
+    for _ in range(50):
+        s.step()
+        assert abs(s.read("q")[0, [0, 2]] - (0, r)).max() < 1e-4
+    slower = friction * (1 + friction) / (1 + friction**2) * 9.81 / (.4 * r) * .1
+    np.testing.assert_allclose(400 + s.read("v")[0, 4], slower, rtol=.01)

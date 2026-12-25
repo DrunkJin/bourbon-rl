@@ -326,7 +326,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     }).fold(0.0, f64::max);
     let looks = if (0..m.pairs.len()).any(|i| ints[pairs + 8 * i + 7] != 0) { LOOKS } else { 1 };
     for (name, x) in [
-        ("DT", m.dt), ("ERP", 0.2), ("SLOP", 5e-4), ("MAX_PUSH", 1.0), ("BOUNCE_SPEED", 0.2), ("MARGIN", 0.01),
+        ("DT", m.dt), ("ERP", 0.2), ("SLOP", 5e-4), ("MAX_PUSH", 1.0), ("BOUNCE_SPEED", 0.2), ("ROUND", 100.0), ("MARGIN", 0.01),
         ("TOUCH", 1e-3), ("SPAN", span), ("SLOW", physics::SLOW), ("HURRY", physics::HURRY), ("COAST", physics::COAST), ("MUCH", physics::MUCH), ("PUSH_ERROR", physics::PUSH_ERROR), ("PUSH_LEAST", physics::PUSH_LEAST),
         ("TOLERANCE", TOLERANCE * (g * m.dt).max(1e-3)),
     ] {
@@ -339,7 +339,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         ("KEYS", key_at), ("BASES", bases_at), ("LEFT", left_at), ("STRUCK", struck_at), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb), ("STACKED", STACKED),
         ("PUSH_ITERATIONS", m.solver_iterations.div_ceil(4 * PASSES).max(1)),
         ("NLIMIT", limited.len()), ("NDRY", dry.len()), ("LIMITS", limit_at), ("LIMITF", limit_f), ("LWIDTH", limit_width),
-        ("TREE", tree_at), ("LOOKS", looks), ("NSPIN", m.spins.len()), ("NFLIGHT", m.spins.len() + links.len()), ("NTREE", trees.iter().max().map_or(1, |t| t + 1)),
+        ("TREE", tree_at), ("LOOKS", looks), ("CIRCLES", 1), ("NSPIN", m.spins.len()), ("NFLIGHT", m.spins.len() + links.len()), ("NTREE", trees.iter().max().map_or(1, |t| t + 1)),
     ] {
         writeln!(s, "const {name} = {x}u;").unwrap();
     }
@@ -475,7 +475,7 @@ const NO_LIMITS: &str = "fn find_limits() -> bool { return false; }
 fn sweep_limits() -> vec2f { return vec2f(); }
 fn work_limits() {}
 fn shrink_limits() {}
-fn jump_limits(beta: f32, keep: f32) {}
+fn jump_limits(beta: f32, keep: f32, back: f32) {}
 fn need_limits() -> f32 { return 0.0; }
 fn part_limits() -> vec2f { return vec2f(); }
 fn keep_limits() {}
@@ -1142,8 +1142,8 @@ impl Writer<'_> {
         each("to_bounced()", &|i| format!("let b{i} = aside[{i}] - w[{i}]; parts[{}] += vec2f(w[{i}]{}, b{i}) * b{i};", trees[i], half(i)));
         each("mix_bounced()", &|i| format!("w[{i}] += parts[{}].x * (aside[{i}] - w[{i}]);", trees[i]));
         each("set_aside()", &|i| format!("true_w[{i}] = w[{i}]; w[{i}] = 0.0;"));
-        each("leap(beta: f32, keep: f32)", &|i| format!(
-            "let j{i} = beta * search_w[{i}]; search_w[{i}] = keep * (j{i} + w[{i}] - start_w[{i}]); w[{i}] += j{i}; start_w[{i}] = w[{i}];"
+        each("leap(beta: f32, keep: f32, back: f32)", &|i| format!(
+            "let j{i} = beta * search_w[{i}] - back * (w[{i}] - start_w[{i}]); search_w[{i}] = keep * (j{i} + w[{i}] - start_w[{i}]); w[{i}] += j{i}; start_w[{i}] = w[{i}];"
         ));
     }
 

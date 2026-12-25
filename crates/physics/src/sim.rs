@@ -17,6 +17,10 @@ use crate::tree::{Landed, row, Tree, unit_impulse, SPIN_SPARE};
 const ERP: f64 = 0.2;
 /// Slower impacts do not bounce (m/s).
 const BOUNCE_SPEED: f64 = 0.2;
+/// Sweeps that still change a speed by more than this many tolerances, without getting closer, go in circles.
+const ROUND: f64 = 100.0;
+/// At most as many sweeps with a part of their way then.
+const PARTS: usize = 40;
 /// Penetration left uncorrected so resting contacts persist.
 const SLOP: f64 = 5e-4;
 /// Cap on the separation speed used to correct penetration (m/s).
@@ -2722,7 +2726,7 @@ impl Sim {
         self.search_w.clear();
         self.search_w.resize(self.w.len(), 0.0);
         self.start_w.clone_from(&self.w);
-        let mut first = 0.0;
+        let (mut first, mut most) = (0.0, 0.0);
         // Bodies that hit each other in a heap need not come out as exact as bodies at rest: a hundredth of
         // the first change will do, and at most 40 um/s for 4 ms steps on earth. The time is better spent on
         // the few time steps that are far from solved.
@@ -2756,6 +2760,7 @@ impl Sim {
             };
             if k == 0 {
                 first = change / tolerance;
+                most = energy;
                 if !by_influence && !faces {
                     goal = (0.01 * change).clamp(tolerance, SMALL * tolerance);
                 }
@@ -2783,6 +2788,9 @@ impl Sim {
             // The last operation must be a sweep, which leaves every impulse in its cone.
             let enough = change <= if k < past.len() { tolerance } else { goal };
             if enough || k + 1 == sweeps || stuck == 3 || idle {
+                if !enough && !idle && change > ROUND * tolerance && energy > 0.1 * most {
+                    self.go_slowly(by_influence, tolerance);
+                }
                 if last_newton.is_finite() && due != usize::MAX && change <= tolerance {
                     self.newton.failed = 0;
                 }
@@ -2864,6 +2872,40 @@ impl Sim {
             }
         }
         first
+    }
+
+    /// Sweeps go in circles where the friction of one contact presses on another and back, as for a ball that spins in a
+    /// corner with more friction than 1: each one is solved exactly and spoils the other. Then go only a part
+    /// of the way that a sweep leads, which stays in the cones as well: half, and less where that does not help.
+    fn go_slowly(&mut self, by_influence: bool, tolerance: f64) {
+        let (mut part, mut last) = (0.5, f64::INFINITY);
+        let before: Vec<[f64; 4]> = self.touches.iter().map(|t| t.step).collect();
+        for k in 0..PARTS {
+            self.jump.save(&self.touches, &self.limits, &self.w);
+            let (energy, change) = if by_influence { self.sweep_influence() } else { self.sweep() };
+            if k == 0 {
+                // Others get there by themselves, only late: a sweep in a circle takes back what the last one did.
+                let along = |t: &Touch, a: &[f64; 4]| (0..4).map(|k| t.diag[k] * t.step[k] * a[k]).sum::<f64>();
+                let turn: f64 = self.touches.iter().zip(&before).map(|(t, old)| along(t, old)).sum();
+                if turn > -0.5 * energy {
+                    return;
+                }
+            }
+            let (touches, limits, w) = &self.jump.old;
+            if change > 0.9 * last {
+                part *= 0.5;
+            }
+            last = change;
+            let go = |x: &mut f64, old: f64| *x = part * *x + (1.0 - part) * old;
+            for (t, old) in self.touches.iter_mut().zip(touches) {
+                t.lambda.iter_mut().zip(old).for_each(|(x, old)| go(x, *old));
+            }
+            self.limits.iter_mut().zip(limits).for_each(|(r, old)| go(&mut r.lambda, *old));
+            self.w.iter_mut().zip(w).for_each(|(x, old)| go(x, *old));
+            if change <= tolerance {
+                break;
+            }
+        }
     }
 
     /// Do most bodies touch with whole faces, like boxes in a stack? Then sweeps take long, and Newton

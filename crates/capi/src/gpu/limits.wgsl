@@ -115,10 +115,10 @@ fn part_limits() -> vec2f {
     }
     return out;
 }
-fn jump_limits(beta: f32, keep: f32) {
+fn jump_limits(beta: f32, keep: f32, back: f32) {
     for (var l = 0u; l < nl; l++) {
         let x = llam[l];
-        let jump = beta * x.z;
+        let jump = beta * x.z - back * (x.x - x.y);
         llam[l] = vec3f(x.x + jump, x.y, keep * (jump + x.x - x.y));
     }
 }
