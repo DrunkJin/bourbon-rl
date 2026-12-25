@@ -234,8 +234,8 @@ from 0.2 to 5 kg; in brackets the 95 % interval over models.
 |---|---|---|
 | Robot of [hound.py](examples/hound.py), whose own parts can collide, random commands | 2.1x | 1.9x |
 | 3 to 10 boxes on top of each other | 1.29x (1.23 to 1.36) | 1.40x (1.33 to 1.48) |
-| 8 boxes, balls, and capsules on the floor | 1.10x (1.06 to 1.13) | 1.10x (1.07 to 1.13) |
-| 16 of them between four walls | 1.16x (1.12 to 1.21) | 1.08x (1.04 to 1.11) |
+| 8 boxes, balls, and capsules on the floor | 1.06x (1.02 to 1.09) | 1.06x (1.03 to 1.10) |
+| 16 of them between four walls | 1.06x (1.03 to 1.10) | 0.98x (0.94 to 1.02) |
 
 Measure it yourself: `PYTHONPATH=python python benchmarks/speed.py --mujoco` and `benchmarks/piles.py`.
 

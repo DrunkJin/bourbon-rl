@@ -1081,3 +1081,54 @@ fn hits_on_moving_bases_are_like_those_on_still_ones() {
         assert!(other <= 10, "{shape:?}: {other} of 200 differ");
     }
 }
+
+/// Balls and capsules that go further in a step than a wall is thick stop at it.
+#[test]
+fn balls_and_capsules_do_not_go_through_thin_walls() {
+    let wall = Shape::Box { half: v3(0.01, 1.0, 1.0) };
+    for shape in [BALL, Shape::Capsule { r: 0.03, half: 0.1 }] {
+        for speed in [3.0, 10.0, 30.0] {
+            for k in 0..60 {
+                let (at, turn) = (v3(-0.3 - 0.002 * k as f64, 0.0, 0.0), 0.05 * k as f64);
+                let mut s = flying(false, &[(wall.clone(), V3::ZERO)], &[(shape.clone(), 0.0, at, V3::X * speed, V3::ZERO)], Integrator::SemiImplicit);
+                s.set_free_pose(0, Pose { p: at, q: Quat::axis_angle(V3::Y, turn) });
+                for _ in 0..60 {
+                    s.step();
+                    // How far the shape reaches towards the wall.
+                    let reach = match shape {
+                        Shape::Capsule { r, half } => r + half * s.pose[1].q.rotate(V3::Z).x.abs(),
+                        _ => 0.05,
+                    };
+                    let deep = s.pose[1].p.x + reach + 0.01;
+                    assert!(deep < 0.003, "{shape:?} at {speed} m/s, start {k}: {deep}");
+                }
+            }
+        }
+    }
+}
+
+/// Two that fly at each other meet, and never change sides.
+#[test]
+fn fast_balls_and_capsules_meet() {
+    let capsule = Shape::Capsule { r: 0.03, half: 0.1 };
+    let cube = Shape::Box { half: v3(0.05, 0.05, 0.05) };
+    for (a, b) in [(BALL, BALL), (BALL, capsule.clone()), (BALL, cube.clone()), (capsule.clone(), capsule.clone()), (capsule, cube)] {
+        for speed in [5.0, 15.0] {
+            for k in 0..60 {
+                let at = 0.2 + 0.001 * k as f64;
+                let bodies = [(a.clone(), 0.0, V3::X * -at, V3::X * speed, V3::ZERO), (b.clone(), 0.0, V3::X * at, V3::X * -speed, V3::ZERO)];
+                let mut s = flying(false, &[], &bodies, Integrator::SemiImplicit);
+                let (p, _) = s.momentum();
+                for _ in 0..40 {
+                    s.step();
+                    let mut hits = vec![];
+                    collide(&a, &s.pose[1], &b, &s.pose[2], 0.0, &mut hits);
+                    let deep = hits.iter().fold(0.0f64, |deep, h| deep.max(-h.gap));
+                    assert!(deep < 0.002, "{a:?} and {b:?} at {speed} m/s, start {k}: {deep}");
+                    assert!(s.pose[1].p.x < s.pose[2].p.x, "{a:?} and {b:?} at {speed} m/s, start {k}");
+                }
+                assert!((s.momentum().0 - p).norm() < 1e-9);
+            }
+        }
+    }
+}

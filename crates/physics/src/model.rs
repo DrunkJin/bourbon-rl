@@ -344,6 +344,8 @@ pub struct Model {
     pub(crate) live_geoms: Vec<usize>,
     /// Of each pair: do both have edges, and are they on free bodies? One may be a plane, or stand still.
     pub(crate) pair_flies: Vec<Flies>,
+    /// For each geom, its pairs that do not say `Flies::No`.
+    pub(crate) pairs_of: Vec<Vec<u32>>,
     /// Those that say `Flies::WhenHit`.
     pub(crate) pairs_when_hit: Vec<u32>,
     /// The moving geoms of those pairs, and those that can touch a plane: which of `spins` they belong to, and the largest distance of their points
@@ -403,6 +405,7 @@ impl Model {
             pair_reach: vec![],
             live_geoms: vec![],
             pair_flies: vec![],
+            pairs_of: vec![],
             pairs_when_hit: vec![],
             flying: vec![],
             nq: 0,
@@ -724,7 +727,8 @@ impl Model {
         live.dedup();
         let edged = |g: usize| matches!(self.geoms[g].shape, Shape::Box { .. } | Shape::Hull(_));
         let flies = |g: usize| self.geom_flight[g].is_some();
-        let known = |g: usize| edged(g) && (flies(g) || self.geoms[g].body == WORLD || self.stands_still(self.geoms[g].body));
+        let solid = |g: usize| !matches!(self.geoms[g].shape, Shape::Plane | Shape::Terrain);
+        let known = |g: usize| solid(g) && (flies(g) || self.geoms[g].body == WORLD || self.stands_still(self.geoms[g].body));
         let flat = |g: usize| matches!(self.geoms[g].shape, Shape::Plane);
         let of = |(a, b): (usize, usize)| match () {
             _ if flat(a) && flies(b) && !edged(b) => Flies::WhenHit,
@@ -732,6 +736,11 @@ impl Model {
             _ => Flies::No,
         };
         self.pair_flies = self.pairs.iter().map(|&pair| of(pair)).collect();
+        self.pairs_of = vec![vec![]; self.geoms.len()];
+        for (i, &(a, b)) in self.pairs.iter().enumerate().filter(|(i, _)| self.pair_flies[*i] != Flies::No) {
+            self.pairs_of[a].push(i as u32);
+            self.pairs_of[b].push(i as u32);
+        }
         self.pairs_when_hit = (0..self.pairs.len()).filter(|&i| self.pair_flies[i] == Flies::WhenHit).map(|i| i as u32).collect();
         self.flying = (0..self.geoms.len())
             .filter(|&g| {

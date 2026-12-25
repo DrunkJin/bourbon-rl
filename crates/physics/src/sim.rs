@@ -7,7 +7,7 @@
 use std::borrow::BorrowMut;
 use std::sync::Arc;
 
-use crate::collide::{collide, collide_between, collide_sunk, Path, apart_for, gap_between, Before, Hit, Sunk};
+use crate::collide::{first_touch, collide, collide_between, collide_sunk, Path, apart_for, gap_between, Before, Hit, Sunk};
 use crate::math::*;
 use crate::model::*;
 use crate::lanes::{Lanes, Real, WIDTH};
@@ -177,6 +177,8 @@ pub struct Sim {
     bounces: Vec<(usize, f64)>,
     /// Near pairs of `Model::pair_flies` that move fast.
     fast: Vec<u32>,
+    /// How far each of them was apart at least at the start of the step.
+    fast_apart: Vec<f64>,
     /// Those of them whose contacts `forget_missed` dropped.
     missed: Vec<u32>,
     /// Do geoms of moving bases have a `way` from the last step?
@@ -185,6 +187,8 @@ pub struct Sim {
     start: (Vec<f64>, Vec<f64>),
     /// How far each geom of a free body goes, as far as that is known now.
     goes: Vec<f64>,
+    /// The same in two parts: the way of the center of mass, and how much further turning takes any point of the geom.
+    course: Vec<(V3, f64)>,
     /// Contacts that `find_sunk` found, and the best solution so far while a step is solved again.
     found: Vec<Contact>,
     best: Best,
@@ -565,6 +569,10 @@ struct Row {
     known: Option<usize>,
 }
 
+fn is_round(s: &Shape) -> bool {
+    matches!(s, Shape::Sphere { .. } | Shape::Capsule { .. })
+}
+
 impl Sim {
     pub fn new(model: Arc<Model>) -> Sim {
         assert!(!model.body_joints.is_empty(), "call Model::finalize before simulating");
@@ -581,10 +589,12 @@ impl Sim {
             hits: vec![],
             bounces: vec![],
             fast: vec![],
+            fast_apart: vec![],
             missed: vec![],
             carried: false,
             start: (vec![], vec![]),
             goes: vec![0.0; model.geoms.len()],
+            course: vec![(V3::ZERO, 0.0); model.geoms.len()],
             found: vec![],
             best: Best::default(),
             landed: vec![Default::default(); model.spins.len()],
@@ -655,6 +665,7 @@ impl Sim {
         (self.gliding, self.carried) = (false, false);
         self.tree.way.fill(0.0);
         self.goes.fill(0.0);
+        self.course.fill((V3::ZERO, 0.0));
         for j in &model.joints {
             if j.kind == JointKind::Free {
                 let local = model.bodies[j.body].local;
@@ -856,7 +867,7 @@ impl Sim {
                     } else {
                         0.0
                     };
-                    (self.tree.way[g], self.goes[g]) = (way, way);
+                    (self.tree.way[g], self.goes[g], self.course[g]) = (way, way, (V3::ZERO, way));
                 }
             }
         }
@@ -979,6 +990,7 @@ impl Sim {
         std::mem::swap(&mut self.contacts, &mut self.old_contacts);
         self.contacts.clear();
         self.fast.clear();
+        self.fast_apart.clear();
         self.missed.clear();
         let mut old = 0; // Both lists follow the order of `pairs`.
         for &pair in &self.near {
@@ -1005,8 +1017,11 @@ impl Sim {
                 _ => apart = collide(&ga.shape, pa, &gb.shape, pb, MARGIN, &mut self.hits),
             }
             let way = self.tree.way[a] + self.tree.way[b];
-            if way >= STILL.max(apart) && model.pair_flies[pair as usize] == Flies::Yes {
+            // Balls and capsules stay on their side of the contacts that they have within the margin.
+            let slow = if is_round(&ga.shape) || is_round(&gb.shape) { MARGIN } else { STILL };
+            if way >= slow.max(apart) && model.pair_flies[pair as usize] == Flies::Yes {
                 self.fast.push(pair);
+                self.fast_apart.push(apart);
             }
             if self.hits.is_empty() {
                 continue;
@@ -1235,6 +1250,9 @@ impl Sim {
             let spin = w.dot(w).max(start.dot(start)).sqrt();
             let way = (speed.norm() + spin * SPIN_SPARE * radius) * model.dt;
             self.goes[g] = way;
+            // Balls look the same however they turn.
+            let wide = if let Shape::Sphere { r } = model.geoms[g].shape { radius - r } else { radius };
+            self.course[g] = (speed * model.dt, spin * SPIN_SPARE * wide * model.dt);
             // Everything within the margin is among the contacts already.
             if way <= MARGIN {
                 continue;
@@ -1252,23 +1270,26 @@ impl Sim {
                     // The middle of the geom goes along an arc.
                     if down < 0.5 * (spin * model.dt).powi(2) * (pb.p - from - f.arm).norm() - SUNK {
                         self.fast.push(i);
+                        self.fast_apart.push(0.0);
                     }
                 }
                 continue;
             }
             self.tree.way[g] = way;
-            for (i, &(a, b)) in model.pairs.iter().enumerate() {
-                if a != g && b != g || model.pair_flies[i] == Flies::No || self.fast.contains(&(i as u32)) {
+            for &i in &model.pairs_of[g] {
+                let (a, b) = model.pairs[i as usize];
+                if self.fast.contains(&i) {
                     continue;
                 }
                 let (pa, pb) = (self.geom_at_start(a), self.geom_at_start(b));
-                let reach = self.tree.way[a] + self.tree.way[b] + model.pair_reach[i];
+                let reach = self.tree.way[a] + self.tree.way[b] + model.pair_reach[i as usize];
                 let near = match model.geoms[a].shape {
                     Shape::Plane => pa.q.rotate(V3::Z).dot(pb.p - pa.p) < model.geoms[b].shape.bounding_radius() + way,
                     _ => (pb.p - pa.p).norm() < reach,
                 };
                 if near {
-                    self.fast.push(i as u32);
+                    self.fast.push(i);
+                    self.fast_apart.push(0.0);
                 }
             }
         }
@@ -1500,7 +1521,8 @@ impl Sim {
                 continue;
             }
             self.found.clear();
-            if self.find_sunk_pair(i) <= SUNK && !self.just_meet(at..at + n, v) {
+            let round = is_round(&model.geoms[a].shape) || is_round(&model.geoms[b].shape);
+            if self.find_sunk_pair(i) <= SUNK && (round || !self.just_meet(at..at + n, v)) {
                 self.contacts.drain(at..at + n);
                 self.missed.push(self.fast[i]);
             }
@@ -1633,8 +1655,15 @@ impl Sim {
         let mut sunk = 0.0f64;
         let pair = self.fast[i] as usize;
         let (a, b) = model.pairs[pair];
+        let round = is_round(&model.geoms[a].shape) || is_round(&model.geoms[b].shape);
         // What stopped may have done so where it still touches something that it would have left behind.
-        if self.goes[a] + self.goes[b] < STILL && !self.missed.contains(&self.fast[i]) {
+        if self.goes[a] + self.goes[b] < if round { MARGIN } else { STILL } && !self.missed.contains(&self.fast[i]) {
+            return 0.0;
+        }
+        // Balls and capsules stay on their side of the contacts that they have within the margin.
+        let closer = self.course[b].0 - self.course[a].0;
+        let least = MARGIN.max(self.fast_apart[i]) - self.course[a].1 - self.course[b].1;
+        if round && least > 0.0 && closer.dot(closer) < least * least && !self.missed.contains(&self.fast[i]) {
             return 0.0;
         }
         let (ga, gb) = (&model.geoms[a], &model.geoms[b]);
@@ -1657,7 +1686,7 @@ impl Sim {
         let far = (end[1].pose.p - end[0].pose.p).norm() > radii;
         let before = Before { a: start[0], b: start[1], way };
         hits.clear();
-        let found = if far { Sunk::No } else { collide_sunk(&ga.shape, &end[0].pose, &gb.shape, &end[1].pose, before, SUNK, MARGIN, hits) };
+        let found = if far || round { Sunk::No } else { collide_sunk(&ga.shape, &end[0].pose, &gb.shape, &end[1].pose, before, SUNK, MARGIN, hits) };
         // The part of the way after which the contacts are what was found.
         let part = match found {
             // What turns far may reach further in between than at both ends.
@@ -1669,6 +1698,58 @@ impl Sim {
             Sunk::Through => {
                 sunk = sunk.max(way);
                 0.0
+            }
+            // The gap between a ball or a capsule and another shape is known everywhere on the way.
+            _ if round => {
+                let turn = self.course[a].1 + self.course[b].1;
+                let thin = ga.shape.inner_radius().min(gb.shape.inner_radius());
+                let poses = |t: f64| match t {
+                    0.0 => (start[0], start[1]),
+                    1.0 => (end[0].pose, end[1].pose),
+                    _ => (between(0, t), between(1, t)),
+                };
+                let least = |t: f64, hits: &mut Vec<Hit>| {
+                    hits.clear();
+                    let (a, b) = poses(t);
+                    collide(&ga.shape, &a, &gb.shape, &b, MARGIN, hits);
+                    hits.iter().fold(0.0f64, |least, h| least.min(h.gap))
+                };
+                // Nearly all go so little that the end tells everything.
+                if 2.0 * (closer.norm() + turn) <= thin {
+                    let last = least(1.0, hits);
+                    if last >= -SUNK || last >= least(0.0, hits) - SUNK {
+                        return 0.0;
+                    }
+                }
+                hits.clear();
+                let Some(t) = first_touch(&ga.shape, &gb.shape, poses, closer, turn, MARGIN, hits) else { return 0.0 };
+                let rest = 1.0 - t;
+                // How much deeper than there do they get into each other, in steps that no thin part can hide in?
+                let old = least(t, hits);
+                let parts = (2.0 * rest * (closer.norm() + turn) / thin).ceil().clamp(1.0, 256.0);
+                let at = |i: usize| if i as f64 == parts { 1.0 } else { t + rest * i as f64 / parts };
+                let most = (1..=parts as usize).map(|i| least(at(i), hits)).fold(old, f64::min);
+                let deep = old - most;
+                if deep <= SUNK {
+                    return 0.0;
+                }
+                sunk = sunk.max(deep);
+                if deep < CUT * thin && least(1.0, hits) == most {
+                    1.0
+                } else {
+                    // The side that they meet is clear only soon after they do. Where a capsule turns, a little later tells
+                    // more about where that leads.
+                    let turns = matches!(ga.shape, Shape::Capsule { .. }) || matches!(gb.shape, Shape::Capsule { .. });
+                    let enough = old - if turns { SUNK.max((CUT * thin).min(0.5 * deep)) } else { SUNK };
+                    let i = (1..=parts as usize).find(|&i| least(at(i), hits) < enough).unwrap_or(1);
+                    let (mut lo, mut hi) = (at(i - 1), at(i));
+                    for _ in 0..8 {
+                        let middle = 0.5 * (lo + hi);
+                        if least(middle, hits) < enough { hi = middle } else { lo = middle }
+                    }
+                    least(hi, hits);
+                    hi
+                }
             }
             // Did they pass through each other and come out again?
             Sunk::Never | Sunk::No => {
