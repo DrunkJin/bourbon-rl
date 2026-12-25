@@ -153,11 +153,13 @@ def main():
                 line += f"{engine} {max(run(scene, threads, steps) for _ in range(3)):12,.0f}   "
             print(line, flush=True)
     if a.gpu:
+        # As many steps on both: the robot falls at first, which is easy, and the chip slows down in a long run.
         for copies in (1024, 4096, 16384):
-            print(f"\nsteps per second, graphics chip, {copies} copies")
+            print(f"\n1,000 steps of {copies} copies, steps per second")
             for name, scene in scenes().items():
-                best = max(ours(scene, 0, 200, copies, "gpu") for _ in range(3))
-                print(f"  {name:34}bourbon {best:12,.0f}", flush=True)
+                cpu, chip = (max(ours(scene, threads, 1000, copies, device) for _ in range(2))
+                             for threads, device in ((cores, "cpu"), (0, "gpu")))
+                print(f"  {name:34}{cores} threads {cpu:12,.0f}   graphics chip {chip:12,.0f}", flush=True)
     import bourbon
     print(f"\nstart-up  bourbon {start_up('import bourbon as bb; w = bb.World(); w.body(chr(98), free=True).sphere(.1, mass=1); bb.Sim(w).step()'):.3f} s", end="")
     if a.mujoco:

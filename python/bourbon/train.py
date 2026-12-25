@@ -280,9 +280,9 @@ def train(task, iterations=None, num_envs=None, preset="normal", dir=None, resum
     record      "off", "replay" (small 3D pages), "video" (MP4), or "both"
     keep        keep only this many newest clips; 0 keeps all
     resume      policy file or run folder to continue from
-    device      "gpu" simulates a @task class and learns on the graphics chip; pays off with
-                num_envs=4096 or more. With an Env, only the learning moves: up to a few thousand
-                environments, train(make(Task, 1024), device="gpu") is often the fastest
+    device      "gpu" simulates a @task class and learns on the graphics chip. With an Env,
+                as in train(make(Task, 1024), device="gpu"), only the learning moves. Try both on
+                your machine: on Apple chips the CPU alone is often the fastest
     callback    called with the statistics of each iteration; return False to stop
     settings    learning_rate, gamma, lam, clip, entropy, target_kl, horizon, epochs,
                 minibatches, hidden=(64, 64)

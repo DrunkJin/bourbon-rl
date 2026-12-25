@@ -218,13 +218,13 @@ Physics steps per second on an Apple M1, 256 copies of each scene, 4 ms time ste
 
 | | bourbon, 1 thread | MuJoCo 4.2.0, 1 thread | bourbon, 8 threads | MuJoCo, 8 threads |
 |---|---|---|---|---|
-| Arm with 7 joints | **2,042,000** | 505,000 | **6,078,000** | 2,552,000 |
-| Four-legged robot on the ground | **280,000** | 139,000 | **1,158,000** | 652,000 |
-| Tower of five loose boxes | **205,000** | 147,000 | **869,000** | 709,000 |
+| Arm with 7 joints | **2,042,000** | 505,000 | **5,914,000** | 2,556,000 |
+| Four-legged robot on the ground | **277,000** | 139,000 | **1,151,000** | 657,000 |
+| Tower of five loose boxes | **204,000** | 147,000 | **853,000** | 718,000 |
 
 | | bourbon | MuJoCo |
 |---|---|---|
-| Installed size, without numpy | 7.3 MB (2.0 MB without the GPU part), 2 MB more on x86 | 43.5 MB |
+| Installed size, without numpy | 7.1 MB (2.4 MB without the GPU part), 4 MB more on x86 | 43.5 MB |
 | Start of Python to first step, without Python and numpy | 0.02 s | 0.06 s |
 
 More scenes on one thread, 16 copies: how many times as fast bourbon is. The piles are 12 random models each, with masses
@@ -244,10 +244,10 @@ included, in iterations per second:
 
 | | own vector code only | with matrix units | |
 |---|---|---|---|
-| cartpole | 90 | 113 | 1.26x |
-| arm | 22.0 | 28.6 | 1.30x |
-| quadruped | 3.20 | 5.08 | 1.59x |
-| biped-rough | 2.31 | 3.21 | 1.39x |
+| cartpole | 99 | 126 | 1.27x |
+| arm | 24.7 | 33.1 | 1.34x |
+| quadruped | 3.55 | 5.43 | 1.46x |
+| biped-rough | 2.26 | 3.11 | 1.39x |
 
 `BOURBON_OWN_PRODUCTS=1` in the environment turns them off. The same seed gives the same policy each time, but not the same one
 with and without them.
@@ -270,13 +270,14 @@ Physics and learning then run on the graphics chip.
 | NVIDIA | CUDA, when `pip install "bourbon-rl[cuda]"` or the CUDA toolkit is there; otherwise Vulkan or Direct3D 12 |
 | AMD, Intel | Vulkan or Direct3D 12 |
 
-Physics steps per second on the same M1, 16,384 copies:
+Physics steps per second on the same M1, 1,000 steps of 16,384 copies (`benchmarks/speed.py --gpu`). Earlier versions of
+this table came from runs so short that the chip had not slowed down yet, and showed up to 30 million for the arm:
 
 | | 8 CPU threads | M1 GPU | |
 |---|---|---|---|
-| Arm with 7 joints | 7,869,000 | **30,531,000** | 3.9x |
-| Four-legged robot on the ground | 1,572,000 | **2,332,000** | 1.5x |
-| Tower of five loose boxes | 799,000 | **1,225,000** | 1.5x |
+| Arm with 7 joints | 7,138,000 | **12,793,000** | 1.8x |
+| Four-legged robot on the ground | 1,059,000 | **2,341,000** | 2.2x |
+| Tower of five loose boxes | 686,000 | **1,646,000** | 2.4x |
 
 On a Kaggle machine with an NVIDIA Tesla T4, the robot of [hound.py](examples/hound.py) holding its start pose (version 0.1.4):
 
@@ -289,11 +290,12 @@ Seconds per training iteration of [hound.py](examples/hound.py) on the M1 (128 x
 
 | Environments | All on the CPU | Only learning on the GPU | All on the GPU |
 |---|---|---|---|
-| 1,024 | 0.71 | **0.66** | 1.47 |
-| 4,096 | 3.12 | **2.74** | 2.88 |
-| 8,192 | 6.93 | 5.82 | **5.15** |
+| 1,024 | **0.47** | 0.60 | 1.39 |
+| 4,096 | **1.92** | 2.28 | 2.56 |
+| 8,192 | **4.06** | 4.76 | 4.44 |
 
-- With few environments, keep the physics on the CPU: `bb.train(bb.make(Walk, 1024), device="gpu")`.
+- On this Mac, training runs fastest on the CPU alone, which is the default. The graphics chip is for machines whose CPU is
+  slow next to it, like the one with the T4, where only physics was timed. `bb.train(bb.make(Walk, 1024), device="gpu")` keeps the physics on the CPU.
 - Your task code (`observe`, `reward`, ...) stays on the CPU.
 - Numbers have single precision, and hard impacts are solved with fewer passes than on the CPU.
   Fast boxes and meshes can still pass through thin things there, and bounces in several places at once
