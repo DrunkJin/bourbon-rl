@@ -134,6 +134,7 @@ run = bb.train(Balance)                         # saved in runs/Balance
 more = bb.train(Balance, resume=run)            # or resume="runs/Balance"
 bb.evaluate(Balance, more, episodes=200, seed=5, threads=2)
 bb.evaluate(Balance, "runs/Balance")            # in another program: name the folder
+action = bb.Policy("runs/Balance")(obs)         # use the network by hand
 bb.train(Balance, minutes=5)                    # stop after a time; or iterations=300
 ```
 
@@ -150,18 +151,20 @@ episode every time. `threads` works in `train`, `evaluate`, `check`, `show`, and
 
 ### Examples
 
+Each was trained three times from different seeds (sumo 13 times). A range covers all of them; a single number held every time.
+
 | | | Trained result |
 |---|---|---|
 | [jump_2d.py](examples/jump_2d.py) | 2D platform game with buttons | 0 falls in 100 games |
 | [pong.py](examples/pong.py) | Pong with buttons, a policy for each side | each side wins 100 of 100 games against random play |
 | [throw.py](examples/throw.py) | a robot arm swats a ball thrown at it | hits 100 of 100 balls (random actions: 11) |
 | [lander.py](examples/lander.py) | land a craft on a pad with three on/off engines | 100 soft landings in 100 (random actions: 0) |
-| [crawler.py](examples/crawler.py) | a URDF robot crawls over bumps, then trains further from its saved run | 0.2 m, then 1.5 m in 10 s |
-| [hound.py](examples/hound.py) | a four-legged robot from an MJCF file learns to run | 0 falls in 100 runs, 31 m in 10 s (random actions: falls 99 times) |
-| [ferry_2d.py](examples/ferry_2d.py) | 2D game: ride a ferry and a lift to the top | gets there in 95 of 100 games (random actions: 0) |
-| [sumo.py](examples/sumo.py) | two players push each other out of a ring | 944 wins, 0 losses against random play |
-| [tag.py](examples/tag.py) | one tagger and two runners, each role with its own policy | trained tagger catches 1.98 of 2 random runners |
-| [car.py](examples/car.py) | steer a car to a goal | arrives in 98% of 200 drives |
+| [crawler.py](examples/crawler.py) | a URDF robot crawls over bumps, then trains further from its saved run | 0.8 to 1.2 m in 10 s, then 1.8 to 3.1 m |
+| [hound.py](examples/hound.py) | a four-legged robot from an MJCF file learns to run | 0 falls in 100 runs, 30 to 35 m in 10 s (random actions: falls 99 times) |
+| [ferry_2d.py](examples/ferry_2d.py) | 2D game: ride a ferry and a lift to the top | gets there in 85 to 94 of 100 games (random actions: 0) |
+| [sumo.py](examples/sumo.py) | two players push each other out of a ring | wins 92 to 100% of the rounds against random play, all of them in 11 of 13 trainings |
+| [tag.py](examples/tag.py) | one tagger and two runners, each role with its own policy | trained tagger catches 1.7 to 2.0 of 2 random runners |
+| [car.py](examples/car.py) | steer a car to a goal | arrives in 99 to 100% of 200 drives |
 | [hopper_2d.py](examples/hopper_2d.py) | one-legged 2D hopper | 0 falls in 100 episodes |
 
 Built-in tasks: `cartpole`, `arm`, `drone`, `quadruped`, `quadruped-rough`, `biped`, `biped-rough`.

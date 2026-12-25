@@ -302,6 +302,13 @@ def test_choices_learn_and_survive_saving(tmp_path):
     assert bb.check(cls, seconds=1, verbose=False) == []
     run = bb.train(cls, 40, num_envs=64, dir=tmp_path, verbose=False)
     policy = bb.Policy.load(run.path)
+    ones = np.ones((3, policy.obs_dim), np.float32)
+    for source in (run, run.path, str(run.path / "latest.policy")):
+        assert np.array_equal(bb.Policy(source)(ones), policy(ones))
+    with pytest.raises(bb.Error, match="nowhere"):
+        bb.Policy("nowhere")
+    with pytest.raises(TypeError):
+        bb.Policy(None)
     actions = policy(np.random.default_rng(0).normal(size=(500, 3)))
     assert set(np.unique(actions[:, 0])) <= {0, 1, 2} and set(np.unique(actions[:, 1])) <= {0, 1}
     # Standing still costs 1 per step for 60 steps.

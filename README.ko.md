@@ -91,7 +91,7 @@ run = bb.train(Balance, live=True)
 - **충돌 속도**: `s.impact("ship", "pad")`는 부딪히기 직전 속도(m/s)입니다.
 - **이어서 학습**: `bb.train(Balance, resume=run)` 또는 `resume="runs/Balance"`.
 - **시간을 정해 학습**: `bb.train(Balance, minutes=5)`. 반복 수로 정하려면 `iterations=300`.
-- **저장한 결과 불러오기**: 다른 프로그램에서도 `bb.evaluate(Balance, "runs/Balance")`처럼 폴더 이름을 줍니다.
+- **저장한 결과 불러오기**: 다른 프로그램에서도 `bb.evaluate(Balance, "runs/Balance")`처럼 폴더 이름을 줍니다. 신경망만 쓰려면 `bb.Policy("runs/Balance")(obs)`입니다.
 - **URDF 로봇**: 모터는 직접 붙입니다. `robot.efforts.items()`마다 `robot.motor(joint, force=effort)`를 부르세요.
 - **목표를 피한다면**: 매 스텝 보상을 주면서 목표 도달 때 에피소드를 끝내면 버티는 쪽이 이득입니다. 마지막 보상을 남은 스텝의 보상보다 크게 하세요.
 - **이미 만든 Gymnasium 환경**: `run = bb.train(gym.make("CartPole-v1"))`처럼 바로 학습합니다. `bb.evaluate`, `bb.check`,
@@ -102,26 +102,28 @@ run = bb.train(Balance, live=True)
 - **물리만 쓰기**: `sim = bb.Sim(world, 4096)`을 만들고 `sim.step(ctrl, substeps=5)`로 진행합니다. `ctrl`의 모양은 (4096, 모터 수)입니다. 상태는 `sim.read("q")`, `"v"`, `"position"`, `"contact"`로 읽고 `sim.write(mask, q, v)`로 씁니다.
 - **물리가 필요 없는 환경**: `bb.Learner(obs_dim, choices=(3,))` 또는 `bb.Learner(obs_dim, act_dim)`로 PPO만 쓸 수 있습니다.
 
+예제마다 씨앗을 바꿔 세 번 학습했습니다(`sumo.py`는 13번). 범위는 그 전부를 담은 것이고, 값이 하나면 매번 그랬다는 뜻입니다.
+
 | 예제 | 내용 | 학습 결과 |
 |---|---|---|
 | [jump_2d.py](examples/jump_2d.py) | 버튼으로 달리고 뛰는 2D 게임 | 평가 100회 중 추락 0회 |
 | [pong.py](examples/pong.py) | 버튼으로 하는 퐁, 양쪽이 서로 다른 정책 | 무작위 상대에게 양쪽 모두 100판 중 100승 |
 | [throw.py](examples/throw.py) | 날아오는 공을 치는 로봇 팔 | 공 100개 중 100개 (무작위 동작은 11개) |
 | [lander.py](examples/lander.py) | 엔진 세 개를 켜고 끄며 착륙하기 | 100번 중 100번 부드럽게 착륙 (무작위 동작은 0번) |
-| [crawler.py](examples/crawler.py) | URDF 로봇이 울퉁불퉁한 땅을 기어가기, 저장한 학습 이어 하기 | 10초에 0.2 m, 이어서 학습한 뒤 1.5 m |
-| [hound.py](examples/hound.py) | MJCF 파일로 불러온 네발 로봇이 달리기 | 100번 중 0번 넘어짐, 10초에 31 m (무작위 동작은 99번 넘어짐) |
-| [ferry_2d.py](examples/ferry_2d.py) | 움직이는 배와 승강기를 타고 꼭대기로 가는 2D 게임 | 100판 중 95판 도착 (무작위 동작은 0판) |
-| [sumo.py](examples/sumo.py) | 두 선수가 링 밖으로 밀어내기 | 무작위 상대에게 944승 0패 |
+| [crawler.py](examples/crawler.py) | URDF 로봇이 울퉁불퉁한 땅을 기어가기, 저장한 학습 이어 하기 | 10초에 0.8~1.2 m, 이어서 학습한 뒤 1.8~3.1 m |
+| [hound.py](examples/hound.py) | MJCF 파일로 불러온 네발 로봇이 달리기 | 100번 중 0번 넘어짐, 10초에 30~35 m (무작위 동작은 99번 넘어짐) |
+| [ferry_2d.py](examples/ferry_2d.py) | 움직이는 배와 승강기를 타고 꼭대기로 가는 2D 게임 | 100판 중 85~94판 도착 (무작위 동작은 0판) |
+| [sumo.py](examples/sumo.py) | 두 선수가 링 밖으로 밀어내기 | 무작위 상대에게 승부의 92~100 % 승리, 13번 중 11번은 전승 |
 | [tag.py](examples/tag.py) | 술래 1명과 도망자 2명, 역할별 신경망 | 아래 표 |
-| [car.py](examples/car.py) | 앞바퀴로 조향해 목표까지 운전 | 200회 중 98% 도착 |
+| [car.py](examples/car.py) | 앞바퀴로 조향해 목표까지 운전 | 200회 중 99~100% 도착 |
 | [hopper_2d.py](examples/hopper_2d.py) | 한 발로 뛰는 2D 몸체 | 평가 100회 중 넘어짐 0회 |
 
 `tag.py`에서 한 판에 잡힌 도망자 수(2명 중 평균, 200판):
 
 | | 학습한 도망자 | 무작위 도망자 |
 |---|---|---|
-| **학습한 술래** | 0.61 | 1.98 |
-| **무작위 술래** | 0.00 | 0.29 |
+| **학습한 술래** | 0.6~1.2 | 1.7~2.0 |
+| **무작위 술래** | 0.0 | 0.29 |
 
 ## 서버에서 학습하는 모습 보기
 

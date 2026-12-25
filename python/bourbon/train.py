@@ -117,20 +117,24 @@ class Learner:
 
 
 class Policy:
-    """A trained network: policy(obs) maps (n, obs_dim) to the best actions (n, act_dim)."""
+    """A trained network: policy(obs) maps (n, obs_dim) to the best actions (n, act_dim).
 
-    def __init__(self, handle):
-        self._h = handle
+    `source` is a policy file, a run folder, or what bb.train returned."""
+
+    def __init__(self, source):
+        if not isinstance(source, Handle):
+            path = Path(source.path if isinstance(source, Run) else source)
+            if path.is_dir():
+                path = path / "latest.policy"
+            source = Handle("policy", lib.rl_policy_load, encode(path))
+        self._h = source
         o, a = C.c_size_t(), C.c_size_t()
-        lib.rl_policy_size(handle, C.byref(o), C.byref(a))
+        lib.rl_policy_size(self._h, C.byref(o), C.byref(a))
         self.obs_dim, self.act_dim = o.value, a.value
 
     @staticmethod
     def load(path):
-        path = Path(path)
-        if path.is_dir():
-            path = path / "latest.policy"
-        return Policy(Handle("policy", lib.rl_policy_load, encode(path)))
+        return Policy(path)
 
     def export(self, path):
         """Write an ONNX model for game engines, browsers, or robots. It maps "obs" (n, obs_dim) to
