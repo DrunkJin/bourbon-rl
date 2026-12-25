@@ -750,6 +750,30 @@ impl Model {
         solid(sa) && solid(sb) && tree(a) != tree(b) && 2.0 * (sa.inner_radius() + sb.inner_radius()) < RUSH * self.dt
     }
 
+    /// Does the second geom, one on joints, bounce off the first one, a plane?
+    pub fn robot_bounces(&self, a: usize, b: usize) -> bool {
+        let (ga, gb) = (&self.geoms[a], &self.geoms[b]);
+        matches!(ga.shape, Shape::Plane) && ga.bounce.max(gb.bounce) > 0.0 && !self.spinning[gb.body] && !self.stays_level(a, gb.body)
+    }
+
+    /// Does a body only slide along a plane, so that its height above it never changes?
+    fn stays_level(&self, plane: usize, body: usize) -> bool {
+        let up = self.geoms[plane].local.q.rotate(V3::Z);
+        // From the body to the world: each axis turns with the poses of the bodies that it hangs on.
+        let (mut axes, mut b) = (vec![], body);
+        while b != WORLD {
+            for j in self.joints.iter().filter(|j| j.body == b) {
+                if j.kind != JointKind::Slide {
+                    return false;
+                }
+                axes.push(j.axis);
+            }
+            axes.iter_mut().for_each(|x| *x = self.bodies[b].local.q.rotate(*x));
+            b = self.bodies[b].parent;
+        }
+        self.geoms[plane].body == WORLD && axes.iter().all(|x| x.dot(up).abs() < 1e-9)
+    }
+
     /// See `Tree::coast`.
     fn find_turning(&mut self) {
         self.turning = (0..self.nv).filter(|&d| !self.spinning[self.dof_body[d]] && self.turns(d)).collect();
@@ -823,7 +847,7 @@ impl Model {
             .filter(|&g| jointed[g])
             .filter(|&g| {
                 // What bounces off a plane has to find it before it is there.
-                let bounces = |a: usize, b: usize| b == g && flat(a) && self.geoms[a].bounce.max(self.geoms[b].bounce) > 0.0;
+                let bounces = |a: usize, b: usize| b == g && self.robot_bounces(a, b);
                 self.pairs.iter().zip(&self.pair_flies).any(|(&(a, b), &x)| x == Flies::Yes && (a == g || b == g) || bounces(a, b))
             })
             .map(|g| (g, radius(g)))

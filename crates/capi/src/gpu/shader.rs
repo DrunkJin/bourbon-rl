@@ -163,7 +163,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     let spin_of = |b: usize| m.spins.iter().position(|s| m.joints[s.joint].body == b);
     let jointed = |b: usize| !chains[b].is_empty() && spin_of(b).is_none() && !(extras.bases && still.contains(&m.root_of(b)));
     let mut links: Vec<usize> = m.pairs.iter().flat_map(|&(a, b)| [(a, b), (b, a)])
-        .filter(|&(a, b)| jointed(m.geoms[a].body) && (spin_of(m.geoms[b].body).is_some() || m.robots_may_pass(a, b)))
+        .filter(|&(a, b)| jointed(m.geoms[a].body) && (spin_of(m.geoms[b].body).is_some() || m.robots_may_pass(a, b) || m.robot_bounces(b, a)))
         .map(|(a, _)| m.geoms[a].body)
         .collect();
     links.sort_unstable();
@@ -172,7 +172,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     // the height map, if the pair is one for `look_ahead`: 0 for all others.
     let loose = |a: usize, b: usize| {
         let mut both = 0;
-        if [a, b].iter().all(|g| spin_of(m.geoms[*g].body).is_none()) && !m.robots_may_pass(a, b) {
+        if [a, b].iter().all(|g| spin_of(m.geoms[*g].body).is_none()) && !m.robots_may_pass(a, b) && !m.robot_bounces(a, b) {
             return 0;
         }
         for (i, g) in [a, b].into_iter().enumerate() {
@@ -738,7 +738,9 @@ impl Writer<'_> {
             writeln!(s, "    x{} += DT * clamp({force}, -{most}, {most});", j.vadr).unwrap();
         }
         // M = L' D L, and x = L^-T tau on the way.
+        (0..m.nv).for_each(|k| self.remember(s, k));
         for k in (0..m.nv).rev() {
+            self.keep_positive(s, k);
             writeln!(s, "    let inv{k} = 1.0 / m{k}_{k};").unwrap();
             let up: Vec<usize> = std::iter::successors(m.dof_parent[k], |i| m.dof_parent[*i]).collect();
             for (n, i) in up.iter().enumerate() {
@@ -819,6 +821,21 @@ impl Writer<'_> {
         s.push_str("}\n");
     }
 
+    /// Pivots of the mass matrix become differences of large numbers where a slide carries a light link far away, some 100 m.
+    /// In single precision that can leave nothing, or less. So `keep_positive` puts a small part of what was there first in
+    /// place of what is only rounding. Only coordinates that carry others change at all.
+    fn remember(&self, s: &mut String, k: usize) {
+        if self.m.dof_parent.contains(&Some(k)) {
+            writeln!(s, "    let big{k} = m{k}_{k};").unwrap();
+        }
+    }
+
+    fn keep_positive(&self, s: &mut String, k: usize) {
+        if self.m.dof_parent.contains(&Some(k)) {
+            writeln!(s, "    if !(m{k}_{k} > 1e-7 * big{k}) {{ m{k}_{k} = 1e-5 * big{k}; }}").unwrap();
+        }
+    }
+
     /// Is there anything whose own motion may need a closer look? See `Tree::coast` of the physics crate.
     fn coasts(&self) -> bool {
         self.m.chained && !self.extras.bases
@@ -892,7 +909,9 @@ impl Writer<'_> {
             writeln!(s, "    var x{d} = -(dot(sa[{d}], fa{b}) + dot(sl[{d}], fl{b}));").unwrap();
         }
         // M = L' D L.
+        dofs.iter().for_each(|&k| self.remember(s, k));
         for &k in dofs.iter().rev() {
+            self.keep_positive(s, k);
             writeln!(s, "    let inv{k} = 1.0 / m{k}_{k}; work += x{k} * x{k} * inv{k};").unwrap();
             let up = above(k);
             for (n, i) in up.iter().enumerate() {

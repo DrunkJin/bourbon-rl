@@ -631,7 +631,8 @@ fn base_work(more: bool) {
         let drift = base_drift(ti[pair + 2u], ti[pair + 3u], cp_of(c)) * mat3x3f(n, t1, cross(n, t1));
         let by = select(2.0 * lam[c], old_lam_of(c) - lam[c], more);
         parts[tree_of(sides_of(c).x)].x += dot(by, drift);
-        if bounces(c) { parts[tree_of(sides_of(c).x)].x -= by.x * lead(c); }
+        // The own motion of what whirls is no force that gives energy.
+        if bounces(c) && !whirls(c) { parts[tree_of(sides_of(c).x)].x -= by.x * lead(c); }
     }
 }
 /// Bodies that bounce in several places at once, each as fast as it should, may gain energy. Then prepare to solve
@@ -808,6 +809,12 @@ fn look_ahead(i: u32, a: u32, b: u32, go: vec4f, both: vec2u) {
         if t > 0.0 && cgap_of(c) > 0.0 { set_cgap(c, cgap_of(c) / max(1.0 - t, 1e-3)); }
     }
 }
+/// Is this a contact of a robot with joints that turn so far in this step that ways do not add up any more?
+fn whirls(c: u32) -> bool {
+    if !COASTS || !hurried { return false; }
+    let both = flown(c);
+    return max(both.x, both.y) > NSPIN && (both.x == 0u || both.x > NSPIN) && (both.y == 0u || both.y > NSPIN);
+}
 fn flown(c: u32) -> vec2u { let k = ti[PAIRS + 8u * cpair_of(c) + 7u]; return vec2u(k, k >> 12u) & vec2u(4095u); }
 /// Velocity of what is at `p` after the part `t` of the step.
 fn going_at(p: vec3f, loose: u32, t: f32) -> vec3f {
@@ -827,7 +834,7 @@ fn part_company() {
         let t = late_of(c);
         if t == 0.0 { continue; }
         let mine = flown(c);
-        var alone = true;
+        var alone = !(BOUNCY && tf[PAIRF + 2u * cpair_of(c) + 1u] > 0.0 && whirls(c));
         for (var d = 0u; d < nc && alone; d++) {
             if cpair_of(d) == cpair_of(c) { continue; }
             let pair = PAIRS + 8u * cpair_of(d);
