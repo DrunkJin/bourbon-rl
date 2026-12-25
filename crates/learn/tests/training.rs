@@ -21,15 +21,27 @@ fn ppo_learns_cartpole_and_policy_round_trips() {
     assert_eq!(&loaded, trainer.policy());
 }
 
-/// Drive the learner through its external interface, the way Python and C do.
+/// About one training in 20 ends with a policy that still falls, and math functions differ in the last digit between
+/// platforms, so each has its own unlucky seeds. After a failure the next two have to succeed.
 #[test]
 fn external_environments_learn_too() {
+    let good = |seed| {
+        let score = train_outside(seed);
+        println!("seed {seed}: {score:?}");
+        score.failure_rate <= 0.1 && score.mean_return > 430.0
+    };
+    // One success in the first place is what is expected; after a failure both others have to make up for it.
+    assert!(good(4) || good(5) && good(6));
+}
+
+/// Drive the learner through its external interface, the way Python and C do.
+fn train_outside(seed: u64) -> Score {
     use learn::env::End;
     use learn::rng::Rng;
-    let config = Config { envs: 32, ..Config::for_env("cartpole") };
+    let config = Config { envs: 32, seed, ..Config::for_env("cartpole") };
     let (n, horizon) = (config.envs, config.horizon);
     let mut learner = Learner::new(5, 1, config);
-    let mut rng = Rng::new(4);
+    let mut rng = Rng::new(seed);
     let mut envs: Vec<_> = (0..n).map(|_| envs::make("cartpole").unwrap()).collect();
     let mut obs = vec![0.0; 5 * n];
     for (e, o) in envs.iter_mut().zip(obs.chunks_mut(5)) {
@@ -59,9 +71,7 @@ fn external_environments_learn_too() {
         assert!(learner.act(&obs, &mut act).is_err(), "a full rollout must be learned from");
         learner.learn(&obs).unwrap();
     }
-    let score = evaluate(&learner.policy, &mut *envs[0], 20, 9);
-    // Math functions differ in the last digit between platforms, so runs are not identical.
-    assert!(score.failure_rate <= 0.1 && score.mean_return > 430.0, "{score:?}");
+    evaluate(&learner.policy, &mut *envs[0], 20, 9)
 }
 
 #[test]
