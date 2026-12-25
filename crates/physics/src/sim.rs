@@ -2180,8 +2180,8 @@ impl Sim {
         let mut due = match () {
             _ if by_influence => usize::MAX,
             _ if faces => SWEEPS - 1,
-            _ if self.newton.rest > 0 => usize::MAX,
-            _ => SWEEPS,
+            // Without whole faces, sweeps alone are faster and as exact.
+            _ => usize::MAX,
         };
         self.newton.rest = self.newton.rest.saturating_sub(1);
         // Sweeps that Newton steps may still cost.
