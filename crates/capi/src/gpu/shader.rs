@@ -657,42 +657,105 @@ impl Writer<'_> {
         let deepest = self.chains.iter().map(Vec::len).max().unwrap_or(0).max(1);
         let list = (0..deepest).map(|k| format!("y[at + {k}u]")).collect::<Vec<_>>().join(", ");
         writeln!(s, "fn rows_at(at: u32) -> array<vec3f, DEPTH> {{ return array<vec3f, DEPTH>({list}); }}").unwrap();
-        // Bodies that move with the same coordinates share a case.
-        let mut kinds: Vec<(&[usize], Vec<String>)> = vec![];
+        // Bodies that move with the same coordinates share a case. What all bodies of a tree have in common, like the base
+        // of a robot, stands outside: copies that differ in the body take turns in the cases.
+        let tree_of = trees(self.m);
+        let count = tree_of.iter().max().map_or(0, |t| t + 1);
+        let mut kinds: Vec<Vec<(&[usize], Vec<String>)>> = vec![vec![]; count];
         for (b, c) in self.chains.iter().enumerate().filter(|(_, c)| !c.is_empty()) {
+            let kinds = &mut kinds[tree_of[c[0]]];
             match kinds.iter_mut().find(|(k, _)| *k == c.as_slice()) {
                 Some((_, bodies)) => bodies.push(format!("{b}u")),
                 None => kinds.push((c, vec![format!("{b}u")])),
             }
         }
-        let mut cases = |head: &str, line: &dyn Fn(&[usize]) -> String, end: &str| {
-            writeln!(s, "{head} {{\n    switch body {{").unwrap();
-            for (c, bodies) in &kinds {
-                writeln!(s, "        case {}: {{ {} }}", bodies.join(", "), line(c)).unwrap();
+        kinds.retain(|k| !k.is_empty());
+        // With a single tree, `body` has to be one that moves. `before` and `after` get what the chains of a tree share, `line` a chain and how much of it that is.
+        type Text<'a> = &'a dyn Fn(&[usize], usize) -> String;
+        let mut cases = |head: &str, before: Text, line: Text, after: Text, end: &str| {
+            writeln!(s, "{head} {{").unwrap();
+            if kinds.len() > 1 {
+                s.push_str("    switch body {\n");
             }
-            writeln!(s, "        default: {{ {end} }}\n    }}\n}}").unwrap();
+            for tree in &kinds {
+                let first = tree[0].0;
+                let shared = (0..first.len()).take_while(|k| tree.iter().all(|(c, _)| c.get(*k) == Some(&first[*k]))).count();
+                if kinds.len() > 1 {
+                    let bodies: Vec<&str> = tree.iter().flat_map(|(_, b)| b.iter().map(String::as_str)).collect();
+                    writeln!(s, "    case {}: {{", bodies.join(", ")).unwrap();
+                }
+                writeln!(s, "        {}", before(first, shared)).unwrap();
+                if tree.len() > 1 {
+                    s.push_str("        switch body {\n");
+                    for (c, bodies) in tree {
+                        writeln!(s, "        case {}: {{ {} }}", bodies.join(", "), line(c, shared)).unwrap();
+                    }
+                    s.push_str("        default: {}\n        }\n");
+                }
+                writeln!(s, "        {}", after(first, shared)).unwrap();
+                if kinds.len() > 1 {
+                    s.push_str("    }\n");
+                }
+            }
+            match kinds.len() {
+                0 => writeln!(s, "    {end}\n}}").unwrap(),
+                1 => s.push_str("}\n"),
+                _ => writeln!(s, "    default: {{ {end} }}\n    }}\n}}").unwrap(),
+            }
         };
         // Rows of one side of a contact: J L^-1 D^-1/2 over the chain of the body. Without loops: numbers at a running
         // index in the memory of a thread are slow.
-        cases("fn side_rows(at: u32, body: u32, p: vec3f, dirs: mat3x3f, sign: f32) -> u32", &|c| {
-            let mut out = String::from("let r = p - org[body];");
-            for (i, d) in c.iter().enumerate().rev() {
-                write!(out, "\n            let x{i} = (sl[{d}] + cross(sa[{d}], r)) * dirs * sign").unwrap();
-                for (k, e) in c.iter().enumerate().skip(i + 1) {
-                    write!(out, " - low[{}] * x{k}", self.rows[*e] + i).unwrap();
-                }
-                write!(out, "; y[at + {i}u] = x{i} * dinv[{d}];").unwrap();
+        let row = |c: &[usize], i: usize, shared: usize| {
+            let d = c[i];
+            let mut out = format!("\n            let x{i} = (sl[{d}] + cross(sa[{d}], r)) * dirs * sign");
+            if i < shared {
+                write!(out, " - s{i}").unwrap();
             }
-            write!(out, "\n            return {}u;", c.len()).unwrap();
+            for k in i + 1..if i < shared { shared } else { c.len() } {
+                write!(out, " - low[{}] * x{k}", self.rows[c[k]] + i).unwrap();
+            }
+            write!(out, "; y[at + {i}u] = x{i} * dinv[{d}];").unwrap();
             out
-        }, "return 0u;");
-        cases("fn speed_of(body: u32, r: array<vec3f, DEPTH>) -> vec3f", &|c| {
-            let sum: Vec<String> = c.iter().enumerate().map(|(k, d)| format!("r[{k}] * w[{d}]")).collect();
-            format!("return {};", sum.join(" + "))
-        }, "return vec3f();");
-        cases("fn push_on(body: u32, r: array<vec3f, DEPTH>, d: vec3f)", &|c| {
-            c.iter().enumerate().map(|(k, d)| format!("w[{d}] += dot(r[{k}], d);")).collect::<Vec<_>>().join(" ")
-        }, "");
+        };
+        cases(
+            "fn side_rows(at: u32, body: u32, p: vec3f, dirs: mat3x3f, sign: f32) -> u32",
+            &|_, shared| {
+                let sums = (0..shared).map(|i| format!(" var s{i} = vec3f();")).collect::<String>();
+                format!("if ti[CHAIN + 2u * body + 1u] == 0u {{ return 0u; }}\n        let r = p - org[body]; var len = {shared}u;{sums}")
+            },
+            &|c, shared| {
+                let mut out: String = (shared..c.len()).rev().map(|i| row(c, i, shared)).collect();
+                for i in 0..shared {
+                    for k in shared..c.len() {
+                        write!(out, " s{i} += low[{}] * x{k};", self.rows[c[k]] + i).unwrap();
+                    }
+                }
+                write!(out, " len = {}u;", c.len()).unwrap();
+                out
+            },
+            &|c, shared| (0..shared).rev().map(|i| row(c, i, shared)).collect::<String>() + " return len;",
+            "return 0u;",
+        );
+        let speed = |c: &[usize], from: usize, to: usize| -> String {
+            (from..to).map(|k| format!(" + r[{k}] * w[{}]", c[k])).collect()
+        };
+        cases(
+            "fn speed_of(body: u32, r: array<vec3f, DEPTH>) -> vec3f",
+            &|c, shared| format!("var s = vec3f(){};", speed(c, 0, shared)),
+            &|c, shared| if c.len() > shared { format!("s = s{};", speed(c, shared, c.len())) } else { String::new() },
+            &|_, _| "return s;".into(),
+            "return vec3f();",
+        );
+        let push = |c: &[usize], from: usize, to: usize| -> String {
+            (from..to).map(|k| format!("w[{}] += dot(r[{k}], d); ", c[k])).collect()
+        };
+        cases(
+            "fn push_on(body: u32, r: array<vec3f, DEPTH>, d: vec3f)",
+            &|c, shared| push(c, 0, shared),
+            &|c, shared| push(c, shared, c.len()),
+            &|_, _| String::new(),
+            "",
+        );
         if !limits.is_empty() {
             let list = (0..limit_width).map(|k| format!("ylim[at + {k}u]")).collect::<Vec<_>>().join(", ");
             writeln!(s, "fn limit_row(at: u32) -> array<f32, LWIDTH> {{ return array<f32, LWIDTH>({list}); }}").unwrap();
