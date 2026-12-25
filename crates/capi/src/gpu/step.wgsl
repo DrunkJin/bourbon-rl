@@ -557,7 +557,7 @@ fn iterate(limits: bool) -> bool {
     // Part of each pass to take back, and how many got no closer: see `go_slowly` on the CPU.
     var back = 0.0; var circles = 0u;
     // Loads take many passes to get down through a stack, and more if light bodies carry heavy ones.
-    let most = u32(f32(ITERATIONS * min(1u + stacked / 4u, STACKED)) * clamp(sqrt(uneven / 50.0), 1.0, 4.0));
+    var most = u32(f32(ITERATIONS * min(1u + stacked / 4u, STACKED)) * clamp(sqrt(uneven / 50.0), 1.0, 4.0));
     for (var it = 0u; it < most; it++) {
         var energy = 0.0; var change = 0.0; var turn = 0.0;
         if limits {
@@ -625,7 +625,10 @@ fn iterate(limits: bool) -> bool {
         keep = f32(it == 0u || beta > 0.0);
         if it > 0u && turned && change > ROUND * TOLERANCE {
             circles += 1u;
-            if circles >= CIRCLES || back > 0.0 { back = 0.5 * (1.0 + back); }
+            if circles >= CIRCLES || back > 0.0 {
+                if back == 0.0 { most += ITERATIONS; }  // Shorter steps need more of them.
+                back = 0.5 * (1.0 + back);
+            }
         }
         if back > 0.0 { beta = 0.0; keep = 0.0; }
         jump_limits(beta, keep, back);
