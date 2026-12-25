@@ -788,7 +788,9 @@ impl Writer<'_> {
         let trees = trees(self.m);
         each("keep_free()", &|i| format!("true_w[{i}] = w[{i}];"));
         each("gained()", &|i| format!("let g{i} = w[{i}] - true_w[{i}]; parts[{}] += vec2f(true_w[{i}], g{i}) * g{i};", trees[i]));
-        each("shrink()", &|i| format!("w[{i}] = true_w[{i}] + parts[{}].x * (w[{i}] - true_w[{i}]);", trees[i]));
+        each("shrink()", &|i| format!(
+            "if parts[{0}].x != 1.0 {{ w[{i}] = true_w[{i}] + parts[{0}].x * (w[{i}] - true_w[{i}]); }}", trees[i]
+        ));
         each("set_aside()", &|i| format!("true_w[{i}] = w[{i}]; w[{i}] = 0.0;"));
         each("leap(beta: f32, keep: f32)", &|i| format!(
             "let j{i} = beta * search_w[{i}]; search_w[{i}] = keep * (j{i} + w[{i}] - start_w[{i}]); w[{i}] += j{i}; start_w[{i}] = w[{i}];"

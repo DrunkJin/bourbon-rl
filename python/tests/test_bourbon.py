@@ -448,6 +448,8 @@ def test_likely_mistakes_are_named():
         (lambda: bb.World().body("a", parent="b"), TypeError, "parent must be what body"),
         (lambda: sim.step(substeps=-1), ValueError, "substeps must be a whole number of at least 1, not -1"),
         (lambda: sim.step(substeps=2.5), ValueError, "substeps"),
+        (lambda: bb.World(solver_iterations=-1), ValueError, "solver_iterations must be a whole number from 1"),
+        (lambda: bb.World(solver_iterations=10_737_418_236), ValueError, "solver_iterations"),
         (lambda: sim.read("pos"), ValueError, "available: q, v, position"),
         (lambda: bb.task(cart(), seconds=0), ValueError, "seconds"),
         (lambda: bb.train("cartpole", 0), ValueError, "iterations must be at least 1, not 0"),

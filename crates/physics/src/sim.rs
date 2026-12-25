@@ -2071,7 +2071,11 @@ impl Sim {
                     r.lambda *= part(self.column_dof[r.at]);
                 }
                 for (dof, (w, f)) in self.w.iter_mut().zip(free).enumerate() {
-                    *w = f + part(dof as u32) * (*w - f);
+                    let part = part(dof as u32);
+                    // Going there and back would round what stays as it is.
+                    if part != 1.0 {
+                        *w = f + part * (*w - f);
+                    }
                 }
             }
             self.groups = group;

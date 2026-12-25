@@ -221,6 +221,8 @@ class World:
                  solver_iterations=50, self_collision=False, ground=True, ground_friction=0.8):
         if integrator not in ("semi-implicit", "rk4"):
             raise ValueError("integrator must be 'semi-implicit' or 'rk4'")
+        if not 1 <= solver_iterations <= 100_000 or solver_iterations != int(solver_iterations):
+            raise ValueError(f"solver_iterations must be a whole number from 1 to 100000, not {solver_iterations!r}")
         # Shapes added to `fixed` never move. For still things at a new place in every episode,
         # use a body without joints.
         self.name, self.dt, self.gravity = name, dt, gravity
