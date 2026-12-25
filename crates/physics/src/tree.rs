@@ -53,7 +53,9 @@ pub struct Tree<T = f64> {
     /// One for each of `Model::spins`.
     pub(crate) flights: Vec<Flight<T>>,
     /// See `coast`.
-    coasting: bool,
+    pub(crate) coasting: bool,
+    /// What the motion by itself changed of the velocities, if `coasting`.
+    pub(crate) own: Vec<T>,
     arc: Vec<T>,
     scratch: Option<Box<Tree<T>>>,
 }
@@ -289,6 +291,7 @@ impl<T: Real> Tree<T> {
             way: vec![zero; model.geoms.len()],
             twists: vec![Sv::default(); nb],
             coasting: false,
+            own: vec![zero; nv],
             arc: vec![zero; nv],
             scratch: None,
             flights: {
@@ -601,6 +604,7 @@ impl<T: Real> Tree<T> {
         let mut t = self.scratch.take().unwrap_or_else(|| Box::new(Tree::new(model)));
         t.local.copy_from_slice(&self.local);
         self.arc.fill(T::of(0.0));
+        self.own.fill(T::of(0.0));
         self.coasting = true;
         // The energy at its end tells whether a step that changes much was followed closely enough.
         let close = |t: &Tree<T>| {
@@ -632,6 +636,7 @@ impl<T: Real> Tree<T> {
                 let (more, arc) = (change - first[d], middle[d] - self.v[d] - change);
                 for i in (0..T::N).filter(|i| (fast & good) >> i & 1 == 1) {
                     dv[d].set_lane(i, dv[d].lane(i) + more.lane(i));
+                    self.own[d].set_lane(i, first[d].lane(i) + more.lane(i));
                     self.arc[d].set_lane(i, arc.lane(i));
                 }
             }
@@ -662,6 +667,7 @@ impl<T: Real> Tree<T> {
                     let (more, arc) = (t.v[d] - self.v[d] - first[d], way - t.v[d]);
                     for i in (0..T::N).filter(|i| take >> i & 1 == 1) {
                         dv[d].set_lane(i, dv[d].lane(i) + more.lane(i));
+                        self.own[d].set_lane(i, first[d].lane(i) + more.lane(i));
                         self.arc[d].set_lane(i, arc.lane(i));
                     }
                 }
@@ -686,6 +692,7 @@ impl<T: Real> Tree<T> {
                         let v = self.v[d].lane(i);
                         let less = v - v * (energy.lane(i) / has.lane(i)).sqrt();
                         dv[d].set_lane(i, dv[d].lane(i) - less - first[d].lane(i));
+                        self.own[d].set_lane(i, -less);
                         self.arc[d].set_lane(i, less);
                     }
                 }
@@ -709,6 +716,20 @@ impl<T: Real> Tree<T> {
             }
         }
         energy
+    }
+
+    /// The same for each tree, added to `out`.
+    pub(crate) fn energy_of_trees(&self, model: &Model, out: &mut [T]) {
+        for b in 1..model.bodies.len() {
+            if let Some(d) = model.body_last_dof[b].filter(|_| !model.spinning[b]) {
+                out[model.dof_tree[d] as usize] += self.body_v[b].dot(self.inertia[b].apply(self.body_v[b]));
+            }
+        }
+        for j in model.joints.iter().filter(|j| !model.spinning[j.body] && j.armature != 0.0) {
+            for d in j.vadr..j.vadr + j.nv() {
+                out[model.dof_tree[d] as usize] += self.v[d] * self.v[d] * T::of(j.armature);
+            }
+        }
     }
 
     /// Acceleration without any force. Expects `forward`. Takes the place of `bias`.

@@ -167,6 +167,8 @@ pub struct Sim {
     glide_next: Vec<(V3, V3)>,
     /// Their acceleration during the current step.
     surge: Vec<(V3, V3)>,
+    /// Twice the energy of each tree after the impulses of this step, if any joint is fast then.
+    struck: Vec<f64>,
     /// Is any of those nonzero?
     gliding: bool,
     pub contacts: Vec<Contact>,
@@ -586,6 +588,7 @@ impl Sim {
             glide: vec![(V3::ZERO, V3::ZERO); nb],
             glide_next: vec![(V3::ZERO, V3::ZERO); nb],
             surge: vec![(V3::ZERO, V3::ZERO); nb],
+            struck: vec![],
             gliding: false,
             contacts: vec![],
             near: vec![],
@@ -903,6 +906,9 @@ impl Sim {
         self.cut_flights();
         if self.shifted {
             self.shift_bodies();
+        }
+        if !self.struck.is_empty() {
+            self.keep_struck();
         }
         self.advance_bases(dt);
         self.time += dt;
@@ -1398,6 +1404,47 @@ impl Sim {
     ///
     /// `flights` fills `Tree::flights`, if that was not done before.
     fn settle(&mut self, flights: impl Fn(&mut Tree)) {
+        self.settle_all(flights);
+        self.struck.clear();
+        let model = self.shared_model();
+        // Impulses change the velocities of a chain in the pose at the start of the step. In the one at its end the same
+        // velocities have another energy, and fast light links up to many times as much: see `keep_struck`.
+        if model.chained && !self.gliding && model.turning.iter().any(|&d| self.tree.v[d] * self.tree.v[d] > model.hurry) {
+            let mut w = std::mem::take(&mut self.search_w);
+            w.clone_from(&self.tree.v);
+            if self.tree.coasting {
+                w.iter_mut().zip(&self.tree.own).for_each(|(w, own)| *w -= own);
+            }
+            self.struck.resize(model.trees, 0.0);
+            for j in model.joints.iter().filter(|j| !model.spinning[j.body]) {
+                // The solver counts damping as mass.
+                let drag = model.dt * (j.damping + model.dt * j.stiffness);
+                (j.vadr..j.vadr + j.nv()).for_each(|d| self.struck[model.dof_tree[d] as usize] -= drag * w[d] * w[d]);
+            }
+            self.whiten(&mut w);
+            w.iter().zip(&model.dof_tree).for_each(|(w, &t)| self.struck[t as usize] += w * w);
+            self.search_w = w;
+        }
+    }
+
+    /// Chains that were struck keep the energy that they had then. Expects the pose at the end of the step.
+    fn keep_struck(&mut self) {
+        let model = self.shared_model();
+        self.forward();
+        let mut has = vec![0.0; model.trees];
+        self.tree.energy_of_trees(model, &mut has);
+        for j in model.joints.iter().filter(|j| !model.spinning[j.body]) {
+            for d in j.vadr..j.vadr + j.nv() {
+                let t = model.dof_tree[d] as usize;
+                if self.struck[t] > 0.0 && has[t] > self.struck[t] {
+                    self.tree.v[d] *= (self.struck[t] / has[t]).sqrt();
+                }
+            }
+        }
+        self.struck.clear();
+    }
+
+    fn settle_all(&mut self, flights: impl Fn(&mut Tree)) {
         self.shifted = false;
         self.again = false;
         self.cut.clear();
@@ -3501,6 +3548,10 @@ impl Team {
                         scatter(&mut s.tree.s, &t.s, |x| Sv { a: x.a.lane(i), l: x.l.lane(i) });
                         model.links.iter().for_each(|&(g, _)| s.tree.geom_pose[g] = t.geom_pose[g].lane(i));
                     }
+                    s.tree.coasting = t.coasting;
+                    if t.coasting {
+                        scatter(&mut s.tree.own, &t.own, |x| x.lane(i));
+                    }
                     s.settle(|tree| if !known[i] { scatter(&mut tree.flights, &t.flights, |f| f.lane(i)) });
                 } else {
                     s.joint_held.fill(Default::default());
@@ -3510,12 +3561,15 @@ impl Team {
             }
             gather(&mut t.v, sims, |s| &s.v);
             t.land(model, None);
-            for (i, s) in sims.iter_mut().enumerate().filter(|(_, s)| s.shifted || !s.cut.is_empty()) {
+            for (i, s) in sims.iter_mut().enumerate().filter(|(_, s)| s.shifted || !s.cut.is_empty() || !s.struck.is_empty()) {
                 scatter(&mut s.tree.q, &t.q, |x| x.lane(i));
                 scatter(&mut s.tree.v, &t.v, |x| x.lane(i));
                 s.cut_flights();
                 if s.shifted {
                     s.shift_bodies();
+                }
+                if !s.struck.is_empty() {
+                    s.keep_struck();
                 }
                 t.q.iter_mut().zip(&s.tree.q).for_each(|(to, x)| to.set_lane(i, *x));
                 t.v.iter_mut().zip(&s.tree.v).for_each(|(to, x)| to.set_lane(i, *x));
