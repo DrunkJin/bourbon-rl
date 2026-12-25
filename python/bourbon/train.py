@@ -10,8 +10,8 @@ from pathlib import Path
 import numpy as np
 
 from . import _lib
-from ._lib import Handle, array, encode, lib
-from .env import Env, join, make, parts, split, tasks
+from ._lib import Error, Handle, array, encode, lib
+from .env import Env, Role, join, make, parts, split, tasks
 from .gym import is_gym
 
 RECORD = ("off", "replay", "video", "both")
@@ -132,6 +132,9 @@ class Policy:
     def __init__(self, source):
         if not isinstance(source, Handle):
             path = Path(source.path if isinstance(source, Run) else source)
+            if not path.exists():
+                raise Error(f"there is no policy file or run folder {str(path)!r}; for random "
+                            'actions say "random"')
             if path.is_dir():
                 path = path / "latest.policy"
             source = Handle("policy", lib.rl_policy_load, encode(path))
@@ -155,7 +158,9 @@ class Policy:
         if not np.isfinite(o).all():
             raise ValueError("observations contain nan or inf")
         rows = o.reshape(-1, self.obs_dim) if o.ndim == 1 else o
-        rows = array(rows, np.float32, (len(rows), self.obs_dim), "observations")
+        if rows.ndim != 2 or rows.shape[1] != self.obs_dim:
+            raise ValueError(f"this policy takes {self.obs_dim} observations and got {rows.shape[-1]}; "
+                             "was it trained on another task, or did observe() change since?")
         a = np.empty((len(rows), self.act_dim), np.float32)
         lib.rl_policy_act(self._h, len(rows), rows.ctypes.data, rows.size, a.ctypes.data, a.size)
         return a[0] if o.ndim == 1 else a
@@ -229,8 +234,23 @@ def _fresh(name):
             i += 1
 
 
+def _keep(file):
+    """Move a file of an earlier run aside. Returns its new name, or None if there was no file."""
+    if not file.exists():
+        return None
+    k = 1
+    while (old := file.with_name(f"{file.stem}-{k}{file.suffix}")).exists():
+        k += 1
+    file.rename(old)
+    return old.name
+
+
 def _line(s, roles=()):
-    if roles:
+    if VERSUS in s:
+        text = "" if np.isnan(s[VERSUS]) else f"  return against random {s[VERSUS]:8.1f}"
+        if not np.isnan(s["episode_length"]):
+            text += f"  length {s['episode_length']:5.0f}"
+    elif roles:
         text = "".join(f"  {r} {s[r + '/reward_per_step']:7.3f}" for r in roles)
         length = s[f"{next(iter(roles))}/episode_length"]
         text = f"  reward/step{text}" + ("" if np.isnan(length) else f"  length {length:5.0f}")
@@ -240,7 +260,7 @@ def _line(s, roles=()):
             text += f"  return {s['episode_return']:8.1f}  length {s['episode_length']:5.0f}"
     known = {n for n, _ in _lib.Stats._fields_}
     for k, v in s.items():
-        if k not in known and "/" not in k and not np.isnan(v):
+        if k not in known and k != VERSUS and "/" not in k and not np.isnan(v):
             text += f"  {k} {v:.2f}"
     print(f"iter {s['iteration']:5.0f}{text}", flush=True)
 
@@ -286,6 +306,12 @@ def train(task, iterations=None, num_envs=None, preset="normal", dir=None, resum
     callback    called with the statistics of each iteration; return False to stop
     settings    learning_rate, gamma, lam, clip, entropy, target_kl, horizon, epochs,
                 minibatches, hidden=(64, 64)
+
+    The run is saved in runs/<name>, or in runs/<name>-2 and so on if there is one already, or in
+    `dir`. If `dir` holds an earlier run that this one does not continue, its files are renamed.
+
+    With `agents`, what one player wins another may lose. The average reward then stays at 0, so
+    the lines show the return of one player with the policy against others that act at random.
 
     A task with roles trains one policy per role, saved as <role>.policy. Statistics are then
     named "<role>/reward_per_step" and so on, and a setting may be a dict by role.
@@ -387,6 +413,12 @@ def _train_env(task, iterations, num_envs, dir, resume, live, record, record_eve
         raise ValueError("all roles need the same horizon")
     path = Path(dir) if dir else _fresh(env.name)
     path.mkdir(parents=True, exist_ok=True)
+    if verbose and not dir and path.name != env.name:
+        print(f"runs/{env.name} holds an earlier run; this one goes to {path}")
+    if not resume or resume.resolve() not in (path.resolve(), *(path.resolve() / _file(r) for r in learners)):
+        old = [n for n in map(_keep, (path / f for f in (*map(_file, learners), "log.csv"))) if n]
+        if old and verbose:
+            print(f"{path} holds an earlier run; kept its files as {', '.join(old)}")
     view = Live(live, env.name, env.roles) if live is not None else None
     if view and verbose:
         print(f"live view: {view.url}")
@@ -395,6 +427,8 @@ def _train_env(task, iterations, num_envs, dir, resume, live, record, record_eve
     show = None if unseen else make(task, 1, seed + 1, 1)
     saving = None  # Video encoding runs beside training; at most one at a time.
     history, stopped = [], False
+    # Only the first iteration tells whether players win what others lose.
+    versus, matches, zero_sum = None, 0.0, not unseen and getattr(env, "agents", 1) > 1
 
     def save():
         for role, learner in learners.items():
@@ -423,6 +457,9 @@ def _train_env(task, iterations, num_envs, dir, resume, live, record, record_eve
                 view_of = split(env, obs)
                 act = {role: l.act(view_of[role]) for role, l in learners.items()}
                 obs, reward, term, trunc, info = env.step(join(env, act))
+                if zero_sum and versus is None:
+                    each = reward.reshape(env.worlds, -1)
+                    zero_sum = bool((abs(each.sum(1)) <= 1e-5 * (1 + abs(each).max())).all())
                 got = [split(env, x) for x in (reward, term, trunc, info["final_obs"])]
                 for role, learner in learners.items():
                     learner.record(*(x[role] for x in got))
@@ -432,9 +469,15 @@ def _train_env(task, iterations, num_envs, dir, resume, live, record, record_eve
                         ended.setdefault(name, []).extend(x[done])
             s = _merge({role: l.update(split(env, obs)[role]) for role, l in learners.items()})
             s.update({k: float(np.mean(x)) if x else float("nan") for k, x in ended.items()})
+            (last, say), i = pace.step(), int(s["iteration"])
+            if zero_sum:
+                # Matches against random players take at most a tenth of the time, and one is at the end.
+                versus, begin = versus or make(task, 32, seed + 2, threads), time.monotonic()
+                play = last or verbose and say and matches <= .1 * (begin - pace.start)
+                s[VERSUS] = _against_random(versus, learners[None].policy()) if play else float("nan")
+                matches += time.monotonic() - begin
             history.append(s)
             log.write(s)
-            (last, say), i = pace.step(), int(s["iteration"])
             if verbose and say:
                 _line(s, env.roles)
             if time.monotonic() - saved > 30:
@@ -475,10 +518,7 @@ class _Log:
                 with open(self._path, newline="", encoding="utf-8") as f:
                     goes_on = next(csv.reader(f), None) == list(s)
                 if not goes_on:  # Other metrics than before: keep the old file beside the new one.
-                    k = 1
-                    while (old := self._path.with_name(f"log-{k}.csv")).exists():
-                        k += 1
-                    self._path.rename(old)
+                    _keep(self._path)
             self._file = open(self._path, "a" if goes_on else "w", newline="", encoding="utf-8")
             self._rows = csv.DictWriter(self._file, s.keys())
             if not goes_on:
@@ -492,6 +532,25 @@ class _Log:
     def close(self):
         if self._file:
             self._file.close()
+
+
+VERSUS = "return_against_random"
+
+
+def _against_random(env, policy, seed=1, most=1000):
+    """Mean return of one player with this policy, in every seat, while the others act at random."""
+    rows = np.arange(env.worlds) * env.agents + np.arange(env.worlds) % env.agents
+    others, obs = _player("random", env, seed), env.reset(seed)
+    total, on = np.zeros(env.worlds), np.ones(env.worlds, bool)
+    for _ in range(min(most, env.max_steps)):
+        act = others(obs)
+        act[rows] = policy(obs[rows])
+        obs, reward, term, trunc, _ = env.step(act)
+        total += reward[rows] * on
+        on &= ~(term | trunc)[rows]
+        if not on.any():
+            break
+    return float(total.mean())
 
 
 def _finished(env, term, trunc):
@@ -567,6 +626,9 @@ def _policy(policy, roles=()):
     return policy if callable(policy) else Policy.load(policy)
 
 
+_MISSING = object()
+
+
 def _player(policy, env, seed):
     """Like _policy, plus None (no action) and "random", for everyone or by role."""
     teams = parts(env)
@@ -579,6 +641,18 @@ def _player(policy, env, seed):
             return lambda obs: rng.integers(0, t.choices, (len(obs), t.act_dim)).astype(np.float32)
         return lambda obs: rng.uniform(-1, 1, (len(obs), t.act_dim)).astype(np.float32)
 
+    agents = getattr(env, "agents", 1)
+    if agents > 1 and isinstance(policy, (dict, list, tuple)) and not isinstance(policy, Policies):
+        each = [policy.get(i, _MISSING) for i in range(agents)] if isinstance(policy, dict) else list(policy)
+        if len(policy) != agents or _MISSING in each:
+            raise ValueError(f'give one policy per player, {agents} in all, such as [run, "random"]')
+        one = Role(env.worlds, env.obs_dim, env.act_dim, env.choices)
+        each = [simple(p, one) if p is None or isinstance(p, str) and p == "random" else _policy(p) for p in each]
+
+        def everyone(obs):
+            return np.stack([p(obs[i::agents]) for i, p in enumerate(each)], 1).reshape(len(obs), -1)
+        everyone.apart = True
+        return everyone
     if env.roles and isinstance(policy, dict):
         if set(policy) != set(teams):
             raise ValueError(f"policies are needed for the roles {', '.join(teams)}")
@@ -603,7 +677,8 @@ def evaluate(task, policy, episodes=100, seed=1, threads=0, device="cpu"):
 
     policy      a Run, run folder, policy file, Policy, or function from observations to
                 actions; "random"; or None for no action. With roles also a dict by role, as in
-                {"left": run.policy["left"], "right": "random"}
+                {"left": run.policy["left"], "right": "random"}. With agents=2 also one for each
+                player, as in [run, "random"]; the result then has a dict per player: 0, 1, ...
 
     The result has "return" (sum of rewards), "length" (steps), "failure_rate" (share that ended
     through terminated()), "success_rate" if the task has succeeded(), and every value of the
@@ -643,7 +718,12 @@ def evaluate(task, policy, episodes=100, seed=1, threads=0, device="cpu"):
             won = info.get("metrics", {}).get("success_rate", np.zeros(episodes))
             failed[k] |= term[k] & on & ~np.repeat(won > 0, len(on) // len(won))
             on &= ~(term[k] | trunc[k])
-    out = join(env, {k: {"return": float(total[k].mean()), "length": float(length[k].mean()),
-                         "failure_rate": float(failed[k].mean())} for k in teams})
+    if getattr(p, "apart", False):
+        rows, k = range(env.agents), None
+        out = {i: {"return": float(total[k][i::len(rows)].mean()), "length": float(length[k][i::len(rows)].mean()),
+                   "failure_rate": float(failed[k][i::len(rows)].mean())} for i in rows}
+    else:
+        out = join(env, {k: {"return": float(total[k].mean()), "length": float(length[k].mean()),
+                             "failure_rate": float(failed[k].mean())} for k in teams})
     out.update({k: float(x.mean()) for k, x in metrics.items()})
     return out

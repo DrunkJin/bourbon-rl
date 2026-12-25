@@ -1,6 +1,8 @@
 """Vectorized environments: built-in tasks and tasks written in Python."""
 import ctypes as C
+import difflib
 import inspect
+import warnings
 
 import numpy as np
 
@@ -334,6 +336,9 @@ class State:
         return self._pair(lib.rl_sim_impact, "impact", body, other, (self.n,))
 
     def _pair(self, read, what, body, other, shape):
+        for name in (body, other):
+            if name in ("ground", "floor", "terrain") and name not in self._sim.bodies:
+                raise KeyError(f"no body named {name!r}; the ground is called 'world' here")
         pair = (_index(self._sim.bodies, body, "body"), _index(self._sim.bodies, other, "body"))
         if (what, *pair) not in self._cache:
             out = np.empty(shape)
@@ -345,11 +350,14 @@ class State:
         """True where two bodies touched at any moment of the last control step."""
         return self.contact(body, other).any(1)
 
+    def __getattr__(self, name):  # Only called for names that do not exist.
+        raise AttributeError(_no_memory(name, self.__dict__.get("_memory", ())))
+
     def push(self, body, force=(0, 0, 0), torque=(0, 0, 0)):
         """Apply a world-frame force (N) and torque (N m) until the next control step."""
         w = self._wrench[:, _index(self._sim.bodies, body, "body")]
-        w[:, :3] += force
-        w[:, 3:] += torque
+        w[:, :3] += _rows(force, self.n, 3)
+        w[:, 3:] += _rows(torque, self.n, 3)
         self._pushed = True
 
     def move(self, body, position=None, velocity=None, rotation=None, angular_velocity=None):
@@ -379,6 +387,13 @@ class State:
         if angular_velocity is not None:
             w[:, 3:] = _rows(angular_velocity, self.n, 3)
         self._moved = True
+
+
+def _no_memory(name, memory, value=None):
+    known = f" Declared: {', '.join(memory)}." if memory else ""
+    width = 3 if value is None else 1 if np.ndim(value) < 2 else np.shape(value)[-1]
+    return (f"there is no s.{name}. To keep a value through the episode, declare it in the class with its "
+            f"width: memory = {{{name!r}: {width}}}.{known}")
 
 
 def _turn(a, b):
@@ -421,10 +436,23 @@ class Start:
         self._sim, self.n, self._still = sim, len(ids), {}
         self.q = np.tile(sim.q0, (self.n, 1))
         self.v = np.zeros((self.n, sim.nv))
+        self._memory = memory
         for k, a in memory.items():
             setattr(self, k, a[ids])
 
+    def __setattr__(self, name, value):
+        if name[0] != "_" and name not in ("n", "q", "v") and name not in self._memory:
+            raise AttributeError(_no_memory(name, self._memory, value))
+        object.__setattr__(self, name, value)
+
+    def __getattr__(self, name):  # Only called for names that do not exist.
+        raise AttributeError(_no_memory(name, self.__dict__.get("_memory", ())))
+
     def set(self, joint, position, velocity=0.0):
+        """Position (rad or m) and velocity of a joint: one number for all, or one per environment."""
+        if isinstance(self._sim.q_of.get(joint), slice) and np.shape(position)[-1:] != (7,):
+            raise ValueError(f"{joint!r} moves freely, so it has no single position; use "
+                             f"s.place({joint!r}, position=...)")
         self.q[:, _index(self._sim.q_of, joint, "joint")] = position
         self.v[:, _index(self._sim.v_of, joint, "joint")] = velocity
 
@@ -478,6 +506,20 @@ class Start:
         return _rows(x, self.n, width)
 
 
+KNOWN = ("observe", "reward", "terminated", "succeeded", "reset", "metrics", "control", "camera", "goal",
+         "choices", "actions", "view", "memory")
+
+
+def misspelled(cls):
+    """Names in a task class that nothing uses and that look like one that is missing: [(name, meant)]."""
+    out = []
+    for name in vars(cls):
+        near = [] if name[0] == "_" or name in KNOWN else difflib.get_close_matches(name, KNOWN, 1, .8)
+        if near and not hasattr(cls, near[0]):
+            out.append((name, near[0]))
+    return out
+
+
 def task(world, control_hz=50, seconds=10, agents=1, roles=None):
     """Turn a class into a task.
 
@@ -525,6 +567,8 @@ def task(world, control_hz=50, seconds=10, agents=1, roles=None):
             raise ValueError("every role needs at least one player")
 
     def wrap(cls):
+        for name, meant in misspelled(cls):
+            warnings.warn(f"nothing uses {cls.__name__}.{name}; did you mean `{meant}`?", stacklevel=2)
         for need in ("observe", "reward"):
             if not callable(getattr(cls, need, None)):
                 raise TypeError(f"task {cls.__name__} needs a method {need}")
@@ -590,12 +634,14 @@ class TaskEnv(Env):
         self._span = np.array([m["span"] for m in world.motors])
         self._teams = self._make_teams(cls, spec, world)
         self.state = State(self.sim, self._teams, self.control_dt)
-        self.memory = {}
+        self.memory, self._same, self._widths = {}, {}, {}
+        self.agents = spec["agents"]
         for k, w in getattr(cls, "memory", {}).items():
             if hasattr(self.state, k) or hasattr(Start, k):
                 raise ValueError(f"memory name {k!r} is reserved")
             self.memory[k] = np.zeros((num_envs,) + ((w,) if np.isscalar(w) else tuple(w)))
             setattr(self.state, k, self.memory[k])
+        self.state._memory = self.memory
         self.linger, self._late = 0, 0  # Steps a recording runs on after an episode ends.
         self._seen = {}
         self.rng = np.random.default_rng(seed)
@@ -660,7 +706,12 @@ class TaskEnv(Env):
             poses[ids] = pose
             self.sim.place(mask, body, poses)
         for k, a in self.memory.items():
-            a[ids] = getattr(s, k)
+            x = np.asarray(getattr(s, k), float)
+            try:
+                a[ids] = x
+            except ValueError:
+                raise ValueError(f"{self.name}.reset: s.{k} has shape {a[ids].shape}, as declared in `memory`; "
+                                 f"it cannot take shape {x.shape}") from None
         t = self.state
         t._cache.clear()
         t.steps[ids] = t.time[ids] = 0
@@ -669,7 +720,7 @@ class TaskEnv(Env):
         for team in self._teams.values():
             team.now[ids] = team.before[ids] = 0
 
-    def _vector(self, value, what, dtype=np.float32):
+    def _vector(self, value, what, dtype=np.float32, who=()):
         if value is None:
             raise ValueError(f"{self.name}.{what} returned nothing; is a `return` missing?")
         a = np.asarray(value)
@@ -677,6 +728,10 @@ class TaskEnv(Env):
             raise ValueError(f"{self.name}.{what} must return True or False per environment, such as "
                              f"`height < 0.2`, not numbers like {a.flat[np.argmax(~np.isin(a, (0, 1)))]:.3g}")
         if a.ndim == 0:
+            # A constant is fine. A value that depends on the state must not be mixed over the environments.
+            if self.worlds > 1 and (dtype is bool and a or self._same.setdefault((what, *who), a) != a):
+                raise ValueError(f"{self.name}.{what} returned a single {a} for all {self.worlds} environments. "
+                                 "Return one value for each: no mean(), any() or max() over all of them")
             a = np.full(self.worlds, a)
         if a.shape != (self.worlds,):
             raise ValueError(f"{self.name}.{what} must return one value per environment, "
@@ -688,17 +743,19 @@ class TaskEnv(Env):
         out = {}
         for role, t in self._teams.items():
             if t.now.ndim == 2:  # A single player.
-                out[role] = use(method(self.state))
+                out[role] = use(method(self.state), (role, 0))
                 continue
             who = () if role is None else (role,)
-            rows = np.stack([use(method(self.state, *who, i)) for i in range(t.players)], 1)
+            rows = np.stack([use(method(self.state, *who, i), (role, i)) for i in range(t.players)], 1)
             out[role] = rows.reshape(t.rows, *rows.shape[2:])
         return self._pack(out)
 
     def _pack(self, d):
         return d[None] if None in d else d
 
-    def _join(self, parts):
+    def _join(self, parts, who):
+        if parts is None:
+            raise ValueError(f"{self.name}.observe returned nothing; is a `return` missing?")
         parts = [parts] if isinstance(parts, np.ndarray) else list(parts)
         columns = []
         for i, p in enumerate(parts):
@@ -707,7 +764,12 @@ class TaskEnv(Env):
                 raise ValueError(f"{self.name}.observe: item {i} has shape {p.shape}, "
                                  f"but the first size must be {self.worlds}")
             columns.append(p.reshape(self.worlds, -1))
-        return np.concatenate(columns, 1)
+        out = np.concatenate(columns, 1)
+        width = self._widths.setdefault(who[0], out.shape[1])
+        if out.shape[1] != width:
+            raise ValueError(f"{self.name}.observe returned {out.shape[1]} numbers per environment, but {width} "
+                             "before; it must always be the same number, for every player of a role too")
+        return out
 
     def _observe(self):
         return self._each(self.task.observe, self._join)
@@ -756,7 +818,7 @@ class TaskEnv(Env):
         if hasattr(self.task, "succeeded"):
             won = self._vector(self.task.succeeded(s), "succeeded", bool)
             term = term | won
-        reward = self._each(self.task.reward, lambda r: self._vector(r, "reward"))
+        reward = self._each(self.task.reward, lambda r, who: self._vector(r, "reward", who=who))
         trunc = ~term & (s.steps >= self.max_steps)
         obs = last = self._observe()
         metrics = self._metrics()
@@ -777,7 +839,11 @@ class TaskEnv(Env):
         """Results of the current episodes, one value per world."""
         if not hasattr(self.task, "metrics"):
             return {}
-        for name, x in self.task.metrics(self.state).items():
+        found = self.task.metrics(self.state)
+        if not isinstance(found, dict):
+            raise TypeError(f'{self.name}.metrics must return a dict such as {{"hit": array}}, not '
+                            f"{type(found).__name__}")
+        for name, x in found.items():
             if name in RESERVED or "/" in name:
                 raise ValueError(f"metric name {name!r} is reserved")
             flag = np.asarray(x).dtype == bool

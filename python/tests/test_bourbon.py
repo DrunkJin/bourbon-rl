@@ -968,3 +968,60 @@ def test_balls_in_2d_rise_as_high_as_they_should(bounce):
             if i * dt > .5:
                 top = np.maximum(top, s.read("q")[:, 1] - s.q0[1] + 1)
         np.testing.assert_allclose(top / (1 + start), bounce**2, atol=2e-3)
+
+
+def _arm(control_hz=50, **members):
+    w = bb.World()
+    w.body("b", at=(0, 0, .5), free=True).sphere(.1, mass=1)
+    w.body("arm", at=(1, 0, .5)).hinge("h", axis="y").capsule((0, 0, 0), (.2, 0, 0), radius=.02, mass=.1, collide=False)
+    w.motor("h", 1)
+    members = {"observe": lambda self, s: [s.angle("h"), s.speed("h")],
+               "reward": lambda self, s: -abs(s.angle("h")), **members}
+    return bb.task(w, control_hz=control_hz)(type("Arm", (), members))
+
+
+@pytest.mark.parametrize("members, message", [
+    ({"terminated": lambda self, s: np.any(s.angle("h") > .01)}, "single True for all"),
+    ({"reward": lambda self, s: float(np.mean(s.angle("h")))}, "no mean"),
+    ({"reset": lambda self, s, rng: setattr(s, "goal", np.zeros((s.n, 2)))}, "memory = {'goal': 2}"),
+    ({"reset": lambda self, s, rng: setattr(s, "goal", np.zeros((s.n, 2))), "memory": {"goal": 3}}, "as declared"),
+    ({"reset": lambda self, s, rng: s.set("b", 7.)}, "s.place"),
+    ({"reward": lambda self, s: s.target}, "memory = {'target'"),
+    ({"reward": lambda self, s: s.touching("b", "ground") * 1.}, "'world'"),
+    ({"observe": lambda self, s: None}, "return"),
+    ({"observe": lambda self, s: [s.q] * (1 + int(s.steps[0] > 3))}, "always be the same number"),
+    ({"metrics": lambda self, s: s.angle("h")}, "must return a dict"),
+])
+def test_common_mistakes_are_explained(members, message):
+    found = bb.check(_arm(**members), verbose=False)
+    assert any(level == "error" and message in text for level, text in found), found
+
+
+def test_misspelled_members_and_rounded_rates_are_reported():
+    with pytest.warns(UserWarning, match="did you mean `terminated`"):
+        cls = _arm(terminate=lambda self, s: s.angle("h") > 9)
+    assert any("did you mean `terminated`" in text for _, text in bb.check(cls, verbose=False))
+    assert any("becomes 200" in text for _, text in bb.check(_arm(control_hz=300), verbose=False))
+    assert not any("nothing uses" in text or "becomes" in text for _, text in bb.check(_arm(), verbose=False))
+
+
+def test_self_play_is_compared_with_random_players(tmp_path, capsys):
+    from bourbon.__main__ import examples, find
+    Sumo = find(str(examples()["sumo"]))
+    run = bb.train(Sumo, iterations=3, num_envs=64, dir=tmp_path / "a")
+    assert "return against random" in capsys.readouterr().out
+    assert run.history[-1]["return_against_random"] > 0
+    first, second = (bb.evaluate(Sumo, p, episodes=50) for p in ([run, "random"], {0: "random", 1: run}))
+    assert first[0]["return"] > 0 > first[1]["return"] and second[1]["return"] > 0 > second[0]["return"]
+    with pytest.raises(ValueError, match="one policy per player"):
+        bb.evaluate(Sumo, [run])
+
+
+def test_an_earlier_run_in_the_same_folder_is_kept(tmp_path, capsys):
+    cls = _arm()
+    bb.train(cls, iterations=1, num_envs=8, dir=tmp_path / "a")
+    old = (tmp_path / "a" / "latest.policy").read_bytes()
+    bb.train(cls, iterations=1, num_envs=8, dir=tmp_path / "a", seed=9)
+    assert (tmp_path / "a" / "latest-1.policy").read_bytes() == old and "kept its files" in capsys.readouterr().out
+    bb.train(cls, iterations=1, num_envs=8, dir=tmp_path / "a", resume=tmp_path / "a")
+    assert not (tmp_path / "a" / "latest-2.policy").exists()

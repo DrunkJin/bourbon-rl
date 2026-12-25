@@ -73,7 +73,7 @@ run = bb.train(Balance, live=True)
   오목한 곳은 메워집니다. 속이 빈 물체는 여러 메시로 나누어 주세요. 끝이 평평한 원기둥은 `.cylinder(시작, 끝, radius=r)`입니다.
 - **선택하는 행동**: 과제에 `choices = {"move": ["left", "stay", "right"]}`를 적고 `s.chose("move", "left")`로 읽습니다.
 - **모터 없이 밀기**: `control`에서 `s.push("player", force)`
-- **여러 에이전트**: `@bb.task(world, agents=2)`. 신경망 하나가 모든 에이전트를 맡아 자기 자신과 겨룹니다.
+- **여러 에이전트**: `@bb.task(world, agents=2)`. 신경망 하나가 모든 에이전트를 맡아 자기 자신과 겨룹니다. 한쪽이 얻는 만큼 다른 쪽이 잃는 과제라면 학습 중에 무작위 상대와 겨룬 점수를 보여 줍니다. `bb.evaluate(Duel, [run, "random"])`으로 두 정책을 붙입니다.
 - **역할별 신경망**: `@bb.task(world, roles={"tagger": 1, "runner": 2})`. 역할마다 관측, 행동, 보상, 신경망이 따로입니다. 예제: [examples/tag.py](examples/tag.py)
 - **지형**: `world.terrain(heights, cell=0.1)`
 - **URDF**: `bb.load_urdf("robot.urdf")`. 충돌 메시와 `package://` 경로도 읽습니다. 지원하지 않는 요소를 만나면 무시하지 않고 오류를 냅니다.
@@ -85,11 +85,11 @@ run = bb.train(Balance, live=True)
 - **관절의 마찰과 스프링**: `.hinge("knee", friction=.1, stiffness=20, rest=.3)`. `friction`보다 작은 토크로는 관절이 움직이지 않습니다.
 - **매번 다른 자리의 고정 발판**: 관절 없이 `world.body("pad").box((2, 1, .2))`로 만들고 `reset`에서 `s.place("pad", 위치)`를 부릅니다. 무엇이 부딪혀도 움직이지 않습니다.
 - **움직이는 발판**: 같은 물체를 `control`에서 `s.move("pad", position=path(s.time + s.dt))` 또는 `velocity=속도`로 움직입니다. 정해진 길을 정확히 따라가고 위에 있는 것을 실어 나릅니다.
-- **접촉과 던지기**: `s.touching("ball", "hand")`는 닿았는지, `s.contact("ball", "hand")`는 힘을 줍니다. `reset`에서 `s.place("ball", 위치, velocity=속도)`로 물체를 던집니다.
+- **접촉과 던지기**: `s.touching("ball", "hand")`는 닿았는지, `s.contact("ball", "hand")`는 힘을 줍니다. 바닥의 이름은 `"world"`입니다. `reset`에서 `s.place("ball", 위치, velocity=속도)`로 물체를 던집니다.
 - **성공률 보기**: `metrics(self, s)`가 `{"hit": ...}`를 돌려주면 학습 중과 `bb.evaluate`에 표시됩니다. `bb.evaluate(task, "random")`으로 무작위 동작과 비교하세요.
 - **성공과 실패 구분**: `succeeded(self, s)`는 성공으로, `terminated(self, s)`는 실패로 에피소드를 끝냅니다. 평가에 `success_rate`가 나옵니다.
 - **충돌 속도**: `s.impact("ship", "pad")`는 부딪히기 직전 속도(m/s)입니다.
-- **이어서 학습**: `bb.train(Balance, resume=run)` 또는 `resume="runs/Balance"`.
+- **이어서 학습**: `bb.train(Balance, resume=run)` 또는 `resume="runs/Balance"`. 두 번째 학습부터는 `runs/Balance-2`처럼 새 폴더에 저장되고, 폴더는 `run.path`로 알 수 있습니다. `dir="runs/이름"`으로 정할 수도 있으며, 그 폴더에 있던 결과는 이름을 바꿔 남겨 둡니다.
 - **시간을 정해 학습**: `bb.train(Balance, minutes=5)`. 반복 수로 정하려면 `iterations=300`.
 - **저장한 결과 불러오기**: 다른 프로그램에서도 `bb.evaluate(Balance, "runs/Balance")`처럼 폴더 이름을 줍니다. 신경망만 쓰려면 `bb.Policy("runs/Balance")(obs)`입니다.
 - **URDF 로봇**: 모터는 직접 붙입니다. `robot.efforts.items()`마다 `robot.motor(joint, force=effort)`를 부르세요.

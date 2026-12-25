@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
-from ._lib import Handle, array, lib, vec
+from ._lib import Error, Handle, array, lib, vec
 from .mesh import load_mesh
 
 AXES = {"x": (1, 0, 0), "y": (0, 1, 0), "z": (0, 0, 1),
@@ -295,8 +295,18 @@ class World:
         """Joints in the order of `q` and `v`."""
         return [j["name"] for b in self.bodies for j in b.joints]
 
+    def _need_mass(self):
+        """What a joint moves needs mass: in the body itself or in what hangs on it."""
+        mass = [b.mass_properties[0] if b.mass_properties else sum(x[4] for x in b.shapes) for b in self.bodies]
+        for b in reversed(self.bodies[1:]):
+            mass[b.parent.index] += mass[b.index]
+        for b in self.bodies[1:]:
+            if mass[b.index] == 0 and any(j["kind"] == FREE or not j["armature"] for j in b.joints):
+                raise Error(f"body {b.name!r} moves but has no mass; give it one, as in .sphere(.1, mass=1)")
+
     def build(self):
         """Create the native model."""
+        self._need_mass()
         model, i = Handle("model", lib.rl_model_create), C.c_size_t()
         lib.rl_model_options(model, self.dt, vec(self.gravity, 3, "gravity"),
                              int(self.integrator == "rk4"), self.solver_iterations,

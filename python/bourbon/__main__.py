@@ -23,7 +23,8 @@ def find(name):
         if not hasattr(module, cls):
             raise ValueError(f"{path} has nothing named {cls}")
         return getattr(module, cls)
-    found = [v for v in vars(module).values() if hasattr(v, "_bourbon")]
+    found = list(dict.fromkeys(v for v in vars(module).values()
+                               if isinstance(v, type) and hasattr(v, "_bourbon")))
     if len(found) != 1:
         names = ", ".join(v.__name__ for v in found) or "none"
         raise ValueError(f"{path} must have exactly one task (found: {names}); "

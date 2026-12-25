@@ -98,7 +98,7 @@ run.record("balance.html")              # a 3D replay in one file; .mp4 makes a 
 |---|---|
 | Joint position and speed | `s.angle("tilt")`, `s.speed("tilt")`: shape (n,) |
 | Body position and velocity | `s.body("ball").position`, `.velocity`, `.angular_velocity`, `.quaternion`: rows of 3 or 4 |
-| Contact | `s.touching("ball", "hand")`: True or False; `s.contact("ball", "hand")`, `s.body("foot").contact_force`: mean force over the control step, shape (n, 3) |
+| Contact | `s.touching("ball", "hand")`: True or False; `s.contact("ball", "hand")`, `s.body("foot").contact_force`: mean force over the control step, shape (n, 3). The ground is called `"world"` |
 | Impact speed | `s.impact("ship", "pad")`: how fast they met, just before the contact slowed them (m/s) |
 | Throw or place a body | in `reset`: `s.place("ball", position, velocity=v, rotation=q)` |
 | Raw state | `s.q`, `s.v`: joints in the order added. A free body has 7 positions (x, y, z, quaternion w, x, y, z) and 6 speeds (linear, angular) |
@@ -108,7 +108,7 @@ run.record("balance.html")              # a 3D replay in one file; .mp4 makes a 
 | Remember something per episode | `memory = {"goal": 3}` gives `s.goal` with shape (n, 3) |
 | Buttons instead of motors | `choices = {"move": ["left", "stay", "right"]}` and `s.chose("move", "left")` |
 | Free-form control | `actions = 2`, then `control(self, s)` reads `s.action`, calls `s.push("ball", force, torque)` in world axes, or returns motor commands |
-| Players sharing one policy | `@bb.task(world, agents=2)`: `observe(self, s, me)`, `reward(self, s, me)` |
+| Players sharing one policy | `@bb.task(world, agents=2)`: `observe(self, s, me)`, `reward(self, s, me)`. `s.action` has shape (n, 2, actions). If one wins what the other loses, training shows the return against random players. `bb.evaluate(Duel, [run, "random"])` lets two policies meet |
 | Roles with their own policies | `@bb.task(world, roles={"tagger": 1, "runner": 2})`: `observe(self, s, role, me)`, `reward(self, s, role, me)`. Each role needs `actions = {"tagger": 2, "runner": 2}` or `choices` by role, and `control` turns them into forces, see [tag.py](examples/tag.py). `bb.evaluate(Tag, {"tagger": run.policy["tagger"], "runner": "random"})` mixes them |
 | Camera | `view = 8` (meters), `camera(self, s)` returns the point to look at, `goal(self, s)` a point to mark |
 
@@ -130,7 +130,7 @@ which include the Ant, Half Cheetah, Hopper, Walker, and Humanoid files of Gymna
 ### Save, continue, compare
 
 ```python
-run = bb.train(Balance)                         # saved in runs/Balance
+run = bb.train(Balance)                         # saved in runs/Balance, the next one in runs/Balance-2
 more = bb.train(Balance, resume=run)            # or resume="runs/Balance"
 bb.evaluate(Balance, more, episodes=200, seed=5, threads=2)
 bb.evaluate(Balance, "runs/Balance")            # in another program: name the folder
@@ -138,7 +138,8 @@ action = bb.Policy("runs/Balance")(obs)         # use the network by hand
 bb.train(Balance, minutes=5)                    # stop after a time; or iterations=300
 ```
 
-`seed` drives `reset` and `"random"`. If `reset` uses no randomness, a trained policy plays the same
+`run.path` is the folder of a run, and `dir="runs/name"` chooses it. An earlier run in that folder is kept under
+other file names. `seed` drives `reset` and `"random"`. If `reset` uses no randomness, a trained policy plays the same
 episode every time. `threads` works in `train`, `evaluate`, `check`, `show`, and `record`; 0 means all cores.
 
 ### When it does not learn
@@ -147,6 +148,7 @@ episode every time. `threads` works in `train`, `evaluate`, `check`, `show`, and
   alive pays more. Make the final reward larger than what the remaining steps could earn.
 - **`terminated` or time limit?** `terminated` means nothing more can be earned. When `seconds` runs
   out, the learner estimates what would have followed, so do not report that as `terminated`.
+- **Something is misspelled or has the wrong shape.** `bb.check(Balance)` tries the task and names the line.
 - **You cannot tell whether it is any good.** Add `metrics` and compare with `bb.evaluate(task, "random")`.
 
 ### Examples

@@ -1,8 +1,10 @@
 """Find common mistakes in a task before spending time on training."""
+import traceback
+from pathlib import Path
+
 import numpy as np
 
-from ._lib import Error
-from .env import join, make, parts, split
+from .env import join, make, misspelled, parts, split
 from .gym import is_gym
 from .world import HINGE
 
@@ -17,8 +19,8 @@ def check(task, seconds=4, num_envs=32, seed=1, verbose=True, threads=0):
 
     try:
         _run(task, seconds, num_envs, seed, threads, say)
-    except (Error, ValueError, TypeError, KeyError) as e:
-        say("error", f"{type(e).__name__}: {e}")
+    except Exception as e:
+        say("error", f"{type(e).__name__}: {e}{_where(e)}")
     if verbose:
         for level, text in found:
             print(f"[{level}] {text}")
@@ -27,13 +29,27 @@ def check(task, seconds=4, num_envs=32, seed=1, verbose=True, threads=0):
     return found
 
 
+def _where(e):
+    """The last line of the user's own code that an error went through."""
+    here = str(Path(__file__).resolve().parent)
+    steps = [f for f in traceback.extract_tb(e.__traceback__)
+             if not str(Path(f.filename).resolve()).startswith(here) and "site-packages" not in f.filename]
+    return f" (line {steps[-1].lineno} of {Path(steps[-1].filename).name}, in {steps[-1].name})" if steps else ""
+
+
 def _run(task, seconds, n, seed, threads, say):
     for name in ("seconds", "control_hz", "agents", "roles"):
         if isinstance(task, type) and hasattr(task, "_bourbon") and not callable(getattr(task, name, max)) \
                 and getattr(task, name) != task._bourbon[name]:
             say("warning", f"`{name}` inside the class has no effect; write "
                            f"@bb.task(world, {name}={getattr(task, name)!r})")
+    if isinstance(task, type):
+        for name, meant in misspelled(task):
+            say("warning", f"nothing uses {task.__name__}.{name}; did you mean `{meant}`?")
     env = make(task, n, seed, threads)
+    if hasattr(env, "sim") and abs((hz := task._bourbon["control_hz"]) * env.control_dt - 1) > .01:
+        say("note", f"control_hz={hz:g} becomes {1 / env.control_dt:.4g}: a control step is a whole number of "
+                    f"steps of dt={env.sim.world.dt:g} s")
     n = getattr(env, "worlds", env.num_envs)
     teams = parts(env)
     steps = max(20, round(seconds / env.control_dt))
