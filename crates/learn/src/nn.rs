@@ -71,7 +71,7 @@ impl Mlp {
             out.chunks_exact_mut(no).for_each(|y| y.copy_from_slice(b));
             add_product::<FUSED>(out, Rows(input, ni, 1), w, no);
             if l + 1 < layers {
-                out.iter_mut().for_each(|y| *y = tanh(*y));
+                out.iter_mut().for_each(|y| *y = tanh::<FUSED>(*y));
             }
         }
     }
@@ -270,11 +270,12 @@ unsafe fn tile<const FUSED: bool, const M: usize, const N: usize>(
 
 /// Rational tanh approximation (error below 1e-4), branch-free so it vectorizes.
 #[inline(always)]
-fn tanh(x: f32) -> f32 {
-    let x = x.clamp(-4.97, 4.97);
+fn tanh<const FUSED: bool>(x: f32) -> f32 {
+    let x = x.max(-4.97).min(4.97);
     let s = x * x;
-    x * (135135.0 + s * (17325.0 + s * (378.0 + s)))
-        / (135135.0 + s * (62370.0 + s * (3150.0 + s * 28.0)))
+    let above = madd::<FUSED>(madd::<FUSED>(s + 378.0, s, 17325.0), s, 135135.0);
+    let below = madd::<FUSED>(madd::<FUSED>(madd::<FUSED>(28.0, s, 3150.0), s, 62370.0), s, 135135.0);
+    x * above / below
 }
 
 #[derive(Clone, Debug, PartialEq)]
