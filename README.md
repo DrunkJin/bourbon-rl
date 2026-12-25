@@ -302,7 +302,7 @@ Seconds per training iteration of [hound.py](examples/hound.py) on the M1 (128 x
   can gain energy. The CPU checks for both.
   A step takes 10 passes by default, and up to 40 where bodies lie on each other. Towers of eight boxes stand;
   for higher ones raise `solver_iterations`. On an M1, a dozen boxes in one heap fit; with 16 or more in it, a copy may need
-  more memory than the chip allows, and an error says so.
+  more memory than the chip allows, and an error says so. Direct3D 12 allows less: a dozen boxes may be too many there.
   Learning takes the same steps as on the CPU. Rounding can
   still move a policy by some percent: PPO cuts off samples at a sharp edge, and one may fall on the other side.
 - It runs `@bourbon.task` classes with everything they can do, except `integrator="rk4"`. Built-in tasks
