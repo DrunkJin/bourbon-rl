@@ -2788,7 +2788,7 @@ impl Sim {
             // The last operation must be a sweep, which leaves every impulse in its cone.
             let enough = change <= if k < past.len() { tolerance } else { goal };
             if enough || k + 1 == sweeps || stuck == 3 || idle {
-                if !enough && !idle && change > ROUND * tolerance && energy > 0.1 * most {
+                if !enough && !idle && change > ROUND * tolerance && energy > 1e-4 * most {
                     self.go_slowly(by_influence, tolerance);
                 }
                 if last_newton.is_finite() && due != usize::MAX && change <= tolerance {

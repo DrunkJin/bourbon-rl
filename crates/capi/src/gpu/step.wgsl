@@ -618,13 +618,14 @@ fn iterate(limits: bool) -> bool {
         if it + 1u == most { break; }
         let ratio = energy / last;
         beta = ratio;
+        // Did it take back what the last one did? With parts of the way, those can differ in size.
+        let turned = (ratio > 0.5 || back > 0.0) && (turn < -0.9 * sqrt(energy * last));
         last = energy;
         if it == 0u || !(beta <= 1.0) { beta = 0.0; }
         keep = f32(it == 0u || beta > 0.0);
-        if it > 0u && ratio > 0.5 && turn < -0.5 * energy && change > ROUND * TOLERANCE {
-            // It took back what the last one did.
+        if it > 0u && turned && change > ROUND * TOLERANCE {
             circles += 1u;
-            if circles >= CIRCLES { back = 0.5 * (1.0 + back); }
+            if circles >= CIRCLES || back > 0.0 { back = 0.5 * (1.0 + back); }
         }
         if back > 0.0 { beta = 0.0; keep = 0.0; }
         jump_limits(beta, keep, back);

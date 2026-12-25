@@ -180,7 +180,7 @@ friction, gravity, or contacts (median, 1 at the start):
 - **Friction above 1 in corners**: a ball that spins in the corner of a floor and a wall presses on each by the friction of the other. With more friction
   than 1 the solver went in circles there and the ball jumped, by up to 23 mm with a friction of 2. The solver now notices that a pass takes back what the last
   one did, and goes only a part of the way. The slowing of the spin then matches the formula for friction from 1 to 4 on the CPU and up to 2.5 on
-  the graphics chip. With 3 or more it is still wrong there.
+  the graphics chip, where it is 1-2% off with 3 and still wrong with 4.
 - **Chains that hit something** must not have more energy at the end of the step than right after the hit. Four ever lighter links that hit the
   ground with `bounce=1` had up to 643 times their energy after 3 s on the CPU and 9,504 times on the graphics chip. Now it is at most 1.3
   times. The price: they lose some, with medians of 0.98 (hanging) and 0.80 (floating) on the graphics chip, and
