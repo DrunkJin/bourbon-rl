@@ -72,6 +72,14 @@ fn sweep_limits() -> vec2f {
     }
     return out;
 }
+fn work_limits() {
+    for (var l = 0u; l < nl; l++) {
+        parts[ti[TREE + ti[LIMITS + 4u * ljoint[l] + 2u]]].x -= llam[l].x * lwant[l];
+    }
+}
+fn shrink_limits() {
+    for (var l = 0u; l < nl; l++) { llam[l].x *= parts[ti[TREE + ti[LIMITS + 4u * ljoint[l] + 2u]]].x; }
+}
 /// The same for move_apart(). First how fast each limit still has to open, and the largest such speed.
 fn need_limits() -> f32 {
     var largest = 0.0;

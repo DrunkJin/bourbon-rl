@@ -79,6 +79,22 @@ impl GpuBatch {
         Ok(batch)
     }
 
+    /// Continue with a program for more contacts: twice as many, or fewer if the chip has no room for the memory of one.
+    fn make_room(&mut self) -> Result<(), String> {
+        let (now, possible) = (self.shader.contacts, self.shader.possible);
+        let mut why = String::new();
+        for more in [now, now / 2, now / 4, now / 8] {
+            match self.rebuild(self.extras, (now + more.max(1)).min(possible)) {
+                Ok(()) => return Ok(()),
+                Err(e) => why = e,
+            }
+        }
+        Err(format!(
+            "more than {now} contacts at a time in one copy, which is all this graphics chip has room for. \
+             Use fewer bodies in a world, or device=\"cpu\" ({why})"
+        ))
+    }
+
     /// Continue with a program that can do more.
     fn rebuild(&mut self, extras: Extras, contacts: usize) -> Result<(), String> {
         let rows = self.current()?;
@@ -104,7 +120,7 @@ impl GpuBatch {
             // Contacts were left out for want of room: make room for the most crowded copy.
             let lost = self.row(at).iter().fold(0.0f32, |a, x| a.max(*x));
             if lost > 0.0 {
-                self.rebuild(self.extras, (2 * self.shader.contacts).min(self.shader.possible))?;
+                self.make_room()?;
             }
         }
         let (n, nu) = (self.n, self.model.actuators.len());

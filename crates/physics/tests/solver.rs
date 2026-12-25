@@ -160,3 +160,105 @@ fn a_tower_comes_to_rest() {
     }
     assert!(fastest < 2e-6, "still moves at {fastest:.1e} m/s");
 }
+
+/// Heavy bodies that fall on light ones are hard to solve. Where the solver stops too early, it may not add energy: once
+/// this shot light bodies away at 134 m/s.
+#[test]
+fn heavy_bodies_on_light_ones_gain_no_energy() {
+    let mut worst = 0.0f64;
+    for seed0 in 0..12u64 {
+        let mut seed = seed0 * 77 + 5;
+        let mut r = |low: f64, high: f64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            low + (high - low) * (seed >> 11) as f64 / 9007199254740992.0
+        };
+        let mut m = Model::new();
+        m.dt = 0.004;
+        m.geom(WORLD, Geom::new(Shape::Plane, 0.0));
+        for (x, y) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let half = v3(if x != 0.0 { 0.05 } else { 0.5 }, if y != 0.0 { 0.05 } else { 0.5 }, 3.0);
+            m.geom(WORLD, Geom::new(Shape::Box { half }, 0.0).at(v3(x * 0.4, y * 0.4, 3.0)));
+        }
+        let n = 16;
+        for i in 0..n {
+            let b = m.body(WORLD, V3::ZERO);
+            m.joint(b, Joint::free());
+            let shape = match i % 3 {
+                0 => Shape::Box { half: v3(r(0.05, 0.1), r(0.05, 0.1), r(0.05, 0.1)) },
+                1 => Shape::Sphere { r: r(0.05, 0.09) },
+                _ => Shape::Capsule { r: r(0.05, 0.09), half: r(0.05, 0.1) },
+            };
+            m.geom(b, Geom::new(shape, if i < n / 2 { 0.1 } else { 100.0 }).friction(r(0.3, 1.2)));
+        }
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        for i in 0..n {
+            let q = Quat::from_rotvec(v3(r(-2.0, 2.0), r(-2.0, 2.0), r(-2.0, 2.0)));
+            s.set_free_pose(i, Pose { p: v3(r(-0.15, 0.15), r(-0.15, 0.15), 0.3 * (i + 1) as f64), q });
+        }
+        s.forward();
+        let mut last = s.energy();
+        for _ in 0..400 {
+            s.step();
+            worst = worst.max(s.energy() - last);
+            last = s.energy();
+        }
+    }
+    // All bodies weigh 7,900 N: this lifts them by 1 mm.
+    assert!(worst < 8.0, "{worst} J more after one step");
+}
+
+/// A heavy sphere on a tower of light ones, which touch at one point each: sweeps alone left it falling almost freely.
+#[test]
+fn a_heavy_sphere_on_a_tower_of_light_ones_stays() {
+    let r = 0.1;
+    for n in [17, 25] {
+        let mut m = Model::new();
+        m.dt = 0.002;
+        m.geom(WORLD, Geom::new(Shape::Plane, 0.0));
+        for i in 0..n {
+            let b = m.body(WORLD, V3::ZERO);
+            m.joint(b, Joint::free());
+            m.geom(b, Geom::new(Shape::Sphere { r }, if i + 1 == n { 1000.0 } else { 1.0 }));
+        }
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        for i in 0..n {
+            s.set_free_pose(i, Pose { p: v3(0.0, 0.0, r * (2 * i + 1) as f64), q: Quat::IDENTITY });
+        }
+        s.forward();
+        for step in 0..50 {
+            s.step();
+            let fastest = s.v.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+            assert!(fastest < 1e-3, "{fastest} m/s in step {step} of {n}");
+        }
+    }
+}
+
+/// What a solve leaves unfinished in one place may not weaken impulses in another: here a joint that is pressed against its
+/// stop, while a heavy body changes the direction of a light one. The others only have too many rows for an influence matrix.
+#[test]
+fn an_unfinished_solve_leaves_others_alone() {
+    let mut m = Model::new();
+    m.gravity = V3::ZERO;
+    let mut parent = WORLD;
+    // The joint at its stop comes between the two others.
+    for i in [0, 2, 1].into_iter().chain(3..49) {
+        let b = m.body(if i == 1 { parent } else { WORLD }, v3(i as f64, 0.0, 0.0));
+        let j = Joint::slide(V3::Z);
+        m.joint(b, if i < 3 { j.limit(0.0, 10.0) } else { j.friction(1.0) });
+        m.geom(b, Geom::new(Shape::Sphere { r: 0.1 }, if i == 1 { 1000.0 } else { 1.0 }));
+        if i == 0 {
+            parent = b;
+        }
+    }
+    let dt = m.dt;
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    s.v[0] = -10.0;
+    s.forward();
+    s.step();
+    s.qfrc[0] = -(1001.0 * s.v[0] + 1000.0 * s.v[2]) / dt;
+    s.qfrc[2] = -1000.0 * (s.v[0] + s.v[2]) / dt;
+    s.qfrc[1] = -200.0;
+    s.forward();
+    s.step();
+    assert!(s.v[1].abs() < 1e-9, "{} m/s through the stop", s.v[1]);
+}

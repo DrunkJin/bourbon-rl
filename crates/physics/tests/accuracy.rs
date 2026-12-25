@@ -1,5 +1,6 @@
 //! Accuracy of the integrators, against fine-step references and MuJoCo trajectories.
 
+use physics::collide::collide;
 use physics::*;
 use std::sync::Arc;
 
@@ -740,6 +741,277 @@ fn arcs_of_moving_bases_hit() {
         s.step();
         assert!(s.v[2] > 0.5, "{shape:?}: {} m/s", s.v[2]);
     }
+}
+
+/// Prisms of many corners that are not quite even, and almost parallel: the sides are almost level with each other.
+#[test]
+fn uneven_meshes_do_not_miss_each_other() {
+    let mut seed = 98263u64;
+    let mut u = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 11) as f64 / 4503599627370496.0 - 1.0
+    };
+    let mut random = || v3(u(), u(), u());
+    let points: Vec<V3> = (0..64)
+        .map(|i| {
+            let (x, y) = (std::f64::consts::TAU * (i / 2) as f64 / 32.0).sin_cos();
+            v3(x, y, (i % 2) as f64 * 2.0 - 1.0) * 0.1 + random() * 4e-6
+        })
+        .collect();
+    let hull = Hull::new(&points, 64).unwrap().0;
+    let shape = Shape::Hull(Arc::new(hull.clone()));
+    let mut missed = 0;
+    for _ in 0..20000 {
+        let a = Quat::from_rotvec(random() * 2.0);
+        let b = a * Quat::from_rotvec(random() * 0.0009);
+        // Each of them has a corner at the same place, and the second one goes on a quarter of the way into the first one.
+        let far = |q: Quat, n: V3| hull.points.iter().map(|p| q.rotate(*p)).max_by(|x, y| x.dot(n).total_cmp(&y.dot(n))).unwrap();
+        let n = random().unit_or(V3::X);
+        let at = (far(a, n) - far(b, -n)) * 0.75;
+        let mut hits = vec![];
+        collide(&shape, &Pose { p: V3::ZERO, q: a }, &shape, &Pose { p: at, q: b }, 0.0, &mut hits);
+        missed += hits.iter().all(|h| h.gap >= 0.0) as usize;
+    }
+    assert_eq!(missed, 0);
+}
+
+/// The edge of a cube that rolls over a plate passes it by a hair.
+#[test]
+fn edges_that_pass_closely_do_not_bounce() {
+    let (half, plate) = (0.05, v3(0.2, 0.4, 0.05));
+    for hull in [false, true] {
+        let shape = |half: V3| if hull { Shape::Hull(Arc::new(Hull::cuboid(half))) } else { Shape::Box { half } };
+        let mut m = Model::new();
+        (m.gravity, m.dt) = (V3::ZERO, 0.004);
+        let cube = m.body(WORLD, V3::ZERO);
+        m.joint(cube, Joint::free());
+        m.geom(cube, Geom::new(shape(v3(half, half, half)), 1.0).bounce(1.0).friction(0.0));
+        m.geom(WORLD, Geom::new(shape(plate), 1.0).bounce(1.0).friction(0.0));
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        for w in [30.0, 60.0] {
+            for k in 30..70 {
+                for apart in [1e-6, 1e-5, 1e-4] {
+                    // The edge is lowest after the part k / 100 of the step.
+                    let before = w * 0.004 * k as f64 * 0.01;
+                    let early = std::f64::consts::FRAC_PI_4 - before;
+                    // What starts a step within 0.1 mm counts as touching.
+                    if apart + half * 2f64.sqrt() * (1.0 - before.cos()) < 1.1e-4 {
+                        continue;
+                    }
+                    s.reset();
+                    s.set_free_pose(0, Pose { p: V3::Z * (plate.z + half * 2f64.sqrt() + apart), q: Quat::from_rotvec(V3::X * early) });
+                    s.v[3] = w;
+                    s.forward();
+                    s.step();
+                    s.step();
+                    assert!(s.v[2].abs() < 1e-9, "hull {hull}, {w} rad/s, {k}, {apart} m apart: {} m/s", s.v[2]);
+                }
+            }
+        }
+    }
+}
+
+/// A plate that tumbles, and a cube that turns nearly a whole time in a step, dip 0.01 to 0.02 mm into the ground on the way.
+/// Taking their turns as even from the start to the end of the step would miss it.
+#[test]
+fn tumbling_bodies_hit_on_the_way() {
+    let q = Quat { w: 0.8292428839130198, v: v3(0.3864654701615367, -0.37769113756769235, 0.14265372219210717) };
+    let tumbles = (v3(0.1, 0.025, 0.005), q, v3(52.89804494277145, -80.48209036871455, -91.39131963516222), 0.097653981446427);
+    let turns = (v3(0.05, 0.05, 0.05), Quat::from_rotvec(V3::X * 0.6), V3::X * 1500.0, 0.070690521928826);
+    for (half, q, w, z) in [tumbles, turns] {
+        let mut m = Model::new();
+        (m.gravity, m.dt) = (V3::ZERO, 0.004);
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Box { half }, 1.0).friction(0.0).bounce(1.0));
+        m.geom(WORLD, Geom::new(Shape::Box { half: v3(1.0, 1.0, 0.05) }, 0.0).at(-V3::Z * 0.05).friction(0.0).bounce(1.0));
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        s.set_free_pose(0, Pose { p: V3::Z * z, q });
+        s.v[3..].copy_from_slice(&w.array());
+        s.forward();
+        s.step();
+        assert!(s.v[2] > 1.0, "{half:?}: {} m/s", s.v[2]);
+    }
+}
+
+/// Rods of 8 mm that rush at each other at 14 to 24 m/s stop each other, whichever way they turn, and never gain energy, even
+/// where a hit makes them turn about themselves more than once in a step.
+#[test]
+fn rods_do_not_go_through_each_other() {
+    let h = v3(0.15, 0.004, 0.004);
+    let mut m = Model::new();
+    (m.gravity, m.dt) = (V3::ZERO, 0.004);
+    for _ in 0..2 {
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Box { half: h }, 1.0).friction(0.0));
+    }
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    let mut seed = 32u64;
+    let mut u = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 11) as f64 / 4503599627370496.0 - 1.0
+    };
+    let energy = |s: &Sim| -> f64 {
+        let part = |i: usize| {
+            let (u, w) = (v3(s.v[6 * i], s.v[6 * i + 1], s.v[6 * i + 2]), v3(s.v[6 * i + 3], s.v[6 * i + 4], s.v[6 * i + 5]));
+            let w = s.pose[i + 1].q.conj().rotate(w);
+            let spin = w.x * w.x * (h.y * h.y + h.z * h.z) + w.y * w.y * (h.x * h.x + h.z * h.z) + w.z * w.z * (h.x * h.x + h.y * h.y);
+            u.dot(u) + spin / 3.0
+        };
+        part(0) + part(1)
+    };
+    // On which side of the first rod is the second one, where they cross?
+    let side = |s: &Sim, t: f64, from: &[Pose; 2]| {
+        let at = [0, 1].map(|i| {
+            let (a, b) = (from[i], s.pose[i + 1]);
+            let q = if a.q.w * b.q.w + a.q.v.dot(b.q.v) < 0.0 { Quat { w: -b.q.w, v: -b.q.v } } else { b.q };
+            let q = Quat { w: a.q.w + (q.w - a.q.w) * t, v: a.q.v + (q.v - a.q.v) * t }.normalized();
+            (a.p + (b.p - a.p) * t, q.rotate(V3::X))
+        });
+        let (d, x) = (at[1].0 - at[0].0, at[0].1.cross(at[1].1));
+        let (a, b) = (d.cross(at[1].1).dot(x) / x.dot(x), d.cross(at[0].1).dot(x) / x.dot(x));
+        if x.dot(x) > 1e-3 && a.abs() < h.x && b.abs() < h.x { d.dot(x) } else { 0.0 }
+    };
+    let (mut through, count) = (0, 2000);
+    for _ in 0..count {
+        s.reset();
+        let mut z = 0.0;
+        for i in 0..2 {
+            let q = Quat::from_rotvec(v3(u() * 0.2, u() * 0.2, u()));
+            let c = q.matrix().c;
+            let high = c[0].z.abs() * h.x + c[1].z.abs() * h.y + c[2].z.abs() * h.z;
+            z += high;
+            s.set_free_pose(i, Pose { p: v3(u() * h.x * 0.8, u() * h.y * 0.8, z), q });
+            z += high + 0.0002;
+            let up = if i == 0 { 1.0 } else { -1.0 };
+            let v = [u() * 6.0, u() * 6.0, up * (7.0 + u() * 5.0), u() * 60.0, u() * 60.0, u() * 60.0];
+            s.v[6 * i..6 * i + 6].copy_from_slice(&v);
+        }
+        s.forward();
+        let (mut last, mut went, mut had) = (0.0, false, energy(&s));
+        for _ in 0..10 {
+            let from = [s.pose[1], s.pose[2]];
+            s.step();
+            let has = energy(&s);
+            assert!(has < had * (1.0 + 1e-9), "energy {had} -> {has}");
+            had = has;
+            for k in 1..=40 {
+                let now = side(&s, k as f64 / 40.0, &from);
+                went |= now * last < 0.0;
+                last = now;
+            }
+        }
+        through += went as i32;
+    }
+    assert!(through <= count / 100, "{through} of {count} went through each other");
+}
+
+/// Bodies that stop where they meet must go on afterwards, and may not gather speed from gravity while they do not fall.
+/// These two rods once stood still for good, without touching each other.
+#[test]
+fn what_stopped_goes_on() {
+    let mut m = Model::new();
+    (m.gravity, m.dt) = (V3::Z * -9.81, 0.004);
+    for _ in 0..2 {
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Box { half: v3(0.15, 0.004, 0.004) }, 1.0).friction(0.0));
+    }
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    s.q.copy_from_slice(&[
+        0.06895121205608233, -0.002154523372769156, 0.02483960957320181, 0.9285169698435112, -0.07604209723130902,
+        0.010178600579588453, -0.3632770736662718, -0.06255345415199196, 0.007899332154999205, 0.04889195811542362,
+        0.9931900953430512, 0.014277614218994051, 0.04858517155436273, -0.1049240932756029,
+    ]);
+    s.v.copy_from_slice(&[
+        2.7681690439089004, -3.0581122397417304, 7.522536155711869, 8.431974251357962, 34.68928656288655, -40.21819521463179,
+        -0.959968677323543, 5.405917865709012, -3.8187231302821782, 23.1532522101493, -22.520554634768466, 21.769525702781415,
+    ]);
+    s.forward();
+    let energy = |s: &Sim| -> f64 { s.energy() };
+    let (start, center) = (energy(&s), |s: &Sim| (s.pose[1].p + s.pose[2].p) * 0.5);
+    let (from, v) = (center(&s), v3(s.v[0] + s.v[6], s.v[1] + s.v[7], 0.0) * 0.5);
+    for _ in 0..100 {
+        s.step();
+        assert!(energy(&s) < start * 1.001);
+    }
+    // Without outer forces along the ground their center moves on evenly, but for the time they lost.
+    let way = center(&s) - from;
+    assert!(way.x > 0.9 * v.x * 0.4 && way.y > 0.9 * v.y * 0.4, "{way:?}");
+}
+
+/// A row of slabs that flies behind two rods which stop each other: each slab has to stop before the next one, however long
+/// the row is.
+#[test]
+fn a_row_of_bodies_stops_one_after_the_other() {
+    let (slabs, rod) = (5, v3(0.15, 0.004, 0.004));
+    let mut m = Model::new();
+    (m.gravity, m.dt) = (V3::ZERO, 0.004);
+    for i in 0..slabs + 2 {
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        let half = if i < slabs { v3(0.22, 0.22, 0.01) } else { rod };
+        m.geom(b, Geom::new(Shape::Box { half }, 1.0).friction(0.0));
+    }
+    let mut s = Sim::new(Arc::new(m.finalize()));
+    let mut seed = 32u64;
+    let mut r = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 11) as f64 / 4503599627370496.0 - 1.0
+    };
+    let mut worst = 0.0f64;
+    for _ in 0..200 {
+        s.reset();
+        // The last one of the row comes first.
+        for i in 0..slabs {
+            s.set_free_pose(i, Pose { p: V3::Z * (-0.025 * (slabs - i) as f64), q: Quat::IDENTITY });
+            s.v[6 * i + 2] = 15.0;
+        }
+        let mut z = 0.0;
+        for (i, up) in [(slabs, 1.0), (slabs + 1, -1.0)] {
+            let q = Quat::from_rotvec(v3(r() * 0.2, r() * 0.2, r()));
+            let c = q.matrix().c;
+            let high = c[0].z.abs() * rod.x + c[1].z.abs() * rod.y + c[2].z.abs() * rod.z;
+            z += high;
+            s.set_free_pose(i, Pose { p: v3(r() * rod.x * 0.8, r() * rod.y * 0.8, z), q });
+            z += high + 0.0002;
+            let v = [r() * 6.0, r() * 6.0, up * (7.0 + r() * 5.0) + 15.0, r() * 60.0, r() * 60.0, r() * 60.0];
+            s.v[6 * i..6 * i + 6].copy_from_slice(&v);
+        }
+        s.forward();
+        s.step();
+        for i in 1..slabs {
+            let (a, b) = (s.pose[i], s.pose[i + 1]);
+            if a.q.rotate(V3::Z).z > 0.9999 && b.q.rotate(V3::Z).z > 0.9999 {
+                worst = worst.max(0.02 - (b.p.z - a.p.z));
+            }
+        }
+    }
+    assert!(worst < 5e-3, "overlap {worst}");
+}
+
+/// Impulses use the spin after the flight as long as it hardly changes: an uneven body that rolls keeps rolling.
+#[test]
+fn uneven_bodies_keep_rolling() {
+    let run = |steps: usize| {
+        let mut m = Model::new();
+        m.dt = 0.128 / steps as f64;
+        m.geom(WORLD, Geom::new(Shape::Plane, 0.0));
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Sphere { r: 0.1 }, 1.0));
+        m.set_mass(b, 1.0, V3::ZERO, M3::diag(v3(0.003, 0.005, 0.006)));
+        let mut s = Sim::new(Arc::new(m.finalize()));
+        s.set_free_pose(0, Pose { p: V3::Z * 0.1, q: Quat::from_rotvec(V3::X * 0.25) });
+        let w = v3(2.0, 3.0, 5.0);
+        let u = w.cross(V3::Z * 0.1);
+        s.v.copy_from_slice(&[u.x, u.y, u.z, w.x, w.y, w.z]);
+        (0..steps).for_each(|_| s.step());
+        v3(s.v[3], s.v[4], s.v[5])
+    };
+    let off = (run(128) - run(16384)).norm();
+    assert!(off < 1e-3, "{off}");
 }
 
 /// Nothing of a moving base is left after a reset, neither for one that steps alone nor for a team.

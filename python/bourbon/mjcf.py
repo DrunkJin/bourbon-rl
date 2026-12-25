@@ -3,12 +3,11 @@ import copy
 import math
 import os
 import warnings
-import xml.etree.ElementTree as ET
 
 import numpy as np
 
 from .mesh import load_mesh, solid
-from .world import (BOX, CAPSULE, COLORS, FREE, GROUND, HINGE, HULL, PLANE, SLIDE, SPHERE, World,
+from .world import (read_xml, BOX, CAPSULE, COLORS, FREE, GROUND, HINGE, HULL, PLANE, SLIDE, SPHERE, World,
                     _between, _matrix, _prism)
 
 ACTUATORS = ("general", "motor", "position", "velocity", "intvelocity", "damper", "cylinder", "muscle",
@@ -172,7 +171,7 @@ class _Loader:
     def __init__(self, source, self_collision):
         text = str(source).lstrip().startswith("<")
         self.folder = None if text else os.path.dirname(os.path.abspath(source))
-        self.root = ET.fromstring(source) if text else ET.parse(source).getroot()
+        self.root = read_xml(source, text)
         if self.root.tag != "mujoco":
             raise ValueError(f"{'the text' if text else source} is not MJCF; its first element is "
                              f"<{self.root.tag}>" + (", so use load_urdf" if self.root.tag == "robot" else ""))
@@ -201,7 +200,7 @@ class _Loader:
                 continue
             if self.folder is None:
                 raise ValueError("text cannot include files; pass the name of the MJCF file instead")
-            other = ET.parse(os.path.join(self.folder, child.get("file"))).getroot()
+            other = read_xml(os.path.join(self.folder, child.get("file")))
             self._include(other, depth + 1)
             children += list(other)
         element[:] = children

@@ -52,6 +52,7 @@ def main(argv=None):
     t = sub.add_parser("train", help="train a task (name or file.py:Class)")
     t.add_argument("task")
     t.add_argument("--iterations", type=int)
+    t.add_argument("--minutes", type=float, help="stop after this time")
     t.add_argument("--num-envs", type=int)
     t.add_argument("--preset", default="normal", choices=["quick", "normal", "long"])
     t.add_argument("--live", nargs="?", const=True, metavar="PORT",

@@ -9,7 +9,28 @@ permissions:
   contents: read
 
 jobs:
+  # A tag on a commit that has passed everything on main is not tested again. If the question fails, the tests run.
+  passed:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      before: ${{ steps.ask.outputs.before }}
+    steps:
+      - id: ask
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs=0
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&status=success" -q .total_count) || runs=0
+          fi
+          if [ "$runs" -gt 0 ]; then before=true; else before=false; fi
+          echo "before=$before" | tee -a "$GITHUB_OUTPUT"
+
   test:
+    needs: passed
+    if: needs.passed.outputs.before != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -69,7 +90,8 @@ jobs:
           train.exe || exit /b 1
 
   wheels:
-    needs: test
+    needs: [passed, test]
+    if: ${{ !cancelled() && (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.passed.outputs.before == 'true')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -117,7 +139,7 @@ jobs:
   # A tag such as v0.1.0 uploads the wheels to PyPI. PyPI has to trust this file first:
   # https://docs.pypi.org/trusted-publishers/ with workflow "ci.yml" and environment "pypi".
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ !cancelled() && needs.wheels.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     needs: wheels
     runs-on: ubuntu-latest
     environment: pypi

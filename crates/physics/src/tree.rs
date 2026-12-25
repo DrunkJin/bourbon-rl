@@ -76,6 +76,8 @@ impl<T: Real> Flight<T> {
 /// A tumbling body may turn faster in the middle of a step than at both ends of it. By 1 % at most in 300,000 random
 /// steps of flat and long bodies.
 pub(crate) const SPIN_SPARE: f64 = 1.03;
+/// From this turn in a step on (rad), contacts see only the velocity before the flight. Less of it for smaller ones.
+const FAST_TURN: f64 = 0.1;
 
 impl Tree {
     /// Where the first body of `model.spins[k]` comes to at the end of the step with the present velocities, its
@@ -93,6 +95,25 @@ impl Tree {
 }
 
 impl Tree {
+    /// Coordinates and velocities of that body after a part `t` of the step.
+    pub(crate) fn stopped(&self, model: &Model, k: usize, t: f64) -> ([f64; 7], [f64; 6]) {
+        let (f, spin) = (&self.flights[k], &model.spins[k]);
+        let j = &model.joints[spin.joint];
+        let (q, v) = (&self.q[j.qadr..j.qadr + 7], &self.v[j.vadr..j.vadr + 6]);
+        let w = v3(v[3], v[4], v[5]);
+        let speed = v3(v[0], v[1], v[2]) + w.cross(f.arm);
+        let from = v3(q[0], q[1], q[2]) + f.arm;
+        let com = from + (f.com + (speed - f.speed) * model.dt - from) * t;
+        let (new, w) = spin.fly(Quat { w: q[3], v: v3(q[4], q[5], q[6]) }.unit(), f.kick + w - f.w, model.dt * t);
+        // What it did not fall gives no speed.
+        let g = model.gravity.norm();
+        let down = if g > 0.0 { model.gravity * (1.0 / g) } else { V3::ZERO };
+        let speed = speed - down * (g * model.dt * (1.0 - t)).min(speed.dot(down).max(0.0));
+        let arm = new.rotate(spin.com);
+        let (p, u) = (com - arm, speed - w.cross(arm));
+        ([p.x, p.y, p.z, new.w, new.v.x, new.v.y, new.v.z], [u.x, u.y, u.z, w.x, w.y, w.z])
+    }
+
     /// Orientation of that body after a part `t` of the step.
     pub(crate) fn turned(&self, model: &Model, k: usize, t: f64) -> Quat {
         let (f, spin) = (&self.flights[k], &model.spins[k]);
@@ -576,7 +597,11 @@ impl<T: Real> Tree<T> {
             let (q, v) = (&self.q[j.qadr..j.qadr + 7], &mut self.v[j.vadr..j.vadr + 6]);
             let kick = v3(v[3], v[4], v[5]);
             let pose = Quat { w: q[3], v: v3(q[4], q[5], q[6]) }.normalized();
-            let (new, w) = spin.fly(pose, kick, model.dt);
+            let (new, after) = spin.fly(pose, kick, model.dt);
+            // Contacts see the velocity after the flight, so that what rolls keeps rolling at its end. But their impulses
+            // act before it: where a body turns far in a step, that would add energy, and they see the one before it.
+            let part = (T::of(1.0) - kick.dot(kick) * T::of(model.dt * model.dt / (FAST_TURN * FAST_TURN))).clamp(T::of(0.0), T::of(1.0));
+            let w = kick + (after - kick) * part;
             // The center of mass moves straight on.
             let arm = pose.rotate(spin.com.all());
             let speed = v3(v[0], v[1], v[2]) + kick.cross(arm);

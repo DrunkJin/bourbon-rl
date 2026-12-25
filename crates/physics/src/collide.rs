@@ -2,6 +2,7 @@
 //! Every contact normal points from geom A to geom B; `gap` < 0 means penetration.
 
 use crate::convex::{self, Axis, Solid};
+use crate::hull::MAX_CORNERS;
 use crate::math::*;
 use crate::model::Shape;
 
@@ -451,9 +452,89 @@ pub(crate) fn gap_between(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose) -> (f64, O
     match convex::widest_gap(&x, a, &y, b) {
         Some((gap, Axis::FaceOfA(f))) => (gap, Some(a.q.rotate(x.plane(f).0))),
         Some((gap, Axis::FaceOfB(f))) => (gap, Some(-b.q.rotate(y.plane(f).0))),
-        Some((gap, Axis::Edges(..))) => (gap, None),
+        Some((gap, Axis::Edges(i, k))) => (gap, Some(x.across(a, i, &y, b, k))),
         None => (f64::INFINITY, None),
     }
+}
+
+/// How a geom goes on after the part `from` of a step: straight, and around `center` at an even rate. In parts of the step.
+#[derive(Clone, Copy)]
+pub(crate) struct Path {
+    pub from: f64,
+    pub start: Pose,
+    pub center: V3,
+    pub way: V3,
+    pub turn: V3,
+}
+
+impl Path {
+    pub fn at(&self, t: f64) -> Pose {
+        let t = t - self.from;
+        let q = Quat::from_rotvec(self.turn * t);
+        Pose { p: self.center + self.way * t + q.rotate(self.start.p - self.center), q: q * self.start.q }
+    }
+}
+
+/// Two boxes or hulls are apart along `n` after the part `t` of a step. Returns for how long they surely stay apart
+/// from then on, but no more than `rest`.
+///
+/// It is the time until a corner of one of them reaches a plane between them that keeps its direction and moves evenly.
+/// Where a corner is after another part s of the step is known from its velocity and its acceleration now, and its
+/// jerk is at most |turn|^3 times its distance from the center.
+pub(crate) fn apart_for(sa: &Shape, a: &Path, sb: &Shape, b: &Path, t: f64, n: V3, rest: f64) -> f64 {
+    let mut corners = [[(0.0, 0.0, 0.0); MAX_CORNERS]; 2];
+    let mut sides = [(0, 0.0, 0.0, 0.0); 2];
+    let near = a.center;
+    for (k, (shape, path, n)) in [(sa, a, n), (sb, b, -n)].into_iter().enumerate() {
+        let (x, pose, w) = (solid(shape), path.at(t), path.turn);
+        // Seen from near by: far from the origin of the world, rounding would take away what is between them.
+        let center = path.center - near + path.way * (t - path.from);
+        let arm = pose.p - near - center;
+        // n . (w x r) = (n x w) . r, and the same for the acceleration.
+        let (speed, bend) = (n.cross(w), w * n.dot(w) - n * w.dot(w));
+        let local = |v: V3| (pose.q.conj().rotate(v), v.dot(arm));
+        let ((n1, n0), (v1, v0), (a1, a0)) = (local(n), local(speed), local(bend));
+        let (n0, v0) = (n0 + n.dot(center), v0 + n.dot(path.way));
+        let mut first = (f64::MIN, 0.0);
+        let points = x.points();
+        for (c, p) in corners[k].iter_mut().zip(points) {
+            *c = (n0 + n1.dot(*p), v0 + v1.dot(*p), a0 + a1.dot(*p));
+            if c.0 > first.0 {
+                first = (c.0, c.1);
+            }
+        }
+        sides[k] = (points.len(), first.0, first.1, w.norm().powi(3) * (arm.norm() + shape.bounding_radius()));
+    }
+    // The plane starts in the middle and goes as fast as both of them on average.
+    let even = 0.5 * (sides[0].2 - sides[1].2);
+    let gap = -(sides[0].1 + sides[1].1);
+    if gap <= 0.0 {
+        return 0.0;
+    }
+    let mut most = rest;
+    // What is found holds as long as the jerk was counted for. Counting it for less finds more, and that is counted then:
+    // the last one is on the safe side again.
+    for _ in 0..3 {
+        let mut soon = rest;
+        for (k, plane) in [even, -even].into_iter().enumerate() {
+            let (count, top, _, jerk) = sides[k];
+            for &(x, v, bend) in &corners[k][..count] {
+                let (left, v, bend) = (top - x + 0.5 * gap, v - plane, bend + jerk * most / 3.0);
+                let square = v * v + 2.0 * bend * left;
+                if square >= 0.0 {
+                    let under = v + square.sqrt();
+                    if under > 0.0 {
+                        soon = soon.min(2.0 * left / under);
+                    }
+                }
+            }
+        }
+        if soon >= rest && most >= rest {
+            break;
+        }
+        most = soon;
+    }
+    most
 }
 
 /// How far a shape reaches from its origin along `n`. A plane ends there.
@@ -469,7 +550,8 @@ fn ahead(s: &Shape, pose: &Pose, n: V3) -> f64 {
 }
 
 /// Contacts of two shapes that met on the way and left each other again before its end. `at` tells where they are
-/// after a part of the way. Returns the part after which they met, and how deep they got into each other.
+/// after a part of the way. Returns the part after which they met, and how deep they got into each other. There may be no
+/// contact that would keep them apart.
 pub fn collide_between(sa: &Shape, sb: &Shape, before: &Before, at: impl Fn(f64) -> (Pose, Pose), most: f64, out: &mut Vec<Hit>) -> Option<(f64, f64)> {
     let from = out.len();
     let look = |t: f64, out: &mut Vec<Hit>| {
@@ -505,8 +587,9 @@ pub fn collide_between(sa: &Shape, sb: &Shape, before: &Before, at: impl Fn(f64)
     let first = out[from..].iter().min_by(|x, y| x.gap.total_cmp(&y.gap)).copied()?;
     let was = first.n.dot(before.b.p - before.a.p) - ahead(sa, &before.a, first.n) - ahead(sb, &before.b, -first.n);
     if was < -most {
+        // No contact on that side can keep them apart. But if they get far into each other, that must be known.
         out.truncate(from);
-        return None;
+        return (deepest > 0.25 * sa.inner_radius().min(sb.inner_radius())).then_some((hi, deepest));
     }
     Some((hi, deepest))
 }
@@ -931,5 +1014,65 @@ mod tests {
                 assert!((s.pose[1].p.z - 0.002).abs() < 1e-5, "{shape:?} at {speed} m/s: {}", s.pose[1].p.z);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// Far from the origin of the world, too.
+    #[test]
+    fn what_is_apart_far_away_meets_in_time() {
+        let x = 2f64.powi(40);
+        let path = |x: f64, way: f64| {
+            let p = V3::X * x;
+            Path { from: 0.0, start: Pose { p, q: Quat::IDENTITY }, center: p, way: V3::X * way, turn: V3::ZERO }
+        };
+        let (a, b) = (path(x, 0.0), path(x + 1639.0 / 4096.0, -1.0 / 4096.0));
+        let s = Shape::Box { half: v3(0.2, 0.2, 0.2) };
+        assert!((apart_for(&s, &a, &s, &b, 0.0, V3::X, 1.0) - 0.6).abs() < 1e-9);
+    }
+
+    /// Boxes and meshes that turn and fly at random stay apart for as long as `apart_for` says.
+    #[test]
+    fn what_is_apart_stays_apart_for_that_long() {
+        let mut seed = 5u64;
+        let mut u = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 11) as f64 / 4503599627370496.0 - 1.0
+        };
+        let mut v = |size: f64| v3(u(), u(), u()) * size;
+        let points: Vec<V3> = (0..40).map(|_| v(1.0).unit_or(V3::X) * 0.1).collect();
+        let shapes = [
+            Shape::Box { half: v3(0.1, 0.05, 0.02) },
+            Shape::Box { half: v3(0.01, 0.2, 0.01) },
+            Shape::Hull(Arc::new(crate::hull::Hull::new(&points, 40).unwrap().0)),
+        ];
+        let (mut checked, mut longest) = (0, 0.0f64);
+        for i in 0..6000 {
+            let (sa, sb) = (&shapes[i % 3], &shapes[i / 3 % 3]);
+            let mut path = |far: f64| {
+                let p = v(far);
+                Path { from: 0.0, start: Pose { p, q: Quat::from_rotvec(v(3.0)) }, center: p + v(0.1), way: v(0.1), turn: v(1.5) }
+            };
+            let (a, b) = (path(0.0), path(0.2));
+            let t = 0.1 * (i % 7) as f64;
+            let (gap, Some(n)) = gap_between(sa, &a.at(t), sb, &b.at(t)) else { continue };
+            if gap <= 0.0 {
+                continue;
+            }
+            let free = apart_for(sa, &a, sb, &b, t, n, 1.0 - t);
+            assert!(free > 0.0 && free <= 1.0 - t);
+            for k in 0..=20 {
+                let t = t + free * k as f64 / 20.0;
+                let (pa, pb) = (a.at(t), b.at(t));
+                let left = n.dot(pb.p - pa.p) - ahead(sa, &pa, n) - ahead(sb, &pb, -n);
+                assert!(left > -1e-12, "{left} after {k}/20 of {free}");
+            }
+            (checked, longest) = (checked + 1, longest.max(free));
+        }
+        assert!(checked > 1000 && longest > 0.5, "{checked} {longest}");
     }
 }

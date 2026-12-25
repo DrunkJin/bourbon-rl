@@ -278,6 +278,9 @@ pub unsafe extern "C" fn rl_model_options(
             1 => Integrator::Rk4,
             other => return Err(format!("unknown integrator {other}")),
         };
+        if solver_iterations > 100_000 {
+            return Err(format!("solver_iterations must be at most 100000, got {solver_iterations}"));
+        }
         m.solver_iterations = solver_iterations.max(1);
         m.self_collision = self_collision != 0;
         Ok(())

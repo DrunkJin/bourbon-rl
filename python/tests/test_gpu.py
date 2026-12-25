@@ -1,5 +1,6 @@
 """The graphics chip must do what the processor does, within single precision."""
 import os
+import sys
 
 import numpy as np
 import pytest
@@ -375,3 +376,70 @@ def test_only_the_learning_on_the_gpu(tmp_path):
     env = bb.make(Stay, 64)
     assert len(bb.train(env, 2, device="gpu", dir=tmp_path, verbose=False).history) == 2
     assert "(" in bb.gpu_name()
+
+
+def heap(masses, sizes, gap, shift=0.0, count=16):
+    w = bb.World(dt=0.004, ground=True)
+    for i, (m, s) in enumerate(zip(masses, sizes)):
+        w.body(f"b{i}", at=(shift * i, 0, gap + (gap + s) * i + s / 2), free=True).box((s, s, s), mass=m)
+    return bb.Sim(w, count, device="gpu")
+
+
+def test_a_tower_of_eight_boxes_stands():
+    s = heap([1.0] * 8, [0.2] * 8, 0.01, shift=0.02)
+    v = s.read("v")
+    v += np.random.default_rng(3).normal(0, 0.02, v.shape)
+    s.write(np.ones(16, bool), s.read("q"), v)
+    s.step(substeps=300)
+    z = s.read("q").reshape(16, 8, 7)[..., 2]
+    assert np.abs(z - (0.1 + 0.2 * np.arange(8))).max() < 0.01
+
+
+def test_heavy_bodies_on_light_ones_gain_no_energy():
+    mass, size = np.array([0.1, 100.0] * 3), [0.15, 0.2] * 3
+    s = heap(mass, size, 0.1, shift=0.03)
+    last = None
+    for _ in range(250):
+        s.step()
+        q, v = (s.read(x).astype(float).reshape(16, 6, -1) for x in "qv")
+        moving = (v[..., :3] ** 2).sum(-1) / 2 + np.array(size) ** 2 / 12 * (v[..., 3:] ** 2).sum(-1)
+        energy = (mass * (moving + 9.81 * q[..., 2])).sum(1)
+        # As much as lifts all bodies by 2 mm.
+        assert last is None or (energy - last).max() < mass.sum() * 9.81 * 0.002
+        last = energy
+
+
+def test_a_pair_of_still_shapes_changes_nothing():
+    w = bb.load_mjcf("""<mujoco><worldbody>
+        <body name="wall"><geom name="a" type="box" size=".5 .5 .5" pos="3 0 .5"/></body>
+        <body name="shelf"><geom name="b" type="box" size=".5 .5 .5" pos="3.4 0 .5"/></body>
+        <body name="cart" pos="0 0 1"><joint name="x" type="slide" axis="1 0 0"/><joint name="z" type="slide" axis="0 0 1"/>
+          <geom name="c" type="sphere" size=".1" mass="1"/></body>
+        </worldbody><contact><pair geom1="a" geom2="b"/><pair geom1="a" geom2="c"/></contact></mujoco>""", ground=False)
+    for s in both(w):
+        s.write(np.ones(COPIES, bool), s.read("q"), np.tile([1.0, 0.0], (COPIES, 1)))
+        s.step(substeps=100)
+        t = 100 * w.dt
+        assert np.abs(s.read("q")[:, 0] - t).max() < 1e-4
+        assert np.abs(s.read("v")[:, 1] + 9.81 * t).max() < 1e-3
+
+
+def test_crowded_copies_get_as_much_room_as_the_chip_has():
+    """Room for twice as many contacts is more than some chips can build a program for."""
+    w, d = bb.World(dt=.004), .35
+    w.fixed.box((2, 2, .2), at=(0, 0, -.1))
+    for a in np.arange(4) * np.pi / 2:
+        w.fixed.box((.2, 2, 6), at=((d + .1) * np.cos(a), (d + .1) * np.sin(a), 3), rotation=bb.euler(0, 0, a))
+    for i in range(12):
+        w.body(f"b{i}", at=((i % 2 - .5) * .3, (i // 2 % 2 - .5) * .3, .15 + .22 * (i // 4)), free=True).box((.16,) * 3, mass=1)
+    sim = bb.Sim(w, 64, device="gpu")
+    v = np.random.default_rng(2).normal(0, 1.5, (64, sim.nv))
+    sim.write(np.ones(64, bool), np.tile(sim.q0, (64, 1)), v)
+    for _ in range(300):
+        try:
+            sim.step()
+        except bb.Error as e:  # Direct3D 12 allows 4096 registers for one copy, which is less than this heap needs.
+            assert sys.platform == "win32" and "contacts at a time" in str(e) and "fewer bodies" in str(e), e
+            return
+        q = sim.read("q")
+    assert np.isfinite(q).all() and (q[:, 2::7] > 0).all() and (np.abs(q[:, 0::7]) < d).all()

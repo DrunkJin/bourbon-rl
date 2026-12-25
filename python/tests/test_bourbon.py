@@ -302,6 +302,13 @@ def test_choices_learn_and_survive_saving(tmp_path):
     assert bb.check(cls, seconds=1, verbose=False) == []
     run = bb.train(cls, 40, num_envs=64, dir=tmp_path, verbose=False)
     policy = bb.Policy.load(run.path)
+    ones = np.ones((3, policy.obs_dim), np.float32)
+    for source in (run, run.path, str(run.path / "latest.policy")):
+        assert np.array_equal(bb.Policy(source)(ones), policy(ones))
+    with pytest.raises(bb.Error, match="nowhere"):
+        bb.Policy("nowhere")
+    with pytest.raises(TypeError):
+        bb.Policy(None)
     actions = policy(np.random.default_rng(0).normal(size=(500, 3)))
     assert set(np.unique(actions[:, 0])) <= {0, 1, 2} and set(np.unique(actions[:, 1])) <= {0, 1}
     # Standing still costs 1 per step for 60 steps.
@@ -419,6 +426,136 @@ def test_roles_have_their_own_sizes_and_rows():
     assert trunc["left"].shape == (6,) and trunc["left"].all() and trunc["right"].all()
     with pytest.raises(ValueError, match="right, left"):
         env.step({"right": np.zeros((3, 1))})
+
+
+def test_likely_mistakes_are_named():
+    def cart(**joint):
+        w = bb.World()
+        w.body("cart", at=(0, 0, 1)).hinge("j", **joint).sphere(.1, mass=1)
+        w.motor("j", force=1)
+        return w
+
+    part = bb.World().body("part")
+    sim = bb.Sim(cart(), 2)
+    for call, error, words in [
+        (lambda: part.box((-.1, .1, .1)), ValueError, "'part': the edges of a box must be more than 0"),
+        (lambda: part.box(.1), ValueError, "'part': a box needs three edge lengths"),
+        (lambda: part.sphere(float("nan")), ValueError, "'part': the radius must be more than 0, not nan"),
+        (lambda: part.cylinder((0, 0, 0), (0, 0, 1), -.1), ValueError, "'part': the radius"),
+        (lambda: part.hinge("j", axis=(0, 0, 0)), ValueError, "'j': the axis must not be zero"),
+        (lambda: bb.World().body("a", free=True).hinge("k"), ValueError, "'a' is free"),
+        (lambda: bb.World().body("a", rotation=(0, 0, 1)), ValueError, "bb.euler"),
+        (lambda: bb.World().body("a", parent="b"), TypeError, "parent must be what body"),
+        (lambda: sim.step(substeps=-1), ValueError, "substeps must be a whole number of at least 1, not -1"),
+        (lambda: sim.step(substeps=2.5), ValueError, "substeps"),
+        (lambda: bb.World(solver_iterations=-1), ValueError, "solver_iterations must be a whole number from 1"),
+        (lambda: bb.World(solver_iterations=10_737_418_236), ValueError, "solver_iterations"),
+        (lambda: sim.read("pos"), ValueError, "available: q, v, position"),
+        (lambda: bb.task(cart(), seconds=0), ValueError, "seconds"),
+        (lambda: bb.train("cartpole", 0), ValueError, "iterations must be at least 1, not 0"),
+        (lambda: bb.train("cartpole", 1, num_envs=0), ValueError, "num_envs must be at least 1"),
+        (lambda: bb.evaluate("cartpole", "random", 0), ValueError, "episodes must be at least 1"),
+    ]:
+        with pytest.raises(error, match=words):
+            call()
+    w = bb.World()
+    w.body("a", free=True).sphere(.1, mass=1, color=(255, 0, 0))
+    with pytest.raises(ValueError, match="from 0 to 1"):
+        bb.Sim(w)
+
+    class Turn:
+        seconds = 3
+
+        def observe(self, s):
+            return [s.q]
+
+        def reward(self, s):
+            return s.angle("j")
+
+    class Forgot(Turn):
+        def reward(self, s):
+            s.angle("j")
+
+    class Number(Turn):
+        def terminated(self, s):
+            return s.angle("j") + .5
+
+    class ZeroOrOne(Turn):
+        def terminated(self, s):
+            return np.zeros(len(s.q), int)
+
+    found = " ".join(text for _, text in bb.check(bb.task(cart(limits=(-90, 90)))(Turn), verbose=False))
+    assert "np.radians" in found and "@bb.task(world, seconds=3)" in found
+    with pytest.raises(TypeError, match="give the class itself, Turn"):
+        bb.make(Turn())
+    for cls, words in ((Forgot, "returned nothing"), (Number, "must return True or False")):
+        with pytest.raises(ValueError, match=words):
+            bb.make(bb.task(cart())(cls), 2).step(np.zeros((2, 1)))
+    bb.make(bb.task(cart())(ZeroOrOne), 2).step(np.zeros((2, 1)))
+
+
+def test_a_zero_is_no_missing_value(tmp_path):
+    def rewards(**k):
+        return [h["reward_per_step"] for h in bb.train("cartpole", 2, num_envs=32, dir=tmp_path, verbose=False, **k).history]
+
+    assert rewards(seed=0) != rewards(seed=1) and rewards(seed=0) == rewards(seed=0)
+
+    def spread(**k):  # Of the choices after updates in which all rewards are equal: only entropy acts.
+        l = bb.Learner(1, choices=(2,), num_envs=64, horizon=8, learning_rate=.01, **k)
+        for _ in range(3):
+            for _ in range(8):
+                l.act(np.ones((64, 1)))
+                l.record(np.zeros(64), np.ones(64, bool), np.zeros(64, bool), np.ones((64, 1)))
+            l.update(np.ones((64, 1)))
+        l.save(tmp_path / "p.policy")
+        return (tmp_path / "p.policy").read_bytes()
+
+    assert spread(entropy=0) != spread() and spread(entropy=0.01) == spread()
+    for name in ("horizon", "minibatches", "epochs", "clip", "learning_rate", "target_kl"):
+        with pytest.raises(ValueError, match=f"{name} must be more than 0"):
+            bb.Learner(3, 1, **{name: 0})
+    with pytest.raises(ValueError, match="built in are cartpole"):
+        bb.train("cartpol", 1)
+    with pytest.raises(ValueError, match="nan or inf"):
+        bb.Learner(3, 1).policy()(np.full((1, 3), np.nan))
+    (tmp_path / "cut.xml").write_text("<mujoco><worldbody>")
+    for load in (bb.load_mjcf, bb.load_urdf):
+        with pytest.raises(ValueError, match="cut.xml is not complete XML"):
+            load(tmp_path / "cut.xml")
+
+
+def test_a_resumed_run_keeps_its_log_and_a_wrong_network_is_explained(tmp_path):
+    def rows(name="log.csv"):
+        return [line.split(",")[0] for line in (tmp_path / name).read_text().splitlines()]
+
+    w = bb.World()
+    w.body("cart", at=(0, 0, 1)).slide("x", axis="x").box((.4, .2, .2), mass=1)
+    w.motor("x", force=5)
+
+    class Slide:
+        seconds = 1
+
+        def observe(self, s):
+            return [s.q, s.v]
+
+        def reward(self, s):
+            return -np.abs(s.angle("x"))
+
+    class Measured(Slide):
+        def metrics(self, s):
+            return {"far": np.abs(s.angle("x"))}
+
+    plain, measured = bb.task(w)(Slide), bb.task(w)(Measured)
+    o = dict(num_envs=16, horizon=8, verbose=False)
+    run = bb.train(plain, 2, dir=tmp_path, **o)
+    bb.train(plain, 1, dir=tmp_path, resume=run, **o)
+    assert rows() == ["iteration", "1.0", "2.0", "3.0"]
+    bb.train(measured, 1, dir=tmp_path, resume=run, **o)  # Has one column more.
+    assert rows() == ["iteration", "4.0"] and len(rows("log-1.csv")) == 4
+    with pytest.raises(bb.Error, match=r"hidden=\(64, 64\), not \(32,\)"):
+        bb.train(plain, 1, dir=tmp_path / "b", resume=run, hidden=(32,), **o)
+    with pytest.raises(bb.Error, match="takes 2 observations and gives 1 outputs, but this task has 5 and 1"):
+        bb.train("cartpole", 1, dir=tmp_path / "c", resume=run, verbose=False)
 
 
 def test_roles_train_separately_save_and_resume(tmp_path):
@@ -768,3 +905,49 @@ def test_wrong_layer_sizes_are_said(hidden, error):
 def test_one_number_is_one_hidden_layer():
     c = _config(4, 1, 0, dict(hidden=64))
     assert (c.hidden_units, c.hidden_layers) == (64, 1)
+
+
+def test_training_stops_after_the_given_time(tmp_path):
+    w = bb.World()
+    w.body("cart", at=(0, 0, .2)).slide("x").box((.2, .2, .2), mass=1)
+    w.motor("x", force=5)
+
+    @bb.task(w)
+    class Center:
+        def observe(self, s):
+            return [s.q, s.v]
+
+        def reward(self, s):
+            return 1 - np.abs(s.q[:, 0])
+
+    begin = time.monotonic()
+    for task in ("cartpole", Center):
+        run = bb.train(task, minutes=.02, num_envs=16, dir=tmp_path / ("a" if task is Center else "b"), verbose=False)
+        assert 1 <= len(run.history) < 10_000 and (run.path / "latest.policy").exists()
+    assert time.monotonic() - begin < 20
+    with pytest.raises(ValueError, match="more than 0"):
+        bb.train(Center, minutes=0)
+
+
+def test_check_names_a_body_that_cannot_move():
+    w = bb.World()
+    w.body("ball", at=(0, 0, 1)).sphere(.1, mass=1)
+    w.body("cart", at=(0, 3, .2)).slide("x").box((.2, .2, .2), mass=1)
+    w.motor("x", force=5)
+
+    @bb.task(w)
+    class Watch:
+        def observe(self, s):
+            return [s.q, s.v]
+
+        def reward(self, s):
+            return s.body("ball").position[:, 2]
+
+    found = bb.check(Watch, seconds=.2, verbose=False)
+    assert any("'ball'" in text and "free=True" in text for _, text in found)
+    assert not any("'cart'" in text for _, text in found)
+
+
+def test_mistakes_in_masses_name_the_body():
+    with pytest.raises(ValueError, match="body 'ball': mass must be 0 or more, not -1"):
+        bb.World().body("ball", free=True).sphere(.1, mass=-1)

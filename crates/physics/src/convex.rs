@@ -30,12 +30,20 @@ impl<'a> Solid<'a> {
         let box_points = std::array::from_fn(|i| v3(p[i].x * half.x, p[i].y * half.y, p[i].z * half.z));
         Solid { hull: &CUBE, box_points, half: Some(half) }
     }
-    fn points(&self) -> &[V3] {
+    pub fn points(&self) -> &[V3] {
         if self.half.is_some() { &self.box_points } else { &self.hull.points }
     }
     pub fn plane(&self, f: usize) -> (V3, f64) {
         let (n, d) = self.hull.planes[f];
         (n, self.half.map_or(d, |h| n.x.abs() * h.x + n.y.abs() * h.y + n.z.abs() * h.z))
+    }
+    /// Outward direction that parts an edge of this solid from one of another solid, in the world.
+    pub fn across(&self, a: &Pose, i: usize, other: &Solid, b: &Pose, k: usize) -> V3 {
+        let (e, o) = (&self.hull.edges[i], &other.hull.edges[k]);
+        let along = |s: &Solid, p: &Pose, e: &crate::hull::Edge| p.q.rotate(s.points()[e.b] - s.points()[e.a]);
+        let n = along(self, a, e).cross(along(other, b, o)).unit_or(V3::ZERO);
+        let out = a.q.rotate(self.hull.planes[e.left].0 + self.hull.planes[e.right].0);
+        if n.dot(out) < 0.0 { -n } else { n }
     }
     fn inner(&self) -> f64 {
         self.half.map_or(self.hull.inner, |h| h.x.min(h.y).min(h.z))
@@ -390,7 +398,9 @@ fn along_best_axis(
                 continue;
             }
             let Some(found) = cross(i, k) else { continue };
-            if found.0 > best.0 {
+            // Where faces beside an edge are almost level, rounding may take one for an outermost edge that is not.
+            let n = found.1;
+            if found.0 > best.0 && (found.0 <= gap || n.dot(last_along(bp, -n) - last_along(ap, n)) >= found.0 - 1e-6) {
                 best = found;
             }
         }

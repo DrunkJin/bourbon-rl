@@ -639,6 +639,9 @@ impl Model {
         if let Some(own) = &mut self.own_pairs {
             own.sort_by_key(|p| (p.0, p.1));
             own.dedup_by_key(|p| (p.0, p.1));
+            // Two bodies that nothing lets move have nothing to solve.
+            let moving = |geom: usize| self.body_last_dof[self.geoms[geom].body].is_some();
+            own.retain(|p| moving(p.0) || moving(p.1));
             self.pairs.extend(own.iter().map(|p| (p.0, p.1)));
             self.pair_friction.extend(own.iter().map(|p| p.2));
             self.find_reach();

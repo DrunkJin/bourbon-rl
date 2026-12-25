@@ -128,7 +128,8 @@ int rl_sim_move(rl_sim *, const double *velocities, size_t velocities_len);
 int rl_sim_wrench(rl_sim *, const double *wrench, size_t wrench_len);
 void rl_sim_free(rl_sim *);
 
-/* ---- Learning. A zeroed rl_config means defaults. threads = 0 uses all cores. ---- */
+/* ---- Learning. Every 0 in rl_config means the default, also seed (1) and entropy; for no entropy bonus at
+ * all give 1e-30. threads = 0 uses all cores. ---- */
 typedef struct {
     size_t envs, horizon, epochs, minibatches, hidden_units, hidden_layers, threads;
     uint64_t seed;

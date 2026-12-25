@@ -109,7 +109,7 @@ run.record("balance.html")              # a 3D replay in one file; .mp4 makes a 
 | Buttons instead of motors | `choices = {"move": ["left", "stay", "right"]}` and `s.chose("move", "left")` |
 | Free-form control | `actions = 2`, then `control(self, s)` reads `s.action`, calls `s.push("ball", force, torque)` in world axes, or returns motor commands |
 | Players sharing one policy | `@bb.task(world, agents=2)`: `observe(self, s, me)`, `reward(self, s, me)` |
-| Roles with their own policies | `@bb.task(world, roles={"tagger": 1, "runner": 2})`: `observe(self, s, role, me)`, `reward(self, s, role, me)` |
+| Roles with their own policies | `@bb.task(world, roles={"tagger": 1, "runner": 2})`: `observe(self, s, role, me)`, `reward(self, s, role, me)`. Each role needs `actions = {"tagger": 2, "runner": 2}` or `choices` by role, and `control` turns them into forces, see [tag.py](examples/tag.py). `bb.evaluate(Tag, {"tagger": run.policy["tagger"], "runner": "random"})` mixes them |
 | Camera | `view = 8` (meters), `camera(self, s)` returns the point to look at, `goal(self, s)` a point to mark |
 
 ### MuJoCo files
@@ -133,6 +133,9 @@ which include the Ant, Half Cheetah, Hopper, Walker, and Humanoid files of Gymna
 run = bb.train(Balance)                         # saved in runs/Balance
 more = bb.train(Balance, resume=run)            # or resume="runs/Balance"
 bb.evaluate(Balance, more, episodes=200, seed=5, threads=2)
+bb.evaluate(Balance, "runs/Balance")            # in another program: name the folder
+action = bb.Policy("runs/Balance")(obs)         # use the network by hand
+bb.train(Balance, minutes=5)                    # stop after a time; or iterations=300
 ```
 
 `seed` drives `reset` and `"random"`. If `reset` uses no randomness, a trained policy plays the same
@@ -148,18 +151,20 @@ episode every time. `threads` works in `train`, `evaluate`, `check`, `show`, and
 
 ### Examples
 
+Each was trained three times from different seeds (sumo 13 times). A range covers all of them; a single number held every time.
+
 | | | Trained result |
 |---|---|---|
 | [jump_2d.py](examples/jump_2d.py) | 2D platform game with buttons | 0 falls in 100 games |
 | [pong.py](examples/pong.py) | Pong with buttons, a policy for each side | each side wins 100 of 100 games against random play |
 | [throw.py](examples/throw.py) | a robot arm swats a ball thrown at it | hits 100 of 100 balls (random actions: 11) |
 | [lander.py](examples/lander.py) | land a craft on a pad with three on/off engines | 100 soft landings in 100 (random actions: 0) |
-| [crawler.py](examples/crawler.py) | a URDF robot crawls over bumps, then trains further from its saved run | 0.2 m, then 1.5 m in 10 s |
-| [hound.py](examples/hound.py) | a four-legged robot from an MJCF file learns to run | 0 falls in 100 runs, 31 m in 10 s (random actions: falls 99 times) |
-| [ferry_2d.py](examples/ferry_2d.py) | 2D game: ride a ferry and a lift to the top | gets there in 95 of 100 games (random actions: 0) |
-| [sumo.py](examples/sumo.py) | two players push each other out of a ring | 944 wins, 0 losses against random play |
-| [tag.py](examples/tag.py) | one tagger and two runners, each role with its own policy | trained tagger catches 1.98 of 2 random runners |
-| [car.py](examples/car.py) | steer a car to a goal | arrives in 98% of 200 drives |
+| [crawler.py](examples/crawler.py) | a URDF robot crawls over bumps, then trains further from its saved run | 0.8 to 1.2 m in 10 s, then 1.8 to 3.1 m |
+| [hound.py](examples/hound.py) | a four-legged robot from an MJCF file learns to run | 0 falls in 100 runs, 30 to 35 m in 10 s (random actions: falls 99 times) |
+| [ferry_2d.py](examples/ferry_2d.py) | 2D game: ride a ferry and a lift to the top | gets there in 85 to 94 of 100 games (random actions: 0) |
+| [sumo.py](examples/sumo.py) | two players push each other out of a ring | wins 92 to 100% of the rounds against random play, all of them in 11 of 13 trainings |
+| [tag.py](examples/tag.py) | one tagger and two runners, each role with its own policy | trained tagger catches 1.7 to 2.0 of 2 random runners |
+| [car.py](examples/car.py) | steer a car to a goal | arrives in 99 to 100% of 200 drives |
 | [hopper_2d.py](examples/hopper_2d.py) | one-legged 2D hopper | 0 falls in 100 episodes |
 
 Built-in tasks: `cartpole`, `arm`, `drone`, `quadruped`, `quadruped-rough`, `biped`, `biped-rough`.
@@ -186,6 +191,8 @@ newest. Any saved policy can be recorded later: `bourbon record biped runs/biped
   cannot be copied, or a `VectorEnv` that restarts in the same step. Observations are flattened, there are no
   convolutions for images, and actions from -1 to 1 cover the action space. `live` and `record` need a bourbon world.
 - **Our tasks in other Gymnasium libraries**: `bb.to_gym(Balance)` or, vectorized, `bb.to_gym(Balance, 64)`.
+- **Physics alone**: `sim = bb.Sim(world, 4096)`, then `sim.step(ctrl, substeps=5)` with `ctrl` of shape
+  (4096, motors), and `sim.read("q")`, `"v"`, `"position"`, or `"contact"`. `sim.write(mask, q, v)` sets a state.
 - **Your own loop**: `bb.Learner(obs_dim, act_dim)` or `bb.Learner(obs_dim, choices=(3,))` is PPO alone.
   `help(bb.Learner)` shows the loop and every array shape.
 - **Game engines, browsers, robots**: `run.policy.export("walk.onnx")`, or `bourbon export runs/biped --out walk.onnx`,
@@ -211,13 +218,13 @@ Physics steps per second on an Apple M1, 256 copies of each scene, 4 ms time ste
 
 | | bourbon, 1 thread | MuJoCo 4.2.0, 1 thread | bourbon, 8 threads | MuJoCo, 8 threads |
 |---|---|---|---|---|
-| Arm with 7 joints | **2,042,000** | 505,000 | **6,078,000** | 2,552,000 |
-| Four-legged robot on the ground | **280,000** | 139,000 | **1,158,000** | 652,000 |
-| Tower of five loose boxes | **205,000** | 147,000 | **869,000** | 709,000 |
+| Arm with 7 joints | **2,042,000** | 505,000 | **5,914,000** | 2,556,000 |
+| Four-legged robot on the ground | **277,000** | 139,000 | **1,151,000** | 657,000 |
+| Tower of five loose boxes | **204,000** | 147,000 | **853,000** | 718,000 |
 
 | | bourbon | MuJoCo |
 |---|---|---|
-| Installed size, without numpy | 7.3 MB (2.0 MB without the GPU part), 2 MB more on x86 | 43.5 MB |
+| Installed size, without numpy | 7.1 MB (2.4 MB without the GPU part), 4 MB more on x86 | 43.5 MB |
 | Start of Python to first step, without Python and numpy | 0.02 s | 0.06 s |
 
 More scenes on one thread, 16 copies: how many times as fast bourbon is. The piles are 12 random models each, with masses
@@ -225,12 +232,25 @@ from 0.2 to 5 kg; in brackets the 95 % interval over models.
 
 | | MuJoCo, elliptic cones | MuJoCo, pyramids (its default) |
 |---|---|---|
-| Robot of [hound.py](examples/hound.py), whose own parts can collide, random commands | 2.2x | 1.9x |
-| 3 to 10 boxes on top of each other | 1.30x (1.24 to 1.37) | 1.42x (1.35 to 1.49) |
-| 8 boxes, balls, and capsules on the floor | 1.01x (0.95 to 1.07) | 1.01x (0.96 to 1.08) |
-| 16 of them between four walls | 0.99x (0.96 to 1.03) | 0.91x (0.89 to 0.94) |
+| Robot of [hound.py](examples/hound.py), whose own parts can collide, random commands | 2.1x | 1.9x |
+| 3 to 10 boxes on top of each other | 1.29x (1.23 to 1.36) | 1.40x (1.33 to 1.48) |
+| 8 boxes, balls, and capsules on the floor | 1.10x (1.06 to 1.13) | 1.10x (1.07 to 1.13) |
+| 16 of them between four walls | 1.16x (1.12 to 1.21) | 1.08x (1.04 to 1.11) |
 
 Measure it yourself: `PYTHONPATH=python python benchmarks/speed.py --mujoco` and `benchmarks/piles.py`.
+
+Training on Macs with Apple chips uses their matrix units, through a library of macOS. Whole training runs on an M1, physics
+included, in iterations per second:
+
+| | own vector code only | with matrix units | |
+|---|---|---|---|
+| cartpole | 99 | 126 | 1.27x |
+| arm | 24.7 | 33.1 | 1.34x |
+| quadruped | 3.55 | 5.43 | 1.46x |
+| biped-rough | 2.26 | 3.11 | 1.39x |
+
+`BOURBON_OWN_PRODUCTS=1` in the environment turns them off. The same seed gives the same policy each time, but not the same one
+with and without them.
 
 On x86 the wheels bring two builds and load the one for AVX2 where it can run. One thread of an Intel Xeon 8573C
 steps the three scenes of the table at 2,403,000, 245,000, and 188,000, and MuJoCo at 413,000, 114,000, and 125,000.
@@ -242,7 +262,7 @@ bb.train(Walk, num_envs=8192, device="gpu")     # also in make, evaluate, to_gym
 ```
 
 Physics and learning then run on the graphics chip.
-`bb.gpu_name()` tells which chip is used and how:
+`bb.gpu_name()` tells which chip is used and how, or raises `bb.Error` if there is none:
 
 | Chip | Runs through |
 |---|---|
@@ -250,13 +270,14 @@ Physics and learning then run on the graphics chip.
 | NVIDIA | CUDA, when `pip install "bourbon-rl[cuda]"` or the CUDA toolkit is there; otherwise Vulkan or Direct3D 12 |
 | AMD, Intel | Vulkan or Direct3D 12 |
 
-Physics steps per second on the same M1, 16,384 copies:
+Physics steps per second on the same M1, 1,000 steps of 16,384 copies (`benchmarks/speed.py --gpu`). Earlier versions of
+this table came from runs so short that the chip had not slowed down yet, and showed up to 30 million for the arm:
 
 | | 8 CPU threads | M1 GPU | |
 |---|---|---|---|
-| Arm with 7 joints | 7,869,000 | **30,531,000** | 3.9x |
-| Four-legged robot on the ground | 1,572,000 | **2,332,000** | 1.5x |
-| Tower of five loose boxes | 799,000 | **1,225,000** | 1.5x |
+| Arm with 7 joints | 7,138,000 | **12,793,000** | 1.8x |
+| Four-legged robot on the ground | 1,059,000 | **2,341,000** | 2.2x |
+| Tower of five loose boxes | 686,000 | **1,646,000** | 2.4x |
 
 On a Kaggle machine with an NVIDIA Tesla T4, the robot of [hound.py](examples/hound.py) holding its start pose (version 0.1.4):
 
@@ -269,15 +290,19 @@ Seconds per training iteration of [hound.py](examples/hound.py) on the M1 (128 x
 
 | Environments | All on the CPU | Only learning on the GPU | All on the GPU |
 |---|---|---|---|
-| 1,024 | 0.71 | **0.66** | 1.47 |
-| 4,096 | 3.12 | **2.74** | 2.88 |
-| 8,192 | 6.93 | 5.82 | **5.15** |
+| 1,024 | **0.47** | 0.60 | 1.39 |
+| 4,096 | **1.92** | 2.28 | 2.56 |
+| 8,192 | **4.06** | 4.76 | 4.44 |
 
-- With few environments, keep the physics on the CPU: `bb.train(bb.make(Walk, 1024), device="gpu")`.
+- On this Mac, training runs fastest on the CPU alone, which is the default. The graphics chip is for machines whose CPU is
+  slow next to it, like the one with the T4, where only physics was timed. `bb.train(bb.make(Walk, 1024), device="gpu")` keeps the physics on the CPU.
 - Your task code (`observe`, `reward`, ...) stays on the CPU.
 - Numbers have single precision, and hard impacts are solved with fewer passes than on the CPU.
   Fast boxes and meshes can still pass through thin things there, and bounces in several places at once
   can gain energy. The CPU checks for both.
+  A step takes 10 passes by default, and up to 40 where bodies lie on each other. Towers of eight boxes stand;
+  for higher ones raise `solver_iterations`. On an M1, a dozen boxes in one heap fit; with 16 or more in it, a copy may need
+  more memory than the chip allows, and an error says so. Direct3D 12 allows less: a dozen boxes may be too many there.
   Learning takes the same steps as on the CPU. Rounding can
   still move a policy by some percent: PPO cuts off samples at a sharp edge, and one may fall on the other side.
 - It runs `@bourbon.task` classes with everything they can do, except `integrator="rk4"`. Built-in tasks

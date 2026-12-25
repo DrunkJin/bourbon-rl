@@ -4,6 +4,7 @@ import numpy as np
 from ._lib import Error
 from .env import join, make, parts, split
 from .gym import is_gym
+from .world import HINGE
 
 
 def check(task, seconds=4, num_envs=32, seed=1, verbose=True, threads=0):
@@ -27,6 +28,11 @@ def check(task, seconds=4, num_envs=32, seed=1, verbose=True, threads=0):
 
 
 def _run(task, seconds, n, seed, threads, say):
+    for name in ("seconds", "control_hz", "agents", "roles"):
+        if isinstance(task, type) and hasattr(task, "_bourbon") and not callable(getattr(task, name, max)) \
+                and getattr(task, name) != task._bourbon[name]:
+            say("warning", f"`{name}` inside the class has no effect; write "
+                           f"@bb.task(world, {name}={getattr(task, name)!r})")
     env = make(task, n, seed, threads)
     n = getattr(env, "worlds", env.num_envs)
     teams = parts(env)
@@ -37,7 +43,7 @@ def _run(task, seconds, n, seed, threads, say):
                      "use the `rng` argument for all randomness")
     if n > 1 and all(np.ptp(first[k].reshape(n, -1), axis=0).max() == 0 for k in teams):
         say("note", "every episode starts the same; use `rng` in reset() for variety, or "
-                    "evaluate() repeats one episode")
+                    "evaluate() repeats one episode with a trained policy")
     if hasattr(env, "sim"):
         _start_pose(env, say)
 
@@ -61,7 +67,10 @@ def _run(task, seconds, n, seed, threads, say):
                     if not np.isfinite(x).all():
                         i = int(np.argwhere(~np.isfinite(x.reshape(len(x), -1)))[0][1])
                         where = f" (observation column {i})" if what == "observe" else ""
-                        say("error", f"{what}{of} returned nan or inf at step {step + 1}{where}")
+                        row = int(np.argwhere(~np.isfinite(x.reshape(len(x), -1)))[0][0])
+                        say("error", f"{what}{of} returned nan or inf at step {step + 1}{where}, first in "
+                                     f"row {row}; look for a division by 0, or a root or logarithm of "
+                                     "a number below 0")
                         return
                 if term[k].any():
                     ended.add(k)
@@ -97,8 +106,17 @@ def _start_pose(env, say):
     """Contacts and limits at the start: a body stuck in the ground jumps at step one."""
     sim, world = env.sim, env.sim.world
     q = sim.read("q")
+    moves = {0: False}
+    for b in world.bodies[1:]:
+        moves[b.index] = bool(b.joints) or moves[b.parent.index]
+        if not moves[b.index] and any(s[4] for s in b.shapes):
+            say("warning", f"body {b.name!r} has a mass but nothing lets it move; for a loose body write "
+                           f"world.body({b.name!r}, free=True), or give it a hinge() or slide()")
     for b in world.bodies:
         for j in b.joints:
+            if j["kind"] == HINGE and max(-j["lo"], j["hi"]) > 12.6:
+                say("warning", f"joint {j['name']!r} may turn more than twice around; limits are in radians, "
+                               "so for degrees use np.radians()")
             if j["lo"] < j["hi"]:
                 x = q[:, sim.q_of[j["name"]]]
                 if (x < j["lo"] - 0.02).any() or (x > j["hi"] + 0.02).any():

@@ -384,10 +384,22 @@ impl Learner {
     pub fn resume(&mut self, path: &Path) -> io::Result<Vec<u32>> {
         let (p, state) = policy::load(path)?;
         if p.actor.sizes != self.policy.actor.sizes || p.choices != self.policy.choices {
-            let m = format!(
-                "network {:?} does not match this task and config {:?}",
-                p.actor.sizes, self.policy.actor.sizes
-            );
+            let (old, new) = (&p.actor.sizes, &self.policy.actor.sizes);
+            let ends = |s: &[usize]| (s[0], s[s.len() - 1]);
+            let m = if ends(old) != ends(new) {
+                format!(
+                    "it is for another task: it takes {} observations and gives {} outputs, but this task has {} and {}",
+                    old[0], old[old.len() - 1], new[0], new[new.len() - 1]
+                )
+            } else if old != new {
+                let hidden = |s: &[usize]| {
+                    let s: Vec<_> = s[1..s.len() - 1].iter().map(|n| n.to_string()).collect();
+                    format!("({}{})", s.join(", "), if s.len() == 1 { "," } else { "" })
+                };
+                format!("its network has hidden={}, not {}: train with the same", hidden(old), hidden(new))
+            } else {
+                format!("it chooses among {:?}, but this task among {:?}", p.choices, self.policy.choices)
+            };
             return Err(io::Error::new(io::ErrorKind::InvalidData, m));
         }
         self.policy = p;

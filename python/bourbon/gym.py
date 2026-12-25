@@ -90,7 +90,16 @@ class GymEnv(Env):
     def _row(self, obs):
         from gymnasium import spaces
         if isinstance(self.seen, spaces.Box):
-            return np.ravel(obs)
+            try:
+                x = np.asarray(obs, np.float32)
+            except (TypeError, ValueError):
+                x = None
+            if x is None or x.size != self.obs_dim:
+                got = f"{type(obs).__name__} {str(obs)[:60]}" if x is None else f"shape {x.shape}"
+                raise ValueError(f"{self.name}: expected an observation of shape {self.seen.shape}, got {got}. "
+                                 "reset() must return (observation, info), and step() (observation, reward, "
+                                 "terminated, truncated, info)")
+            return x.ravel()
         return spaces.flatten(self.seen, obs)
 
     def _rows(self, obs):

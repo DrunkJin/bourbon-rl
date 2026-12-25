@@ -272,6 +272,12 @@ impl Quat {
     }
     /// Rotation vector (axis * angle) to quaternion.
     #[inline]
+    /// The shorter turn that does the same, as an axis times its angle.
+    pub fn to_rotvec(self) -> V3 {
+        let (v, w) = if self.w < 0.0 { (-self.v, -self.w) } else { (self.v, self.w) };
+        let sine = v.norm();
+        v * if sine < 1e-9 { 2.0 } else { 2.0 * sine.atan2(w) / sine }
+    }
     pub fn from_rotvec(r: V3) -> Quat {
         let angle = r.norm();
         if angle < 1e-12 {
