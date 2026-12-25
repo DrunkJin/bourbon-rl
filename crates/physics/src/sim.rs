@@ -147,6 +147,7 @@ struct Best {
     joint_held: Vec<[Held<1>; 3]>,
     shift: Vec<f64>,
     shifted: bool,
+    too_deep: bool,
 }
 
 #[derive(Clone)]
@@ -207,6 +208,8 @@ pub struct Sim {
     /// Velocities that moved the bodies out of each other in the last step, if any did.
     shift: Vec<f64>,
     shifted: bool,
+    /// Did `find_sunk` find a pair that is worth stopping?
+    too_deep: bool,
     /// Was the last step solved more than once?
     again: bool,
     parts: Vec<Part>,
@@ -593,6 +596,7 @@ impl Sim {
             turn: vec![],
             parts: Vec::new(),
             shift: vec![],
+            too_deep: false,
             shifted: false,
             again: false,
             anchor: (0, V3::ZERO),
@@ -1314,7 +1318,7 @@ impl Sim {
                 if !better && self.best.sunk.is_finite() {
                     self.take_best();
                 }
-                if sunk.min(self.best.sunk) > SUNK {
+                if self.too_deep {
                     self.stop_at_hits();
                 }
                 return;
@@ -1322,6 +1326,7 @@ impl Sim {
             last = sunk;
             if better {
                 self.best.sunk = sunk;
+                self.best.too_deep = self.too_deep;
                 self.best.v.clone_from(&self.tree.v);
                 self.best.contacts.clone_from(&self.contacts);
                 self.best.joint_held.clone_from(&self.joint_held);
@@ -1434,6 +1439,7 @@ impl Sim {
         std::mem::swap(&mut self.joint_held, &mut best.joint_held);
         std::mem::swap(&mut self.shift, &mut best.shift);
         self.shifted = best.shifted;
+        self.too_deep = best.too_deep;
     }
 
     /// Put the contacts that `find_sunk` found among the others.
@@ -1592,7 +1598,17 @@ impl Sim {
     fn find_sunk(&mut self) -> f64 {
         self.look = self.look.wrapping_add(1);
         self.found.clear();
-        (0..self.fast.len()).fold(0.0, |sunk, i| self.find_sunk_pair(i).max(sunk))
+        self.too_deep = false;
+        let mut sunk = 0.0f64;
+        for i in 0..self.fast.len() {
+            let deep = self.find_sunk_pair(i);
+            let (a, b) = self.model.pairs[self.fast[i] as usize];
+            let thin = self.model.geoms[a].shape.inner_radius().min(self.model.geoms[b].shape.inner_radius());
+            // The deepest place may be on the way, not at its end.
+            self.too_deep |= deep > 0.25 * CUT * thin;
+            sunk = sunk.max(deep);
+        }
+        sunk
     }
 
     fn find_sunk_pair(&mut self, i: usize) -> f64 {
