@@ -20,6 +20,9 @@ pub struct Shader {
     pub touches: Vec<(usize, usize)>,
     /// Bodies that can be placed and moved.
     pub still: Vec<usize>,
+    /// Does `main_step` stop where chains of joints turn fast? Then the last row of the outputs has the steps still to do,
+    /// for `main_coast`.
+    pub coasts: bool,
 }
 
 /// Parts that cost time in every step, so they are written only once they are used.
@@ -29,6 +32,8 @@ pub struct Extras {
     pub bases: bool,
     /// Keep `PARTS` of the contacts in the state: the memory of a thread then has room for more contacts.
     pub roomy: bool,
+    /// Write `main_coast`: it takes longer to build than all the rest, and most worlds never need it.
+    pub coast: bool,
 }
 
 /// What the shader keeps of each contact and can keep elsewhere. `want` is the wanted velocity, then the inverse of what
@@ -296,7 +301,8 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     let wrench_at = nu;
     let move_at = nu + if extras.wrench { 6 * nb } else { 0 };
     let inputs = move_at + if extras.bases { 6 * still.len() } else { 0 };
-    let outputs = 13 * nb + 4 * touches.len() + 2 + m.nq + nv;
+    let left_at = 13 * nb + 4 * touches.len() + 2 + m.nq + nv;
+    let outputs = left_at + 1;
 
     let two = m.pairs.iter().any(|p| [p.0, p.1].iter().all(|g| !chains[m.geoms[*g].body].is_empty()));
     let mut s = String::from("struct Par { n: u32, steps: u32, more: u32, unused: u32 }\n");
@@ -321,7 +327,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     let looks = if (0..m.pairs.len()).any(|i| ints[pairs + 8 * i + 7] != 0) { LOOKS } else { 1 };
     for (name, x) in [
         ("DT", m.dt), ("ERP", 0.2), ("SLOP", 5e-4), ("MAX_PUSH", 1.0), ("BOUNCE_SPEED", 0.2), ("MARGIN", 0.01),
-        ("TOUCH", 1e-3), ("SPAN", span), ("PUSH_ERROR", physics::PUSH_ERROR), ("PUSH_LEAST", physics::PUSH_LEAST),
+        ("TOUCH", 1e-3), ("SPAN", span), ("SLOW", physics::SLOW), ("HURRY", physics::HURRY), ("COAST", physics::COAST), ("MUCH", physics::MUCH), ("PUSH_ERROR", physics::PUSH_ERROR), ("PUSH_LEAST", physics::PUSH_LEAST),
         ("TOLERANCE", TOLERANCE * (g * m.dt).max(1e-3)),
     ] {
         writeln!(s, "const {name} = {};", f(x)).unwrap();
@@ -330,7 +336,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         ("NQ", m.nq), ("NV", nv), ("NW", nv.max(1)), ("NPAIRS", m.pairs.len()), ("MAXC", most), ("WIDTH", width),
         ("DEPTH", deepest), ("NBASE", 13 * still.len()), ("NTOUCH", touches.len()), ("CHAIN", 0),
         ("LROW", lrow), ("PAIRS", pairs), ("PAIRF", 0), ("GEOMS", geom_at), ("COUNT", count_at),
-        ("KEYS", key_at), ("BASES", bases_at), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb), ("STACKED", STACKED),
+        ("KEYS", key_at), ("BASES", bases_at), ("LEFT", left_at), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb), ("STACKED", STACKED),
         ("PUSH_ITERATIONS", m.solver_iterations.div_ceil(4 * PASSES).max(1)),
         ("NLIMIT", limited.len()), ("NDRY", dry.len()), ("LIMITS", limit_at), ("LIMITF", limit_f), ("LWIDTH", limit_width),
         ("TREE", tree_at), ("LOOKS", looks), ("NSPIN", m.spins.len()), ("NFLIGHT", m.spins.len() + links.len()), ("NTREE", trees.iter().max().map_or(1, |t| t + 1)),
@@ -346,6 +352,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
          var<private> org: array<vec3f, {nb}>;\n\
          var<private> gp: array<vec3f, {}>;\nvar<private> gq: array<vec4f, {}>;\n\
          var<private> touch: array<vec4f, {}>;\n\
+         var<private> gone: array<f32, NW>;\nvar<private> arc: array<f32, NW>;\nvar<private> energy: f32;\nvar<private> enough: f32;\nvar<private> work: f32;\nvar<private> hasty: bool;\nvar<private> hurried: bool;\n\
          var<private> aside: array<f32, NW>;\nvar<private> shift: array<f32, {}>;\nvar<private> flights: array<Flight, {}>;\n\
          var<private> base: array<f32, {}>;\n",
         m.nq.max(1), nonzero.max(1), geoms.len().max(1), geoms.len().max(1), touches.len().max(1), if bouncy(m) { nv.max(1) } else { 1 }, (m.spins.len() + links.len()).max(1),
@@ -421,6 +428,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         s.push_str("    for (var k = 0u; k < NBASE; k++) { state[(BASES + k) * n + env] = base[k]; }\n");
     }
     s.push_str("}\n");
+    w.own_motion(&mut s);
     w.dynamics(&mut s, &geoms, &links, wrench_at, move_at);
     w.finish(&mut s);
     w.outputs(&mut s, touches.len());
@@ -429,10 +437,11 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     w.solver(&mut s, &rows, limit_width);
     collisions(&mut s, &kinds);
     s.push_str(if limited.is_empty() && dry.is_empty() { NO_LIMITS } else { include_str!("limits.wgsl") });
+    let coasts = w.coasts();
     // Buffers and the terrain table may not be empty.
     ints.push(0);
     floats.push(0.0);
-    Ok(Shader { source: s, ints, floats, state, outputs, inputs, contacts: most, possible: possible.max(1), touches, still })
+    Ok(Shader { source: s, ints, floats, state, outputs, inputs, contacts: most, possible: possible.max(1), touches, still, coasts })
 }
 
 /// Can anything bounce?
@@ -617,7 +626,8 @@ impl Writer<'_> {
     fn dynamics(&self, s: &mut String, geoms: &[usize], links: &[usize], wrench_at: usize, move_at: usize) {
         let m = self.m;
         let (nb, dt) = (m.bodies.len(), m.dt);
-        s.push_str("fn dynamics() {\n");
+        // `coasting`: what the motion of chains does to itself is already in `gone`.
+        s.push_str("fn dynamics(coasting: bool) {\n");
         if self.extras.bases {
             for (i, b) in self.still.iter().enumerate() {
                 for (k, name) in ["surge_l", "surge_a"].into_iter().enumerate() {
@@ -627,6 +637,9 @@ impl Writer<'_> {
                         at(0), at(1), at(2), now(0), now(1), now(2)).unwrap();
                 }
             }
+        }
+        if self.coasts() {
+            s.push_str("    let own = select(1.0, 0.0, coasting); energy = 0.0; work = 0.0;\n");
         }
         self.kinematics(s, true);
         for (i, g) in geoms.iter().enumerate() {
@@ -657,19 +670,20 @@ impl Writer<'_> {
             }
             // Free bodies turn by themselves in `drift`.
             let still = m.spinning[b];
-            writeln!(s, "    let ga{b} = {} - {};", if still { "vec3f()".into() } else { format!("al{b}") }, v3s(m.gravity)).unwrap();
-            writeln!(s, "    let na{b} = i{b} * va{b} + cross(h{b}, vl{b});").unwrap();
-            writeln!(s, "    let nl{b} = m{b} * vl{b} + cross(va{b}, h{b});").unwrap();
-            if still {
-                writeln!(s, "    var fa{b} = cross(h{b}, ga{b});\n    var fl{b} = m{b} * ga{b};").unwrap();
-            } else {
-                writeln!(s, "    var fa{b} = i{b} * aa{b} + cross(h{b}, ga{b}) + cross(va{b}, na{b}) + cross(vl{b}, nl{b});").unwrap();
-                writeln!(s, "    var fl{b} = m{b} * ga{b} + cross(aa{b}, h{b}) + cross(va{b}, nl{b});").unwrap();
+            // Gravity joins for whole branches below: the work of the rest is needed by itself.
+            if !still {
+                writeln!(s, "    let na{b} = i{b} * va{b} + cross(h{b}, vl{b});").unwrap();
+                writeln!(s, "    let nl{b} = m{b} * vl{b} + cross(va{b}, h{b});").unwrap();
+                writeln!(s, "    var fa{b} = i{b} * aa{b} + cross(h{b}, al{b}) + cross(va{b}, na{b}) + cross(vl{b}, nl{b});").unwrap();
+                writeln!(s, "    var fl{b} = m{b} * al{b} + cross(aa{b}, h{b}) + cross(va{b}, nl{b});").unwrap();
+                if self.coasts() {
+                    writeln!(s, "    energy += dot(va{b}, na{b}) + dot(vl{b}, nl{b});").unwrap();
+                }
             }
             if self.extras.wrench {
                 let at = |k: usize| format!("inp[{}u * par.n + env]", wrench_at + 6 * b + k);
                 writeln!(s, "    let xf{b} = vec3f({}, {}, {});", at(0), at(1), at(2)).unwrap();
-                writeln!(s, "    fa{b} -= vec3f({}, {}, {}) + cross(com{b}, xf{b});\n    fl{b} -= xf{b};", at(3), at(4), at(5)).unwrap();
+                writeln!(s, "    var xa{b} = vec3f({}, {}, {}) + cross(com{b}, xf{b});\n    var xl{b} = xf{b};", at(3), at(4), at(5)).unwrap();
             }
         }
         // Children first: forces and inertias add up toward the root.
@@ -677,9 +691,14 @@ impl Writer<'_> {
             let up = m.bodies[b].parent;
             if up != WORLD && !self.chains[up].is_empty() {
                 writeln!(s, "    fa{up} += fa{b}; fl{up} += fl{b}; h{up} += h{b}; m{up} += m{b}; i{up} += i{b};").unwrap();
+                if self.extras.wrench {
+                    writeln!(s, "    xa{up} += xa{b}; xl{up} += xl{b};").unwrap();
+                }
             }
         }
+        let gravity = v3s(m.gravity);
         for j in &m.joints {
+            let still = m.spinning[j.body];
             for d in j.vadr..j.vadr + j.nv() {
                 let b = m.dof_body[d];
                 writeln!(s, "    let fn{d} = i{b} * sa[{d}] + cross(h{b}, sl[{d}]);\n    let ff{d} = m{b} * sl[{d}] + cross(sa[{d}], h{b});").unwrap();
@@ -690,7 +709,15 @@ impl Writer<'_> {
                 }
                 let damp = dt * (j.damping + dt * j.stiffness);
                 writeln!(s, "    m{d}_{d} += {};", f(j.armature + damp)).unwrap();
-                write!(s, "    var x{d} = -DT * (dot(sa[{d}], fa{b}) + dot(sl[{d}], fl{b}))").unwrap();
+                if !still {
+                    writeln!(s, "    var o{d} = -(dot(sa[{d}], fa{b}) + dot(sl[{d}], fl{b}));").unwrap();
+                }
+                let own = if still { "" } else if self.coasts() { "own * o{d} + " } else { "o{d} + " }.replace("{d}", &d.to_string());
+                write!(s, "    var x{d} = DT * ({own}dot(sa[{d}], cross(h{b}, {gravity})) + dot(sl[{d}], m{b} * {gravity})").unwrap();
+                if self.extras.wrench {
+                    write!(s, " + dot(sa[{d}], xa{b}) + dot(sl[{d}], xl{b})").unwrap();
+                }
+                s.push(')');
                 if damp != 0.0 {
                     write!(s, " - {} * v[{d}]", f(damp)).unwrap();
                 }
@@ -720,14 +747,25 @@ impl Writer<'_> {
                     writeln!(s, "    m{i}_{j} -= e{k}_{i} * m{k}_{j};").unwrap();
                 }
                 writeln!(s, "    x{i} -= e{k}_{i} * x{k};").unwrap();
+                if self.coasts() && !m.spinning[m.dof_body[k]] {
+                    writeln!(s, "    o{i} -= e{k}_{i} * o{k};").unwrap();
+                }
                 writeln!(s, "    low[{}] = e{k}_{i};", self.rows[k] + up.len() - 1 - n).unwrap();
             }
             writeln!(s, "    let di{k} = sqrt(inv{k});\n    dinv[{k}] = di{k};").unwrap();
-            write!(s, "    w[{k}] = x{k} * di{k} + (v[{k}]").unwrap();
+            let coasts = self.coasts() && !m.spinning[m.dof_body[k]];
+            if coasts {
+                writeln!(s, "    work += o{k} * o{k} * inv{k};").unwrap();
+            }
+            let v = |i: usize| if coasts { format!("(v[{i}] + select(0.0, gone[{i}], coasting))") } else { format!("v[{i}]") };
+            write!(s, "    w[{k}] = x{k} * di{k} + ({}", v(k)).unwrap();
             for i in &up {
-                write!(s, " + e{k}_{i} * v[{i}]").unwrap();
+                write!(s, " + e{k}_{i} * {}", v(*i)).unwrap();
             }
             writeln!(s, ") * m{k}_{k} * di{k};").unwrap();
+        }
+        if self.coasts() {
+            self.hasty(s);
         }
         // Free bodies turn by themselves. Contacts start from the velocities that they have in the end.
         for (n, spin) in m.spins.iter().enumerate() {
@@ -768,6 +806,149 @@ impl Writer<'_> {
             }
         }
         s.push_str("}\n");
+    }
+
+    /// Is there anything whose own motion may need a closer look? See `Tree::coast` of the physics crate.
+    fn coasts(&self) -> bool {
+        self.m.chained && !self.extras.bases
+    }
+
+    /// Whether this step needs coast(), as in `Tree::coast`.
+    fn hasty(&self, s: &mut String) {
+        let m = self.m;
+        let own = |j: &&Joint| !m.spinning[j.body];
+        for j in m.joints.iter().filter(own).filter(|j| j.armature != 0.0) {
+            for d in j.vadr..j.vadr + j.nv() {
+                writeln!(s, "    energy += {} * v[{d}] * v[{d}];", f(j.armature)).unwrap();
+            }
+        }
+        s.push_str("    enough = COAST * DT * energy;\n");
+        for j in m.joints.iter().filter(own).filter(|j| j.damping != 0.0 && j.kind != JointKind::Free) {
+            writeln!(s, "    enough += {} * v[{1}] * v[{1}];", f(2.0 * m.dt * j.damping), j.vadr).unwrap();
+        }
+        s.push_str("    var most = 0.0;\n");
+        for d in &m.turning {
+            writeln!(s, "    most = max(most, abs(v[{d}]));").unwrap();
+        }
+        s.push_str("    hurried = most * DT > HURRY;\n    hasty = hurried || (most * DT > SLOW && DT * DT * work > enough);\n");
+    }
+
+    /// Acceleration of what is on joints by its own motion, without forces, in `gone`. Also twice its energy, and in `work`
+    /// the square of the acceleration as the masses weigh it.
+    fn own_motion(&self, s: &mut String) {
+        let m = self.m;
+        if !self.coasts() {
+            s.push_str("const COASTS = false;\n");
+            return;
+        }
+        s.push_str("const COASTS = true;\n");
+        if !self.extras.coast {
+            return;
+        }
+        s.push_str("fn own_motion() {\n    energy = 0.0; work = 0.0;\n");
+        self.kinematics(s, true);
+        let bodies: Vec<usize> = (1..m.bodies.len()).filter(|&b| !self.chains[b].is_empty() && !m.spinning[b]).collect();
+        for &b in &bodies {
+            let body = &m.bodies[b];
+            let i = body.inertia.c;
+            writeln!(s, "    let com{b} = p{b} + rot(q{b}, {});\n    var h{b} = {} * com{b};\n    var m{b} = {};", v3s(body.com), f(body.mass), f(body.mass)).unwrap();
+            writeln!(s, "    let r{b} = matrix(q{b});").unwrap();
+            writeln!(s, "    var i{b} = offset(m{b}, com{b}) + r{b} * mat3x3f({}, {}, {}) * transpose(r{b});", v3s(i[0]), v3s(i[1]), v3s(i[2])).unwrap();
+            writeln!(s, "    let na{b} = i{b} * va{b} + cross(h{b}, vl{b});\n    let nl{b} = m{b} * vl{b} + cross(va{b}, h{b});").unwrap();
+            writeln!(s, "    energy += dot(va{b}, na{b}) + dot(vl{b}, nl{b});").unwrap();
+            writeln!(s, "    var fa{b} = i{b} * aa{b} + cross(h{b}, al{b}) + cross(va{b}, na{b}) + cross(vl{b}, nl{b});").unwrap();
+            writeln!(s, "    var fl{b} = m{b} * al{b} + cross(aa{b}, h{b}) + cross(va{b}, nl{b});").unwrap();
+        }
+        for &b in bodies.iter().rev() {
+            let up = m.bodies[b].parent;
+            if up != WORLD && !self.chains[up].is_empty() {
+                writeln!(s, "    fa{up} += fa{b}; fl{up} += fl{b}; h{up} += h{b}; m{up} += m{b}; i{up} += i{b};").unwrap();
+            }
+        }
+        let dofs: Vec<usize> = (0..m.nv).filter(|&d| !m.spinning[m.dof_body[d]]).collect();
+        let above = |k: usize| std::iter::successors(m.dof_parent[k], |i| m.dof_parent[*i]).collect::<Vec<usize>>();
+        let armature = |d: usize| m.joints.iter().find(|j| (j.vadr..j.vadr + j.nv()).contains(&d)).map_or(0.0, |j| j.armature);
+        for &d in &dofs {
+            let b = m.dof_body[d];
+            writeln!(s, "    let fn{d} = i{b} * sa[{d}] + cross(h{b}, sl[{d}]);\n    let ff{d} = m{b} * sl[{d}] + cross(sa[{d}], h{b});").unwrap();
+            writeln!(s, "    var m{d}_{d} = dot(sa[{d}], fn{d}) + dot(sl[{d}], ff{d}) + {};", f(armature(d))).unwrap();
+            for i in above(d) {
+                writeln!(s, "    var m{d}_{i} = dot(sa[{i}], fn{d}) + dot(sl[{i}], ff{d});").unwrap();
+            }
+            if armature(d) != 0.0 {
+                writeln!(s, "    energy += {} * v[{d}] * v[{d}];", f(armature(d))).unwrap();
+            }
+            writeln!(s, "    var x{d} = -(dot(sa[{d}], fa{b}) + dot(sl[{d}], fl{b}));").unwrap();
+        }
+        // M = L' D L.
+        for &k in dofs.iter().rev() {
+            writeln!(s, "    let inv{k} = 1.0 / m{k}_{k}; work += x{k} * x{k} * inv{k};").unwrap();
+            let up = above(k);
+            for (n, i) in up.iter().enumerate() {
+                writeln!(s, "    let e{k}_{i} = m{k}_{i} * inv{k};").unwrap();
+                for j in &up[n..] {
+                    writeln!(s, "    m{i}_{j} -= e{k}_{i} * m{k}_{j};").unwrap();
+                }
+                writeln!(s, "    x{i} -= e{k}_{i} * x{k};").unwrap();
+            }
+        }
+        for &k in &dofs {
+            let less: String = above(k).iter().map(|i| format!(" - e{k}_{i} * y{i}")).collect();
+            writeln!(s, "    let y{k} = x{k} * inv{k}{less}; gone[{k}] = y{k};").unwrap();
+        }
+        // Joints from `begin` on along `v` for `dt`.
+        s.push_str("}\nfn move_on(dt: f32) {\n");
+        for j in m.joints.iter().filter(|j| !m.spinning[j.body]) {
+            let (a, d) = (j.qadr, j.vadr);
+            if j.kind == JointKind::Free {
+                for k in 0..3 {
+                    writeln!(s, "    q[{0}] = begin[{0}] + dt * v[{1}];", a + k, d + k).unwrap();
+                }
+                writeln!(s, "    let t{d} = normalize(qmul(rotvec(dt * vec3f(v[{}], v[{}], v[{}])), vec4f(begin[{}], begin[{}], begin[{}], begin[{}])));",
+                    d + 3, d + 4, d + 5, a + 4, a + 5, a + 6, a + 3).unwrap();
+                writeln!(s, "    q[{}] = t{d}.w; q[{}] = t{d}.x; q[{}] = t{d}.y; q[{}] = t{d}.z;", a + 3, a + 4, a + 5, a + 6).unwrap();
+            } else {
+                writeln!(s, "    q[{a}] = begin[{a}] + dt * v[{d}];").unwrap();
+            }
+        }
+        // Rates of the turn since `begin`, whose steps do not commute: see `Sim::step_rk4`.
+        s.push_str("}\nfn straighten() {\n");
+        for j in m.joints.iter().filter(|j| !m.spinning[j.body] && j.kind == JointKind::Free) {
+            let d = j.vadr + 3;
+            writeln!(s, "    {{ let w = vec3f(v[{d}], v[{}], v[{}]); let c = cross(vec3f(ahead[{d}], ahead[{}], ahead[{}]), w);", d + 1, d + 2, d + 1, d + 2).unwrap();
+            writeln!(s, "    let x = w - 0.5 * c + cross(vec3f(ahead[{d}], ahead[{}], ahead[{}]), c) / 12.0; v[{d}] = x.x; v[{}] = x.y; v[{}] = x.z; }}", d + 1, d + 2, d + 1, d + 2).unwrap();
+        }
+        // How far each joint went from `origin` to `q`, over the time.
+        s.push_str("}\nfn went() {\n");
+        for j in m.joints.iter().filter(|j| !m.spinning[j.body]) {
+            let (a, d) = (j.qadr, j.vadr);
+            if j.kind == JointKind::Free {
+                for k in 0..3 {
+                    writeln!(s, "    arc[{}] = (q[{1}] - origin[{1}]) / DT;", d + k, a + k).unwrap();
+                }
+                writeln!(s, "    var t{d} = qmul(vec4f(q[{0}], q[{1}], q[{2}], q[{3}]), vec4f(-origin[{0}], -origin[{1}], -origin[{2}], origin[{3}]));", a + 4, a + 5, a + 6, a + 3).unwrap();
+                writeln!(s, "    if t{d}.w < 0.0 {{ t{d} = -t{d}; }}\n    let s{d} = length(t{d}.xyz);").unwrap();
+                writeln!(s, "    let o{d} = t{d}.xyz * select(2.0, 2.0 * atan2(s{d}, t{d}.w) / s{d}, s{d} > 1e-4) / DT;").unwrap();
+                writeln!(s, "    arc[{}] = o{d}.x; arc[{}] = o{d}.y; arc[{}] = o{d}.z;", d + 3, d + 4, d + 5).unwrap();
+            } else {
+                writeln!(s, "    arc[{d}] = (q[{a}] - origin[{a}]) / DT;").unwrap();
+            }
+        }
+        s.push_str("}\n");
+        // Its loops over the coordinates are written out: a place in `q` or `v` that is only known while running keeps the
+        // driver from holding them in registers, in all of the program.
+        for line in include_str!("coast.wgsl").lines() {
+            match line.trim_start().strip_prefix("for (var d = 0u; d < NV; d++) { ") {
+                Some(rest) => (0..m.nv).for_each(|d| {
+                    s.push_str(&rest.strip_suffix(" }").unwrap().replace("[d]", &format!("[{d}]")));
+                    s.push('\n');
+                }),
+                None => {
+                    s.push_str(line);
+                    s.push('\n');
+                }
+            }
+        }
     }
 
     /// What the contact solver does with the coordinates behind a body. Written out for each body, because
@@ -951,29 +1132,31 @@ impl Writer<'_> {
         let m = self.m;
         s.push_str("fn velocities() {\n");
         (0..m.nv).for_each(|k| self.velocity(s, k));
-        s.push_str("}\nfn move_joints(land_free: bool) {\n");
+        s.push_str("}\nfn move_joints(land_free: bool, coasting: bool) {\n");
         for (i, j) in m.joints.iter().enumerate() {
             let (a, d) = (j.qadr, j.vadr);
             let spin = m.spins.iter().position(|s| s.joint == i);
             if let Some(n) = spin {
                 writeln!(s, "    if land_free {{ land({n}u, {a}u, {d}u, {}, {}, {}); }} else {{", quat(m.spins[n].axes), v3s(m.spins[n].rates), v3s(m.spins[n].com)).unwrap();
             }
+            // What coast() found goes on top.
+            let v = |d: usize| if self.coasts() && spin.is_none() { format!("(v[{d}] + select(0.0, arc[{d}], land_free && coasting))") } else { format!("v[{d}]") };
             if j.kind == JointKind::Free {
                 for k in 0..3 {
-                    writeln!(s, "    q[{}] += DT * v[{}];", a + k, d + k).unwrap();
+                    writeln!(s, "    q[{}] += DT * {};", a + k, v(d + k)).unwrap();
                 }
-                writeln!(s, "    let t{d} = normalize(qmul(rotvec(DT * vec3f(v[{}], v[{}], v[{}])), vec4f(q[{}], q[{}], q[{}], q[{}])));",
-                    d + 3, d + 4, d + 5, a + 4, a + 5, a + 6, a + 3).unwrap();
+                writeln!(s, "    let t{d} = normalize(qmul(rotvec(DT * vec3f({}, {}, {})), vec4f(q[{}], q[{}], q[{}], q[{}])));",
+                    v(d + 3), v(d + 4), v(d + 5), a + 4, a + 5, a + 6, a + 3).unwrap();
                 writeln!(s, "    q[{}] = t{d}.w; q[{}] = t{d}.x; q[{}] = t{d}.y; q[{}] = t{d}.z;", a + 3, a + 4, a + 5, a + 6).unwrap();
                 if spin.is_some() {
                     s.push_str("    }\n");
                 }
             } else {
-                writeln!(s, "    q[{a}] += DT * v[{d}];").unwrap();
+                writeln!(s, "    q[{a}] += DT * {};", v(d)).unwrap();
             }
         }
-        s.push_str("}\nfn finish() {\n    if pushed { velocities(); aside = v; w = true_w; }\n");
-        s.push_str("    velocities();\n    move_joints(true);\n    if pushed {\n");
+        s.push_str("}\nfn finish(coasting: bool) {\n    if pushed { velocities(); aside = v; w = true_w; }\n");
+        s.push_str("    velocities();\n    move_joints(true, coasting);\n    if pushed {\n");
         // A loose body keeps the velocity of its center of mass while it is moved out of another, and its
         // spin turns with it: then neither its momentum nor its energy changes.
         for (&i, com) in m.loose.iter().zip(&m.loose_com) {
@@ -998,7 +1181,7 @@ impl Writer<'_> {
                 writeln!(s, "        v[{}] += lag{i}.{x}; v[{}] = new{i}.{x};", d + k, d + 3 + k).unwrap();
             }
         }
-        s.push_str("        let kept = v;\n        v = aside;\n        move_joints(false);\n        v = kept;\n    }\n");
+        s.push_str("        let kept = v;\n        v = aside;\n        move_joints(false, false);\n        v = kept;\n    }\n");
         if self.extras.bases {
             s.push_str(
                 "    for (var i = 0u; i < NBASE; i += 13u) {\n\

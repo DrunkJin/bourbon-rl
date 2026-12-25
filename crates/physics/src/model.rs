@@ -269,8 +269,8 @@ pub enum Integrator {
 
 /// Joints that turn less than the first of these in a step need no look at what their motion does to them, and those that
 /// turn further than the second always do. In rad.
-const SLOW: f64 = 0.02;
-const HURRY: f64 = 0.25;
+pub const SLOW: f64 = 0.02;
+pub const HURRY: f64 = 0.25;
 
 /// Are two geoms looked at again where a step ends, if they move fast?
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -332,9 +332,9 @@ pub struct Model {
     pub spins: Vec<Spin>,
     pub spinning: Vec<bool>,
     /// Is there any joint behind another one? What turns about a single one keeps its speed by itself.
-    pub(crate) chained: bool,
+    pub chained: bool,
     /// Its coordinates that turn, and the squares of `SLOW` and `HURRY` as speeds.
-    pub(crate) turning: Vec<usize>,
+    pub turning: Vec<usize>,
     pub(crate) slow: f64,
     pub(crate) hurry: f64,
     /// For the geoms of these bodies: which of `spins`, and the pose in its first body.

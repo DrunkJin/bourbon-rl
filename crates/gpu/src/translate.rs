@@ -365,7 +365,7 @@ fn math(f: MathFunction) -> R<&'static str> {
     Ok(match f {
         M::Abs => "abs", M::Min => "min", M::Max => "max", M::Clamp => "clamp",
         M::Cos => "cos", M::Sin => "sin", M::Tan => "tan", M::Tanh => "tanh",
-        M::Acos => "acos", M::Asin => "asin", M::Atan => "atan",
+        M::Acos => "acos", M::Asin => "asin", M::Atan => "atan", M::Atan2 => "atan2",
         M::Ceil => "ceil", M::Floor => "floor", M::Round => "round", M::Fract => "fract", M::Trunc => "trunc",
         M::Exp => "exp", M::Log => "log", M::Pow => "pow", M::Sqrt => "sqrt", M::InverseSqrt => "inverseSqrt",
         M::Dot => "dot", M::Cross => "cross", M::Length => "length", M::Normalize => "normalize",

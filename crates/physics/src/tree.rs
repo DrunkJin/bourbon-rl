@@ -256,8 +256,8 @@ pub(crate) fn unit_impulse<T: Real>(mass: &[T], inv_root: &[T], model: &Model, d
 
 /// See `Tree::coast`: energy that a step may add to that of the motion, for each second, and the square of the part of its
 /// velocity that a step may change before the energy at its end is looked at.
-const COAST: f64 = 0.1;
-const MUCH: f64 = 2e-3;
+pub const COAST: f64 = 0.1;
+pub const MUCH: f64 = 2e-3;
 
 impl<T: Real> Tree<T> {
     pub(crate) fn new(model: &Model) -> Tree<T> {

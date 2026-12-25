@@ -858,8 +858,8 @@ fn take_back() {
     if taken { take_back_limits(); }
 }
 
-fn advance() {
-    dynamics();
+/// The rest of a step after dynamics(). `coasting`: coast() was needed.
+fn advance(coasting: bool) {
     var fastest = 0.0;
     if LOOKS > 1u { for (var k = 0u; k < NFLIGHT; k++) { fastest = max(fastest, length(flights[k].speed) + SPAN * length(flights[k].w)); } }
     old_n = nc;
@@ -898,7 +898,17 @@ fn advance() {
             touch[k] = vec4f(sum.xyz + mat3x3f(n, t1, cross(n, t1)) * lam[c], max(sum.w, approach_of(c)));
         }
     }
-    finish();
+    finish(coasting);
+}
+
+/// Go on with the sums of an earlier part of the control step.
+fn recall_sums() {
+    for (var k = 0u; k < NTOUCH; k++) {
+        let at = (TOUCHES + 4u * k) * par.n + env;
+        touch[k] = vec4f(outp[at], outp[at + par.n], outp[at + 2u * par.n], outp[at + 3u * par.n]);
+    }
+    lost = u32(outp[(TOUCHES + 4u * NTOUCH) * par.n + env]);
+    iterations = u32(outp[(TOUCHES + 4u * NTOUCH + 1u) * par.n + env]);
 }
 
 @compute @workgroup_size(64)
@@ -906,17 +916,21 @@ fn main_step(@builtin(global_invocation_id) id: vec3u) {
     env = id.x;
     if env >= par.n { return; }
     load();
-    if par.more == 1u { // The control step goes on: keep adding up its contacts.
-        for (var k = 0u; k < NTOUCH; k++) {
-            let at = (TOUCHES + 4u * k) * par.n + env;
-            touch[k] = vec4f(outp[at], outp[at + par.n], outp[at + 2u * par.n], outp[at + 3u * par.n]);
-        }
-        lost = u32(outp[(TOUCHES + 4u * NTOUCH) * par.n + env]);
-        iterations = u32(outp[(TOUCHES + 4u * NTOUCH + 1u) * par.n + env]);
+    if par.more == 1u { recall_sums(); }
+    var left = par.steps;
+    for (; left > 0u; left--) {
+        // A step that needs coast(), and the ones after it, are left to main_coast. That code would slow down this program by
+        // a fifth on Apple M1 even where it never runs.
+        if COASTS {
+            let before = v;
+            dynamics(false);
+            if hasty { v = before; break; }
+        } else { dynamics(false); }
+        advance(false);
     }
-    for (var i = 0u; i < par.steps; i++) { advance(); }
     store();
     outputs();
+    outp[LEFT * par.n + env] = f32(left);
 }
 
 /// Overwrite the copies whose first input is not zero: q, v, then poses and velocities of bases.

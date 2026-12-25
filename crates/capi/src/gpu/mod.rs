@@ -32,15 +32,21 @@ pub struct GpuBatch {
     velocity: Vec<f32>,
     out: Vec<f32>,
     fresh: bool,
+    /// Input of the last step.
+    rows: Vec<f32>,
+    /// May copies have stopped in the last step, for the other program?
+    waiting: bool,
     /// Duration of the last step.
     span: f64,
 }
 
 /// Positions of the buffers of a simulation, and of its programs.
+const STATE: usize = 0;
 const INPUTS: [usize; 2] = [1, 2];
 const OUT: usize = 3;
 const STEP: usize = 0;
 const WRITE: usize = 1;
+const COAST: usize = 2;
 
 fn start(engine: Engine, m: &Model, n: usize, extras: Extras, contacts: Option<usize>) -> Result<(Shader, Kernels), String> {
     let s = shader::write(m, extras, contacts)?;
@@ -56,8 +62,8 @@ fn start(engine: Engine, m: &Model, n: usize, extras: Extras, contacts: Option<u
         (Start::Floats(&s.floats), false),
         (Start::Floats(ground), false),
     ];
-    let entries: [(&str, &[u32]); 2] = [("main_step", &[0, 1, 3, 4, 5, 6]), ("main_write", &[0, 2, 3, 4, 5, 6])];
-    let k = Kernels::new(engine, &s.source, &buffers, &entries, 4)
+    let entries: [(&str, &[u32]); 3] = [("main_step", &[0, 1, 3, 4, 5, 6]), ("main_write", &[0, 2, 3, 4, 5, 6]), ("main_coast", &[0, 1, 3, 4, 5, 6])];
+    let k = Kernels::new(engine, &s.source, &buffers, &entries[..2 + (s.coasts && extras.coast) as usize], 4)
         .map_err(|e| format!("{n} copies of this world: {e}"))?;
     Ok((s, k))
 }
@@ -77,6 +83,8 @@ impl GpuBatch {
             out: vec![0.0; n * shader.outputs],
             engine, kernels, shader, extras, model, n,
             fresh: false,
+            rows: vec![],
+            waiting: false,
             span: 1.0,
         };
         let rest = Sim::new(batch.model.clone());
@@ -103,21 +111,64 @@ impl GpuBatch {
     }
 
     /// Continue with a program that can do more.
-    fn rebuild(&mut self, extras: Extras, contacts: usize) -> Result<(), String> {
+    fn rebuild(&mut self, mut extras: Extras, contacts: usize) -> Result<(), String> {
         let rows = self.current()?;
+        extras.coast |= self.extras.coast;
         (self.shader, self.kernels) = start(self.engine, &self.model, self.n, extras, Some(contacts))?;
         self.extras = extras;
         self.run(WRITE, 1, false, &rows)
     }
 
     fn run(&mut self, program: usize, steps: usize, more: bool, input: &[f32]) -> Result<(), String> {
+        self.settle()?;
         self.fresh = false;
         self.kernels.write(INPUTS[program], 0, input)?;
         let groups = [self.n.div_ceil(64) as u32, 1, 1];
+        if program == STEP && self.shader.coasts {
+            self.waiting = true;
+            self.rows.clear();
+            self.rows.extend_from_slice(input);
+        }
         self.kernels.run(
             &[self.n as u32, steps as u32, more as u32, 0],
             &[Dispatch { entry: program as u32, slot: 0, groups }],
         )
+    }
+
+    /// Finish the last step in copies whose chains of joints turn too fast for the usual program. The first time, that builds
+    /// the program for them. It is only sent where there are such copies: even with nothing to do it takes as long as a step.
+    fn settle(&mut self) -> Result<(), String> {
+        if !std::mem::take(&mut self.waiting) {
+            return Ok(());
+        }
+        let (n, at) = (self.n, self.shader.outputs - 1);
+        let mut left = vec![0.0f32; n];
+        if self.fresh {
+            left.copy_from_slice(self.row(at));
+        } else {
+            self.kernels.read(OUT, at * n, &mut left)?;
+        }
+        if left.iter().all(|x| *x == 0.0) {
+            return Ok(());
+        }
+        if !self.extras.coast {
+            let (mut state, mut out) = (vec![0.0f32; n * self.shader.state], vec![0.0f32; n * self.shader.outputs]);
+            self.kernels.read(STATE, 0, &mut state)?;
+            self.kernels.read(OUT, 0, &mut out)?;
+            let mut extras = Extras { coast: true, ..self.extras };
+            let contacts = Some(self.shader.contacts);
+            (self.shader, self.kernels) = start(self.engine, &self.model, n, extras, contacts).or_else(|e| {
+                extras.roomy = true;
+                start(self.engine, &self.model, n, extras, contacts).map_err(|_| e)
+            })?;
+            self.extras = extras;
+            // More room only adds rows at the end.
+            self.kernels.write(STATE, 0, &state)?;
+            self.kernels.write(OUT, 0, &out)?;
+            self.kernels.write(INPUTS[STEP], 0, &self.rows)?;
+        }
+        self.fresh = false;
+        self.kernels.run(&[n as u32, 0, 1, 0], &[Dispatch { entry: COAST as u32, slot: 0, groups: [n.div_ceil(64) as u32, 1, 1] }])
     }
 
     /// Advance every simulation. `ctrl` is sims x actuators and is held over the substeps.
@@ -153,6 +204,11 @@ impl GpuBatch {
         if !self.fresh {
             self.kernels.read(OUT, 0, &mut self.out)?;
             self.fresh = true;
+            self.settle()?;
+            if !self.fresh {
+                self.kernels.read(OUT, 0, &mut self.out)?;
+                self.fresh = true;
+            }
         }
         Ok(())
     }

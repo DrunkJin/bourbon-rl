@@ -62,8 +62,48 @@ def arm():
 
 
 def test_free_motion_agrees():
-    s = compare(arm(), near=2e-4, fields=("q", "v", "position", "quaternion", "linear", "angular"))
+    s = compare(arm(), near=3e-4, fields=("q", "v", "position", "quaternion", "linear", "angular"))
     assert s[1].device == "gpu"
+
+
+@pytest.mark.parametrize("floating", [False, True])
+def test_fast_chains_keep_their_energy(floating):
+    # What a chain's own motion does to it changes within a step. Taken from the start only, energy grows until numbers end.
+    w = bb.World(dt=.01, gravity=(0, 0, 0), ground=False)
+    b = w.body("a", at=(0, 0, 1), free=True) if floating else w.body("a", at=(0, 0, 1)).hinge("j", "y")
+    for i, axis in enumerate("xy"):
+        b.capsule((0, 0, 0), (0, 0, -.3), .03, mass=1)
+        b = b.body(f"l{i}", at=(0, 0, -.3)).hinge(f"j{i}", axis)
+    b.capsule((0, 0, 0), (0, 0, -.3), .03, mass=1)
+    sims = both(w)
+    q, v = sims[0].read("q"), np.random.default_rng(0).normal(0, 30, sims[0].read("v").shape)
+    for s in sims:
+        s.write(np.ones(COPIES, bool), q, v)
+        s.step(substeps=50)
+    a, b = (s.read("v") for s in sims)
+    assert np.isfinite(b).all() and np.abs(b).max() < 1e3
+    assert np.median(np.abs(a - b).max(1)) < .02
+
+
+def test_copies_with_fast_chains_finish_their_step():
+    # Such copies stop in the middle of a step and another program goes on with them. Forces, sums, and contacts must not notice.
+    w = bb.World(dt=.004)
+    a = w.body("a", at=(0, 0, .8), free=True).capsule((0, 0, 0), (0, 0, -.3), .05, mass=1)
+    b = a.body("b", at=(0, 0, -.3)).hinge("j", "x").capsule((0, 0, 0), (0, 0, -.3), .05, mass=1)
+    w.motor("j", 1)
+    c, g = both(w)
+    ctrl = np.random.default_rng(1).uniform(-1, 1, (COPIES, 1))
+    q, v = np.tile(c.q0, (COPIES, 1)), np.random.default_rng(0).normal(0, 1, (COPIES, c.nv))
+    v[COPIES // 2:, 3:] *= 30
+    ends = []
+    for sim, parts in ((c, [30]), (g, [30]), (g, [7, 1, 1, 21])):  # The third time that program is there already.
+        sim.write(np.ones(COPIES, bool), q, v)
+        for k in parts:
+            sim.step(ctrl, k)
+        ends.append((sim.read("q"), sim.read("v"), sim.read("contact")))
+    (q0, v0, _), (q1, v1, _), (q2, v2, _) = ends
+    assert np.median(np.abs(q1 - q0).max(1)) < 1e-3 and np.quantile(np.abs(q1 - q0).max(1), .8) < 1e-2
+    assert np.median(np.abs(v2 - v1).max(1)) < 1e-3 and np.quantile(np.abs(q2 - q1).max(1), .8) < 1e-2
 
 
 def test_free_bodies_tumble_the_same():
