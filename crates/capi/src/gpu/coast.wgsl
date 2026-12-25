@@ -59,8 +59,17 @@ fn coast() {
         if good || parts == 16u { break; }
         parts = max(4u * parts, 1u);
     }
-    // What cannot be followed at all keeps the velocities of its joints.
-    if !good { gone = array<f32, NW>(); arc = gone; v = first; q = origin; return; }
+    // What cannot be followed at all goes on with the velocities of its joints, scaled to the energy from before: in another
+    // pose they have another one.
+    if !good {
+        q = origin; v = first; begin = q;
+        move_on(DT);
+        own_motion();
+        let less = 1.0 - sqrt(had / energy);
+        for (var d = 0u; d < NV; d++) { arc[d] = less * first[d]; gone[d] = -arc[d]; }
+        q = origin;
+        return;
+    }
     if parts == 0u { arc = way; } else { went(); }
     for (var d = 0u; d < NV; d++) { gone[d] = v[d] - first[d]; arc[d] -= v[d]; }
     v = first;

@@ -647,8 +647,7 @@ impl<T: Real> Tree<T> {
             }
             t.forward(model, None);
             let good = close(&t);
-            let last = parts >= 64;
-            let take = if last { fast } else { fast & good };
+            let take = fast & good;
             for j in model.joints.iter().filter(|j| chained(j)) {
                 for d in j.vadr..j.vadr + j.nv() {
                     // How far the joint went, over the time.
@@ -662,15 +661,35 @@ impl<T: Real> Tree<T> {
                     } * T::of(1.0 / dt);
                     let (more, arc) = (t.v[d] - self.v[d] - first[d], way - t.v[d]);
                     for i in (0..T::N).filter(|i| take >> i & 1 == 1) {
-                        // What cannot be followed at all keeps the velocities of its joints.
-                        let (more, arc) = if good >> i & 1 == 1 { (more.lane(i), arc.lane(i)) } else { (-first[d].lane(i), 0.0) };
-                        dv[d].set_lane(i, dv[d].lane(i) + more);
-                        self.arc[d].set_lane(i, arc);
+                        dv[d].set_lane(i, dv[d].lane(i) + more.lane(i));
+                        self.arc[d].set_lane(i, arc.lane(i));
                     }
                 }
             }
             fast &= !take;
+            if parts >= 64 {
+                break;
+            }
             parts *= 4;
+        }
+        if fast != 0 {
+            // What cannot be followed at all goes on with the velocities of its joints. In another pose these have another
+            // energy, up to hundreds of times as much, so that they are scaled to the one from before.
+            t.q.copy_from_slice(&self.q);
+            t.v.copy_from_slice(&self.v);
+            Tree::advance(&mut t.q, &self.v, model, dt);
+            t.forward(model, None);
+            let has = t.moving_energy(model);
+            for j in model.joints.iter().filter(|j| chained(j)) {
+                for d in j.vadr..j.vadr + j.nv() {
+                    for i in (0..T::N).filter(|i| fast >> i & 1 == 1) {
+                        let v = self.v[d].lane(i);
+                        let less = v - v * (energy.lane(i) / has.lane(i)).sqrt();
+                        dv[d].set_lane(i, dv[d].lane(i) - less - first[d].lane(i));
+                        self.arc[d].set_lane(i, less);
+                    }
+                }
+            }
         }
         self.scratch = Some(t);
         self.bias = first;

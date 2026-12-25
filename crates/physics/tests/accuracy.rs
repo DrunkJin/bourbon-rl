@@ -1239,3 +1239,32 @@ fn fast_chains_keep_their_energy() {
         }
     }
 }
+
+/// Eight rods, the last a hundred times as heavy as the first, turn too far in a step for any way to follow them. Their
+/// velocities have another energy in another pose: once up to 10,000 times as much.
+#[test]
+fn chains_too_fast_to_follow_keep_their_energy() {
+    for (dt, speed) in [(0.004, 30.0), (0.01, 10.0), (0.01, 30.0)] {
+        for k in 0..8 {
+            let mut m = Model::new();
+            (m.dt, m.gravity) = (dt, V3::ZERO);
+            let mut up = WORLD;
+            for i in 0..8 {
+                up = m.body(up, V3::Z * if i == 0 { 2.0 } else { -0.3 });
+                m.joint(up, Joint::hinge([V3::Y, V3::Z, V3::X][i % 3]));
+                m.geom(up, Geom::new(Shape::Capsule { r: 0.03, half: 0.15 }, 0.1 * 100f64.powf(i as f64 / 7.0)).at(v3(0.045, 0.0, -0.15)));
+            }
+            let mut s = Sim::new(Arc::new(m.finalize()));
+            for d in 0..8 {
+                (s.q[d], s.v[d]) = (((5 * d + 3 * k) as f64).sin(), speed * ((3 * d + 7 * k + 1) as f64).sin());
+            }
+            s.forward();
+            let energy = s.energy();
+            for _ in 0..(1.0 / dt) as usize {
+                s.step();
+            }
+            let ratio = s.energy() / energy;
+            assert!((0.7..1.3).contains(&ratio), "{} ms, {speed} rad/s, start {k}: energy changes to {ratio:.3} of it", 1e3 * dt);
+        }
+    }
+}
