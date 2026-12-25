@@ -190,6 +190,10 @@ friction, gravity, or contacts (median, 1 at the start):
 - Of 6,000 random worlds, speeds grew more than 50 times or overflowed in 39. Now they do in 3 (CPU).
 - Robots with damped joints mostly take the same steps as before, bit by bit. The checks cost 0-5% on the CPU, and up to 10% of a step or 1.5% of the
   training time on the graphics chip.
+- **Joints without damping**: small gains of each step add up there. Pendulums with two links and speeds around 5 rad/s had up to 85 times their
+  energy after 60 s with 2 ms on the CPU. Worlds with a joint that has neither damping nor friction now follow the motion more closely: at most 4.2 times, with
+  medians of 1.1-1.6, and 0.7-1.2 with four links. That costs up to a third of the speed of such pendulums. For long swings without damping use
+  `World(integrator="rk4")` on the CPU: there the median stays within 4% in the same tests, at about a tenth of the speed.
 - Worlds with moving bases, and `rk4`, do without this.
 - On the graphics chip, copies that need it wait for a second program, which takes some seconds to build the first time.
   If you call `step` many times without reading results, each call waits for the chip: use `substeps` instead.

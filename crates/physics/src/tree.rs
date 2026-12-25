@@ -256,9 +256,11 @@ pub(crate) fn unit_impulse<T: Real>(mass: &[T], inv_root: &[T], model: &Model, d
     }
 }
 
-/// See `Tree::coast`: energy that a step may add to that of the motion, for each second, and the square of the part of its
-/// velocity that a step may change before the energy at its end is looked at.
-pub const COAST: f64 = 0.1;
+/// See `Tree::coast`: energy that a step may add to that of the motion, for each second, if all joints lose some, and if there are
+/// joints without damping and friction, where it adds up. Then how close to it the energy has to stay where the motion is
+/// followed, and the square of the part of its velocity that a step may change before that is looked at.
+pub const COAST: [f64; 2] = [0.1, 1e-3];
+pub const CLOSE: f64 = 0.1;
 pub const MUCH: f64 = 2e-3;
 
 impl<T: Real> Tree<T> {
@@ -578,7 +580,7 @@ impl<T: Real> Tree<T> {
             let w = self.body_v[b].a;
             turn = turn.clamp(w.dot(w), T::of(f64::INFINITY));
         }
-        let enough = energy * T::of(COAST * dt) + lost;
+        let enough = energy * T::of(model.coast * dt) + lost;
         fast &= (turn * energy * T::of(4.0 * dt * dt)).above(enough) | hurried;
         if fast == 0 {
             return;
@@ -608,7 +610,7 @@ impl<T: Real> Tree<T> {
         self.coasting = true;
         // The energy at its end tells whether a step that changes much was followed closely enough.
         let close = |t: &Tree<T>| {
-            let (off, most) = (t.moving_energy(model) - energy, energy * T::of(COAST * dt));
+            let (off, most) = (t.moving_energy(model) - energy, energy * T::of(CLOSE * dt));
             most.above(off) & most.above(-off)
         };
         // Most need only one look at the middle of the step.

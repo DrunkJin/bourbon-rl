@@ -327,7 +327,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     let looks = if (0..m.pairs.len()).any(|i| ints[pairs + 8 * i + 7] != 0) { LOOKS } else { 1 };
     for (name, x) in [
         ("DT", m.dt), ("ERP", 0.2), ("SLOP", 5e-4), ("MAX_PUSH", 1.0), ("BOUNCE_SPEED", 0.2), ("ROUND", 100.0), ("MARGIN", 0.01),
-        ("TOUCH", 1e-3), ("SPAN", span), ("SLOW", physics::SLOW), ("HURRY", physics::HURRY), ("COAST", physics::COAST), ("MUCH", physics::MUCH), ("PUSH_ERROR", physics::PUSH_ERROR), ("PUSH_LEAST", physics::PUSH_LEAST),
+        ("TOUCH", 1e-3), ("SPAN", span), ("SLOW", physics::SLOW), ("HURRY", physics::HURRY), ("COAST", m.coast), ("CLOSE", physics::CLOSE), ("MUCH", physics::MUCH), ("PUSH_ERROR", physics::PUSH_ERROR), ("PUSH_LEAST", physics::PUSH_LEAST),
         ("TOLERANCE", TOLERANCE * (g * m.dt).max(1e-3)),
     ] {
         writeln!(s, "const {name} = {};", f(x)).unwrap();

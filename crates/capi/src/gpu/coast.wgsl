@@ -24,7 +24,7 @@ fn coast() {
         for (var i = 0u; i <= looks; i++) {
             own_motion();
             if i == looks {
-                good = abs(energy - had) <= COAST * DT * had;
+                good = abs(energy - had) <= CLOSE * DT * had;
                 break;
             }
             if parts == 0u {

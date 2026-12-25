@@ -20,4 +20,4 @@ pub use model::*;
 pub use par::parallel;
 pub use sim::*;
 pub use terrain::Terrain;
-pub use tree::{Tree, COAST, MUCH};
+pub use tree::{Tree, CLOSE, COAST, MUCH};

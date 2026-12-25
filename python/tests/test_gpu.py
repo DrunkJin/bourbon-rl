@@ -780,3 +780,18 @@ def test_a_ball_that_spins_in_a_corner_stays_there(device, friction):
         assert abs(s.read("q")[0, [0, 2]] - (0, r)).max() < 1e-4
     slower = friction * (1 + friction) / (1 + friction**2) * 9.81 / (.4 * r) * .1
     np.testing.assert_allclose(400 + s.read("v")[0, 4], slower, rtol=.01)
+
+
+def test_an_undamped_pendulum_with_two_links_does_not_run_away():
+    # Small gains of each step add up where no damping takes them: over 60 s this once had up to 120 times its energy.
+    w, n = bb.World(dt=.004, ground=False), 128
+    a = w.body("a").hinge("h", axis="y")
+    a.capsule((0, 0, 0), (0, 0, -.3), radius=.02, mass=1, collide=False)
+    a.body("b", at=(0, 0, -.3)).hinge("k", axis="y").capsule((0, 0, 0), (0, 0, -.3), radius=.02, mass=1, collide=False)
+    v = np.random.default_rng(0).normal(0, 5, (n, 2))
+    for device in ("cpu", "gpu"):
+        s = bb.Sim(w, n, device=device)
+        s.write(np.ones(n, bool), np.zeros((n, 2)), v)
+        first = np.abs(s.read("v")).max()
+        s.step(substeps=15_000)
+        assert np.abs(s.read("v")).max() < 4 * first, device

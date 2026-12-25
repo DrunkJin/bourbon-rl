@@ -2,7 +2,7 @@
 
 use crate::hull::Hull;
 use crate::math::*;
-use crate::tree::Tree;
+use crate::tree::{Tree, COAST};
 use crate::terrain::Terrain;
 use std::sync::Arc;
 
@@ -340,6 +340,8 @@ pub struct Model {
     pub turning: Vec<usize>,
     pub(crate) slow: f64,
     pub(crate) hurry: f64,
+    /// The one of `COAST` that this world gets.
+    pub coast: f64,
     /// For the geoms of these bodies: which of `spins`, and the pose in its first body.
     pub(crate) geom_flight: Vec<Option<(usize, Pose)>>,
     /// Coordinates of the joints with dry friction, which always take part in the solver. Then where
@@ -418,6 +420,7 @@ impl Model {
             turning: vec![],
             slow: 0.0,
             hurry: 0.0,
+            coast: COAST[0],
             geom_flight: vec![],
             row_dofs: vec![],
             dry: vec![],
@@ -777,6 +780,13 @@ impl Model {
     /// See `Tree::coast`.
     fn find_turning(&mut self) {
         self.turning = (0..self.nv).filter(|&d| !self.spinning[self.dof_body[d]] && self.turns(d)).collect();
+        // The joints that let a loose or planar body move have no damping: its robot loses energy in the others.
+        let base = |j: &Joint| {
+            let slides = self.joints.iter().any(|k| k.body == j.body && k.kind != JointKind::Hinge);
+            self.bodies[j.body].parent == WORLD && slides
+        };
+        let loses = |j: &Joint| base(j) || j.damping > 0.0 || j.friction > 0.0;
+        self.coast = COAST[!self.joints.iter().all(loses) as usize];
         (self.slow, self.hurry) = ((SLOW / self.dt).powi(2), (HURRY / self.dt).powi(2));
     }
 
