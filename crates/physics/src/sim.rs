@@ -1071,12 +1071,13 @@ impl Sim {
                     self.hits.iter_mut().for_each(|h| h.n = -h.n);
                 }
                 // A plane has no edge that something could get past: look as far ahead as it falls in this step.
-                (_, Shape::Plane, _) if self.tree.way[b] > MARGIN && still && model.geom_flight[b].is_some() => {
+                (_, Shape::Plane, _) if self.tree.way[b] > MARGIN && still => {
                     collide(&ga.shape, pa, &gb.shape, pb, self.tree.way[b], &mut self.hits);
-                    let (k, _) = model.geom_flight[b].expect("just looked");
-                    let (at, f) = (&self.tree.q[model.joints[model.spins[k].joint].qadr..], &self.tree.flights[k]);
-                    let com = v3(at[0], at[1], at[2]) + f.arm;
-                    self.hits.retain(|h| h.gap + h.n.dot(f.speed + f.w.cross(h.p - com)) * model.dt < MARGIN);
+                    if let Some((k, _)) = model.geom_flight[b] {
+                        let (at, f) = (&self.tree.q[model.joints[model.spins[k].joint].qadr..], &self.tree.flights[k]);
+                        let com = v3(at[0], at[1], at[2]) + f.arm;
+                        self.hits.retain(|h| h.gap + h.n.dot(f.speed + f.w.cross(h.p - com)) * model.dt < MARGIN);
+                    }
                 }
                 _ => apart = collide(&ga.shape, pa, &gb.shape, pb, MARGIN, &mut self.hits),
             }
@@ -2127,9 +2128,12 @@ impl Sim {
                 }
                 // Velocities are those in the middle of a step. A body that touches after the part t of it has gained only
                 // what forces give until then, and gets the rest after the bounce: as if the wall moved at this speed.
+                // But the own motion of what whirls is no force that gives energy.
+                let trees = [a, b].map(|b| model.body_last_dof[b].map(|d| model.dof_tree[d]));
+                let whirls = model.chained && self.whirls(&trees);
                 let t = &mut self.touches[i];
                 let lead = (0.5 - (c.gap / (-speed * dt)).max(0.0)) * t.velocity(&self.packed, &self.packed_dof, &self.search_w)[0];
-                self.bounces.push((i, t.target[0], lead));
+                self.bounces.push((i, t.target[0], if whirls { 0.0 } else { lead }));
                 t.target[0] = t.target[0].max(-c.bounce * speed + (1.0 + c.bounce) * lead - drift);
             }
         }
@@ -2170,12 +2174,12 @@ impl Sim {
         }
     }
 
-    /// The pairs of geoms with contacts that bounce, if what moves of them is loose: the range of their contacts, the part of
-    /// the step after which the first one touches, and the bodies that move.
-    fn bouncing_pairs(&self) -> Vec<(std::ops::Range<usize>, f64, [Option<usize>; 2])> {
+    /// The pairs of geoms with contacts that bounce: the range of their contacts, the part of the step after which the first
+    /// one touches, and the trees that move. Not those on moving bases, which go on while something bounces off.
+    fn bouncing_pairs(&self) -> Vec<(std::ops::Range<usize>, f64, [Option<u32>; 2])> {
         let (model, dt) = (&self.model, self.model.dt);
         let pair = |c: &Contact| (c.geom_a, c.geom_b);
-        let mut out: Vec<(std::ops::Range<usize>, f64, [Option<usize>; 2])> = vec![];
+        let mut out: Vec<(std::ops::Range<usize>, f64, [Option<u32>; 2])> = vec![];
         for &(i, ..) in &self.bounces {
             let c = &self.contacts[i];
             let t = (c.gap / (c.approach * dt)).max(0.0);
@@ -2183,19 +2187,33 @@ impl Sim {
                 last.1 = last.1.min(t);
                 continue;
             }
-            let bodies = [c.geom_a, c.geom_b].map(|g| Some(model.geoms[g].body).filter(|&b| model.body_last_dof[b].is_some()));
-            if bodies.iter().flatten().all(|&b| model.spinning[b]) {
+            let bodies = [c.geom_a, c.geom_b].map(|g| model.geoms[g].body);
+            let trees = bodies.map(|b| model.body_last_dof[b].map(|d| model.dof_tree[d]));
+            let loose = |b: usize| model.body_last_dof[b].is_none() || model.spinning[b];
+            if bodies.iter().all(|&b| loose(b)) || !self.gliding && trees[0] != trees[1] {
                 let first = self.contacts.partition_point(|x| pair(x) < pair(c));
-                out.push((first..first + self.contacts[first..].iter().take_while(|x| pair(x) == pair(c)).count(), t, bodies));
+                out.push((first..first + self.contacts[first..].iter().take_while(|x| pair(x) == pair(c)).count(), t, trees));
             }
         }
         out
     }
 
-    /// Does contact `i`, not one of these, touch one of these bodies?
-    fn meets(&self, i: usize, own: &std::ops::Range<usize>, bodies: &[Option<usize>; 2]) -> bool {
-        let c = &self.contacts[i];
-        !own.contains(&i) && [c.geom_a, c.geom_b].iter().any(|g| bodies.contains(&Some(self.model.geoms[*g].body)))
+    /// Does contact `i`, not one of these, touch one of these trees?
+    fn meets(&self, i: usize, own: &std::ops::Range<usize>, trees: &[Option<u32>; 2]) -> bool {
+        let (c, model) = (&self.contacts[i], &self.model);
+        let tree = |g: usize| model.body_last_dof[model.geoms[g].body].map(|d| model.dof_tree[d]);
+        !own.contains(&i) && [c.geom_a, c.geom_b].iter().any(|&g| tree(g).is_some_and(|t| trees.contains(&Some(t))))
+    }
+
+    /// Does a joint of these trees turn so far in this step that ways do not add up any more? Loose bodies may.
+    fn whirls(&self, trees: &[Option<u32>; 2]) -> bool {
+        let model = &self.model;
+        model.turning.iter().any(|&d| self.tree.v[d] * self.tree.v[d] > model.hurry && trees.contains(&Some(model.dof_tree[d])))
+    }
+
+    /// Does a limit or dry friction hold a joint of these trees?
+    fn holds(&self, trees: &[Option<u32>; 2]) -> bool {
+        self.limits.iter().any(|r| r.lambda != 0.0 && trees.contains(&Some(self.model.dof_tree[self.column_dof[r.at] as usize])))
     }
 
     /// A corner that bounces turns the body, and others come down. They have only the rest of the step for that, from where
@@ -2204,8 +2222,8 @@ impl Sim {
         let dt = self.model.dt;
         let rest_gap = REST_GAP * SOLVED * (self.model.gravity.norm() * dt).max(1e-3) * dt;
         let closing = |gap: f64| (gap - rest_gap).max(0.0);
-        for (own, t, bodies) in self.bouncing_pairs() {
-            if own.len() == 1 || (0..self.contacts.len()).any(|i| self.meets(i, &own, &bodies)) {
+        for (own, t, trees) in self.bouncing_pairs() {
+            if own.len() == 1 || (0..self.contacts.len()).any(|i| self.meets(i, &own, &trees)) {
                 continue;
             }
             for i in own {
@@ -2221,15 +2239,15 @@ impl Sim {
     }
 
     /// What bounces does so when it touches, within the step, and not from the start of it: it would rise too high by that.
-    /// Take back the way that its impulses add before. Only for a loose body that touches one other thing: impulses of
+    /// Take back the way that its impulses add before. Only for a body or a robot that touches one other thing: impulses of
     /// several that cancel out would no longer do so if they acted at different times.
     fn take_back(&mut self) {
         let model = self.shared_model();
         let dt = model.dt;
         self.shift.clear();
         self.shift.resize(model.nv, 0.0);
-        for (own, mut t, bodies) in self.bouncing_pairs() {
-            if t == 0.0 || (0..self.contacts.len()).any(|i| self.contacts[i].impulse[0] != 0.0 && self.meets(i, &own, &bodies)) {
+        for (own, mut t, trees) in self.bouncing_pairs() {
+            if t == 0.0 || self.holds(&trees) || self.whirls(&trees) || (0..self.contacts.len()).any(|i| self.contacts[i].impulse[0] != 0.0 && self.meets(i, &own, &trees)) {
                 continue;
             }
             let mut back = std::mem::take(&mut self.search_w);

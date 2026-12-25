@@ -821,7 +821,11 @@ impl Model {
             .collect();
         self.links = (0..self.geoms.len())
             .filter(|&g| jointed[g])
-            .filter(|&g| self.pairs.iter().zip(&self.pair_flies).any(|(&(a, b), &x)| x == Flies::Yes && (a == g || b == g)))
+            .filter(|&g| {
+                // What bounces off a plane has to find it before it is there.
+                let bounces = |a: usize, b: usize| b == g && flat(a) && self.geoms[a].bounce.max(self.geoms[b].bounce) > 0.0;
+                self.pairs.iter().zip(&self.pair_flies).any(|(&(a, b), &x)| x == Flies::Yes && (a == g || b == g) || bounces(a, b))
+            })
             .map(|g| (g, radius(g)))
             .collect();
         self.links_agile = self.links.iter().map(|&(g, r)| {

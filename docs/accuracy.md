@@ -147,8 +147,9 @@ depend on the time step:
 These are CPU values. On the graphics chip the last three are now 1.00, 0.99, and 0.99.
 
 - Single boxes still end between 0.4 and 1.2 times their energy: after one corner bounced, another may touch in the same step.
-- This holds for a loose body that touches one other thing. Bodies on joints, and those that touch several things at once,
-  bounce at the start of the step and rise a little too high.
+- This holds for a loose body that touches one other thing. On the CPU it also holds for bodies on joints, such as those in 2D
+  (`planar=True`), unless a joint is at its limit or turns by more than 0.25 rad in a step. What touches several things at once, and bodies on joints on the graphics
+  chip, bounce at the start of the step: with 4 ms and `bounce=1` a 2D ball rises 4% too high after 10 s.
 - A heavy ball that bounces on a light one on the ground loses energy, as both hits fall into one step: with 100 times the mass,
   0.14 times the energy was left after 5 s on the CPU.
 - Two loose bodies that hit each other keep their momentum exactly. Their angular momentum is off by 3e-4 to 9e-4 (median, CPU).
@@ -177,7 +178,8 @@ friction, gravity, or contacts (median, 1 at the start):
 - Smaller gains are left alone and add up without damping: after 60 s the medians were 1.01-1.57.
 - **Chains that hit something** must not have more energy at the end of the step than right after the hit. Four ever lighter links that hit the
   ground with `bounce=1` had up to 643 times their energy after 3 s on the CPU and 9,504 times on the graphics chip. Now it is at most 1.3
-  times. The price: they lose some, with medians of 0.91 (hanging) and 0.71 (floating).
+  times. The price: they lose some, with medians of 0.91 (hanging) and 0.71 (floating) on the graphics
+  chip, 0.99 and 0.81 on the CPU.
 - Of 6,000 random worlds, speeds grew more than 50 times or overflowed in 39. Now they do in 3 (CPU).
 - Robots with damped joints mostly take the same steps as before, bit by bit. The checks cost 0-5% on the CPU, and up to 10% of a step or 1.5% of the
   training time on the graphics chip.

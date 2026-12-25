@@ -951,3 +951,20 @@ def test_check_names_a_body_that_cannot_move():
 def test_mistakes_in_masses_name_the_body():
     with pytest.raises(ValueError, match="body 'ball': mass must be 0 or more, not -1"):
         bb.World().body("ball", free=True).sphere(.1, mass=-1)
+
+
+@pytest.mark.parametrize("bounce", [.5, 1])
+def test_balls_in_2d_rise_as_high_as_they_should(bounce):
+    for dt in (.002, .01):
+        w, n = bb.World(dt=dt), 16
+        w.body("ball", at=(0, 0, 1.05), planar=True).sphere(.05, mass=1, bounce=bounce)
+        s, top = bb.Sim(w, n), np.zeros(n)
+        start = np.linspace(0, .05, n)
+        q = np.tile(s.q0, (n, 1))
+        q[:, 1] += start
+        s.write(np.ones(n, bool), q, np.zeros((n, s.nv)))
+        for i in range(round(.95 / dt)):
+            s.step()
+            if i * dt > .5:
+                top = np.maximum(top, s.read("q")[:, 1] - s.q0[1] + 1)
+        np.testing.assert_allclose(top / (1 + start), bounce**2, atol=2e-3)
