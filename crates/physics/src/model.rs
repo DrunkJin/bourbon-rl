@@ -272,6 +272,9 @@ pub enum Integrator {
 pub const SLOW: f64 = 0.02;
 pub const HURRY: f64 = 0.25;
 
+/// The parts of robots and what they hit are looked at within a step if they are thinner than the way at this speed. In m/s.
+const RUSH: f64 = 50.0;
+
 /// Are two geoms looked at again where a step ends, if they move fast?
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Flies {
@@ -357,6 +360,8 @@ pub struct Model {
     pub(crate) pair_flies: Vec<Flies>,
     /// Geoms on joints that a loose body may meet: geom, and how far its points are from its middle.
     pub(crate) links: Vec<(usize, f64)>,
+    /// The square of the speed of any part of `links` is at most this times twice the kinetic energy.
+    pub(crate) links_agile: f64,
     /// The bodies they are on, and all that carry those, from the root on.
     pub(crate) link_bodies: Vec<usize>,
     /// For each geom, its pairs that do not say `Flies::No`.
@@ -425,6 +430,7 @@ impl Model {
             live_geoms: vec![],
             pair_flies: vec![],
             links: vec![],
+            links_agile: 0.0,
             link_bodies: vec![],
             pairs_of: vec![],
             pairs_when_hit: vec![],
@@ -730,6 +736,20 @@ impl Model {
         Some(Spin { joint, com, axes, rates: if round { V3::ZERO } else { rates } })
     }
 
+    /// Are there geoms that are looked at again where a step ends, if they move fast?
+    pub(crate) fn any_fast(&self) -> bool {
+        !self.flying.is_empty() || !self.links.is_empty()
+    }
+
+    /// Could two geoms, neither of them loose, get through each other within a step? Not if they are thicker than the way at
+    /// `RUSH`. The parts of one robot are not looked at, nor is the ground below it.
+    pub fn robots_may_pass(&self, a: usize, b: usize) -> bool {
+        let tree = |g: usize| self.body_last_dof[self.geoms[g].body].map(|d| self.dof_tree[d]);
+        let [sa, sb] = [a, b].map(|g| &self.geoms[g].shape);
+        let solid = |s: &Shape| !matches!(s, Shape::Plane | Shape::Terrain);
+        solid(sa) && solid(sb) && tree(a) != tree(b) && 2.0 * (sa.inner_radius() + sb.inner_radius()) < RUSH * self.dt
+    }
+
     /// See `Tree::coast`.
     fn find_turning(&mut self) {
         self.turning = (0..self.nv).filter(|&d| !self.spinning[self.dof_body[d]] && self.turns(d)).collect();
@@ -776,6 +796,7 @@ impl Model {
             _ if flat(a) && flies(b) && !edged(b) => Flies::WhenHit,
             _ if (flat(a) || known(a)) && known(b) && (flies(a) || flies(b)) => Flies::Yes,
             _ if solid(a) && solid(b) && (flies(a) || flies(b)) => Flies::Yes,
+            _ if self.robots_may_pass(a, b) => Flies::Yes,
             _ if hilly(a) && flies(b) || hilly(b) && flies(a) => Flies::Yes,
             _ => Flies::No,
         };
@@ -803,6 +824,13 @@ impl Model {
             .filter(|&g| self.pairs.iter().zip(&self.pair_flies).any(|(&(a, b), &x)| x == Flies::Yes && (a == g || b == g)))
             .map(|g| (g, radius(g)))
             .collect();
+        self.links_agile = self.links.iter().map(|&(g, r)| {
+            let (g, b) = (&self.geoms[g], &self.bodies[self.geoms[g].body]);
+            let i = b.inertia.principal().1;
+            let arm = (g.local.p - b.com).norm() + crate::tree::SPIN_SPARE * r;
+            // (u + w arm)^2 <= (1 / m + arm^2 / I) (m u^2 + I w^2)
+            1.0 / b.mass + arm * arm / i.x.min(i.y).min(i.z)
+        }).fold(0.0, f64::max);
         let mut on = vec![false; self.bodies.len()];
         for &(g, _) in &self.links {
             let mut b = self.geoms[g].body;

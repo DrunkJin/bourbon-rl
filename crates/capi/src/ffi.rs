@@ -15,14 +15,15 @@ use physics::*;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::path::PathBuf;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 
 pub const ABI_VERSION: u32 = 1;
 
 thread_local! {
     static ERROR: RefCell<CString> = RefCell::default();
-    static PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
 }
+/// What went wrong last, on any thread: worlds are stepped on threads of their own.
+static PANIC: Mutex<Option<String>> = Mutex::new(None);
 
 /// Run `f`; turn errors and panics into -1 plus a message, never an abort.
 fn guard(f: impl FnOnce() -> Result<(), String>) -> c_int {
@@ -35,11 +36,15 @@ fn guard(f: impl FnOnce() -> Result<(), String>) -> c_int {
                 .cloned()
                 .or_else(|| info.payload().downcast_ref::<&str>().map(|s| s.to_string()))
                 .unwrap_or_else(|| "internal error".into());
-            PANIC.with(|p| *p.borrow_mut() = Some(text));
+            // Threads that wait for others only repeat that something went wrong there.
+            let mut last = PANIC.lock().unwrap_or_else(PoisonError::into_inner);
+            if last.is_none() || !text.contains("scoped thread panicked") {
+                *last = Some(text);
+            }
         }));
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
-        Err(PANIC.with(|p| p.borrow_mut().take()).unwrap_or_else(|| "internal error".into()))
+        Err(PANIC.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_else(|| "internal error".into()))
     });
     match result {
         Ok(()) => 0,

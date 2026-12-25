@@ -848,9 +848,20 @@ impl<T: Real> Tree<T> {
             let spin = w.dot(*w).clamp(kick.dot(*kick), T::of(f64::INFINITY)).root();
             self.way[g] = (speed.dot(*speed).root() + spin * T::of(SPIN_SPARE * radius)) * dt;
         }
-        self.find_twists(model, |b, body_v| body_v[b]);
+        // Most robots are slow, as their velocities before this step tell: then contacts within the margin are enough.
+        let (mut hasty, most) = (0, T::of((0.5 * crate::sim::MARGIN / model.dt).powi(2)));
         for &(g, radius) in &model.links {
-            self.way[g] = self.link_course(model, g, radius).0;
+            let v = self.body_v[model.geoms[g].body];
+            let u = v.velocity_at(self.geom_pose[g].p);
+            let fast = (u.dot(u) + v.a.dot(v.a) * T::of((SPIN_SPARE * radius).powi(2))).above(most);
+            hasty |= fast;
+            self.way[g] = T::from_lanes(|i| (fast >> i & 1) as f64);
+        }
+        if hasty != 0 {
+            self.find_twists(model, |b, body_v| body_v[b]);
+            for &(g, radius) in &model.links {
+                self.way[g] = self.way[g] * self.link_course(model, g, radius).0;
+            }
         }
     }
 

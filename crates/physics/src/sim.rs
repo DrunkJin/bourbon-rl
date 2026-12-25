@@ -860,7 +860,7 @@ impl Sim {
         if model.integrator == Integrator::Rk4 && steady {
             let limits = self.near_limit();
             // `detect` asks how far free bodies fly in this step.
-            let v = (!model.flying.is_empty()).then(|| self.tree.v.clone());
+            let v = model.any_fast().then(|| self.tree.v.clone());
             if v.is_some() {
                 self.tree.predict(model, false);
             }
@@ -1076,7 +1076,9 @@ impl Sim {
             }
             let way = self.tree.way[a] + self.tree.way[b];
             // Balls and capsules stay on their side of the contacts that they have within the margin.
-            let slow = if is_round(&ga.shape) || is_round(&gb.shape) { MARGIN } else { STILL };
+            // So does what is slow of two robots, or at least it did not get far.
+            let robots = model.geom_flight[a].is_none() && model.geom_flight[b].is_none();
+            let slow = if robots || is_round(&ga.shape) || is_round(&gb.shape) { MARGIN } else { STILL };
             if way >= slow.max(apart) && model.pair_flies[pair as usize] == Flies::Yes {
                 self.fast.push(pair);
                 self.fast_apart.push(apart);
@@ -1285,7 +1287,9 @@ impl Sim {
     /// May a free body reach another one that is not near enough for a contact? Says so rather too often.
     fn may_be_fast(&mut self) -> bool {
         let model = self.shared_model();
-        if !model.links.is_empty() {
+        // No part is faster than all the energy could make it. Moving bases add speed of their own.
+        let square = self.w.iter().map(|w| w * w).sum::<f64>() * model.links_agile * model.dt * model.dt;
+        if !model.links.is_empty() && (self.gliding || !(square < 0.5 * MARGIN * MARGIN)) {
             self.find_twists();
             // Found already unless something made it faster.
             if model.links.iter().any(|&(g, radius)| self.tree.link_course(model, g, radius).0 > MARGIN.max(self.tree.way[g] + 1e-9)) {
@@ -1398,7 +1402,7 @@ impl Sim {
         self.again = false;
         self.cut.clear();
         let model = self.shared_model();
-        if model.flying.is_empty() {
+        if !model.any_fast() {
             return self.solve_constraints();
         }
         self.start.0.clone_from(&self.tree.v);
@@ -1789,7 +1793,8 @@ impl Sim {
         let (a, b) = model.pairs[pair];
         let round = is_round(&model.geoms[a].shape) || is_round(&model.geoms[b].shape);
         // What stopped may have done so where it still touches something that it would have left behind.
-        if self.goes[a] + self.goes[b] < if round { MARGIN } else { STILL } && !self.missed.contains(&self.fast[i]) {
+        let robots = model.geom_flight[a].is_none() && model.geom_flight[b].is_none();
+        if self.goes[a] + self.goes[b] < if robots || round { MARGIN } else { STILL } && !self.missed.contains(&self.fast[i]) {
             return 0.0;
         }
         if [a, b].iter().any(|g| matches!(model.geoms[*g].shape, Shape::Terrain)) {
@@ -3454,8 +3459,6 @@ impl Team {
                 }
                 for &(g, _) in &model.links {
                     s.tree.way[g] = t.way[g].lane(i);
-                    s.tree.geom_pose[g] = t.geom_pose[g].lane(i);
-                    known[i] |= s.tree.way[g] >= 0.5 * STILL;
                 }
                 if bouncy {
                     scatter(&mut s.tree.bias, &t.bias, |x| x.lane(i));
@@ -3477,6 +3480,7 @@ impl Team {
             for (i, s) in sims.iter_mut().enumerate() {
                 if !model.links.is_empty() && !s.fast.is_empty() {
                     scatter(&mut s.tree.s, &t.s, |x| Sv { a: x.a.lane(i), l: x.l.lane(i) });
+                    model.links.iter().for_each(|&(g, _)| s.tree.geom_pose[g] = t.geom_pose[g].lane(i));
                 }
                 needed[i] = s.needs_solver();
                 s.shifted = false;
@@ -3493,8 +3497,9 @@ impl Team {
                     scatter(&mut s.tree.dry_influence, &t.dry_influence, |x| x.lane(i));
                     scatter(&mut s.tree.mass, &t.mass, |x| x.lane(i));
                     scatter(&mut s.tree.inv_diag, &t.inv_diag, |x| x.lane(i));
-                    if !s.contacts.is_empty() || !model.flying.is_empty() {
+                    if !s.contacts.is_empty() || model.any_fast() {
                         scatter(&mut s.tree.s, &t.s, |x| Sv { a: x.a.lane(i), l: x.l.lane(i) });
+                        model.links.iter().for_each(|&(g, _)| s.tree.geom_pose[g] = t.geom_pose[g].lane(i));
                     }
                     s.settle(|tree| if !known[i] { scatter(&mut tree.flights, &t.flights, |f| f.lane(i)) });
                 } else {

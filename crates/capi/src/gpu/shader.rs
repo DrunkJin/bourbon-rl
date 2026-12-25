@@ -159,13 +159,12 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     let mut kinds: Vec<(u32, u32)> = vec![];
     let pairs = ints.len();
     let mut floats: Vec<f32> = vec![];
-    // Bodies on joints that a loose body may meet. They get flights as well, behind those of the loose bodies.
+    // Bodies on joints that a loose body, one of another robot, or something fixed may meet. They get flights as well, behind those of the loose bodies.
     let spin_of = |b: usize| m.spins.iter().position(|s| m.joints[s.joint].body == b);
     let jointed = |b: usize| !chains[b].is_empty() && spin_of(b).is_none() && !(extras.bases && still.contains(&m.root_of(b)));
-    let mut links: Vec<usize> = m.pairs.iter().map(|&(a, b)| (m.geoms[a].body, m.geoms[b].body))
-        .flat_map(|(a, b)| [(a, b), (b, a)])
-        .filter(|&(a, b)| jointed(a) && spin_of(b).is_some())
-        .map(|(a, _)| a)
+    let mut links: Vec<usize> = m.pairs.iter().flat_map(|&(a, b)| [(a, b), (b, a)])
+        .filter(|&(a, b)| jointed(m.geoms[a].body) && (spin_of(m.geoms[b].body).is_some() || m.robots_may_pass(a, b)))
+        .map(|(a, _)| m.geoms[a].body)
         .collect();
     links.sort_unstable();
     links.dedup();
@@ -173,7 +172,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     // the height map, if the pair is one for `look_ahead`: 0 for all others.
     let loose = |a: usize, b: usize| {
         let mut both = 0;
-        if [a, b].iter().all(|g| spin_of(m.geoms[*g].body).is_none()) {
+        if [a, b].iter().all(|g| spin_of(m.geoms[*g].body).is_none()) && !m.robots_may_pass(a, b) {
             return 0;
         }
         for (i, g) in [a, b].into_iter().enumerate() {

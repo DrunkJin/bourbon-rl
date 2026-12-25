@@ -632,6 +632,27 @@ def test_fast_balls_do_not_go_through_arms(held):
             assert np.abs(q[:, 0]).max() < 1e-3
 
 
+@pytest.mark.parametrize("post", [False, True])
+def test_fast_arms_do_not_go_through_each_other(post):
+    # Two rods swing against each other, or one against a post. Once all of them went through at 60 rad/s.
+    n = 256
+    w = bb.World(dt=.004, gravity=(0, 0, 0), ground=False)
+    w.body("a", at=(0, 0, .5)).hinge("one", axis="z").capsule((0, 0, 0), (.6, 0, 0), radius=.01, mass=1)
+    if post:
+        w.body("post", at=(.5, 0, 0)).capsule((0, 0, 0), (0, 0, 1), radius=.01)
+    else:
+        w.body("b", at=(1, 0, .5)).hinge("two", axis="z").capsule((0, 0, 0), (-.6, 0, 0), radius=.01, mass=1)
+    for s in both(w):
+        n = len(s.read("q"))
+        for swing in (10, 30, 60):
+            q, v = np.tile(s.q0, (n, 1)), np.zeros((n, s.nv))
+            q[:], v[:] = (-.15 - swing * np.linspace(.006, .008, n))[:, None], swing
+            s.write(np.ones(n, bool), q, v)
+            for _ in range(20):
+                s.step()
+            assert (s.read("q").min(1) < .05).all()
+
+
 def test_fast_hits_keep_momentum_and_gain_no_energy():
     # Balls that hit each other off center on the way through a step: friction makes them spin.
     n = 256
