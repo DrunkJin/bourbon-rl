@@ -269,7 +269,7 @@ M1에서 [hound.py](examples/hound.py)의 학습 반복 한 번에 걸린 초입
 | 힘 없이 도는 상자의 10초간 에너지 변화 | 2e-11% | 2e-7% | 107% |
 
 MuJoCo는 접촉을 일부러 부드럽게 다루므로 단단한 물체를 정답으로 삼는 이 비교에서 불리합니다.
-조건, 전체 결과, 한계는 [docs/accuracy.md](docs/accuracy.md)에 있습니다.
+조건, 전체 결과, 한계는 [docs/accuracy.ko.md](docs/accuracy.ko.md)에 있습니다.
 
 ## 한계
 

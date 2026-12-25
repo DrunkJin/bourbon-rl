@@ -326,7 +326,7 @@ Error against textbook answers with a 4 ms time step:
 | Box spinning freely, change of energy in 10 s | 2e-11% | 2e-7% | 107% |
 
 These answers assume perfectly rigid bodies, while MuJoCo softens contacts on purpose, so the
-comparison favors bourbon. Method, all results, and limits: [docs/accuracy.md](docs/accuracy.md) (Korean).
+comparison favors bourbon. Method, all results, and limits: [docs/accuracy.md](docs/accuracy.md).
 
 ## Limits
 
