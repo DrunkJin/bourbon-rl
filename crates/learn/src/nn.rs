@@ -149,12 +149,12 @@ fn add_product<const FUSED: bool>(c: &mut [f32], a: Rows, b: &[f32], n: usize) {
     }
     let (m, depth) = (c.len() / n, b.len() / n);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if m * n * depth >= apple::WORTH && (a.1 == 1 || a.2 == 1) {
+    if apple::pays(m, n, depth) && (a.1 == 1 && a.2 >= m || a.2 == 1 && a.1 >= depth) {
         if let Some(product) = apple::product() {
             assert!(c.len() == m * n && b.len() == depth * n && (m - 1) * a.1 + (depth - 1) * a.2 < a.0.len());
-            let (turned, apart) = if a.2 == 1 { (111, a.1.max(depth)) } else { (112, a.2.max(m)) };
+            let (turned, apart) = if a.2 == 1 { (111, a.1) } else { (112, a.2) };
             let [m, n, k, apart] = [m, n, depth, apart].map(|x| x as i32);
-            // SAFETY: the assert covers all places that these sizes and distances reach.
+            // SAFETY: the assert covers all places that these sizes and distances reach, and `pays` keeps them small.
             unsafe { product(101, turned, 111, m, n, k, 1.0, a.0.as_ptr(), apart, b.as_ptr(), n, 1.0, c.as_mut_ptr(), n) };
             return;
         }
@@ -169,10 +169,29 @@ fn add_tiles<const FUSED: bool>(c: &mut [f32], a: Rows, b: &[f32], n: usize) {
     // Every place that the tiles below touch lies inside.
     assert!(c.len() == m * n && b.len() == depth * n);
     assert!(depth == 0 || (m - 1) * a.1 + (depth - 1) * a.2 < a.0.len());
+    if n <= 8 && m >= 16 && a.1 == 1 && a.2 == m {
+        // Few columns do not fill the registers, but those of the turned product do.
+        let mut turned = vec![0.0; m * n];
+        add_tiles::<FUSED>(&mut turned, Rows(b, 1, n), &a.0[..m * depth], m);
+        for (i, c) in c.chunks_exact_mut(n).enumerate() {
+            c.iter_mut().zip(turned[i..].iter().step_by(m)).for_each(|(c, x)| *c += x);
+        }
+        return;
+    }
+    let mut column = [0.0; DEPTH];
     for from in (0..depth).step_by(DEPTH) {
         let k = DEPTH.min(depth - from);
         let mut j = 0;
         while j < n {
+            if n - j < 4 && a.2 == 1 {
+                // Too narrow for the registers: sum along the rows of `a` instead.
+                column.iter_mut().zip(b[from * n + j..].iter().step_by(n)).take(k).for_each(|(x, b)| *x = *b);
+                for i in 0..m {
+                    c[i * n + j] += dot::<FUSED>(&a.0[i * a.1 + from..][..k], &column[..k]);
+                }
+                j += 1;
+                continue;
+            }
             let width = match n - j {
                 16.. => 16,
                 8.. => 8,
@@ -205,6 +224,19 @@ fn add_tiles<const FUSED: bool>(c: &mut [f32], a: Rows, b: &[f32], n: usize) {
     }
 }
 
+#[inline(always)]
+fn dot<const FUSED: bool>(a: &[f32], b: &[f32]) -> f32 {
+    let mut sums = [0.0f32; 16];
+    let (a, b) = (a.chunks_exact(16), b.chunks_exact(16));
+    let rest = a.remainder().iter().zip(b.remainder()).fold(0.0, |s, (a, b)| madd::<FUSED>(*a, *b, s));
+    for (a, b) in a.zip(b) {
+        for i in 0..16 {
+            sums[i] = madd::<FUSED>(a[i], b[i], sums[i]);
+        }
+    }
+    sums.iter().sum::<f32>() + rest
+}
+
 /// The matrix units of Apple chips, which only the Accelerate framework of macOS may use. It is part of the system, and is
 /// loaded with the first large product, so that programs that do not learn start as fast as before.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -221,8 +253,12 @@ mod apple {
         fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
     }
 
-    /// Multiplications from which on a call pays.
-    pub const WORTH: usize = 32768;
+    /// Is the product large enough for a call to pay, also while other threads use the same units? Measured on an M1. Larger
+    /// sides than these do not occur, and might not fit the numbers of the library.
+    pub fn pays(m: usize, n: usize, depth: usize) -> bool {
+        let sides = [m, n, depth];
+        sides.iter().all(|x| (5..1 << 20).contains(x)) && m * n >= 192 && m * n * depth >= 49152
+    }
 
     pub fn product() -> Option<Product> {
         static PRODUCT: OnceLock<Option<Product>> = OnceLock::new();
@@ -309,7 +345,7 @@ mod tests {
     fn all_products_agree() {
         let mut rng = Rng::new(5);
         // Rows, depth, columns: small ones, odd ones, and those of a usual network.
-        for (m, k, n) in [(3, 5, 2), (33, 65, 17), (40, 41, 43), (192, 48, 128), (128, 192, 128), (300, 700, 9)] {
+        for (m, k, n) in [(3, 5, 2), (33, 65, 17), (40, 41, 43), (192, 48, 128), (128, 192, 128), (300, 700, 9), (192, 300, 1), (31, 37, 3)] {
             let mut random = |n: usize| (0..n).map(|_| rng.normal() as f32).collect::<Vec<_>>();
             let (a, b, start) = (random(m * k), random(k * n), random(m * n));
             for (row, column) in [(k, 1), (1, m)] {
