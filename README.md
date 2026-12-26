@@ -126,6 +126,8 @@ which include the Ant, Half Cheetah, Hopper, Walker, and Humanoid files of Gymna
   is not certain to work here. Cylinders collide as capsules, or as prisms if they
   are wider than long, and torsional friction is not used.
 - A file without a floor gets one with `ground=True`.
+- Joint positions count from the pose in the file. MuJoCo adds the `ref` of a joint: `rootz` of its Hopper starts at 1.25
+  there and at 0 here. Add it in `observe` if a policy has to run in both.
 
 ### Save, continue, compare
 
