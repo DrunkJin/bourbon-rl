@@ -76,7 +76,7 @@ run = bb.train(Balance, live=True)
 - **여러 에이전트**: `@bb.task(world, agents=2)`. 신경망 하나가 모든 에이전트를 맡아 자기 자신과 겨룹니다. 한쪽이 얻는 만큼 다른 쪽이 잃는 과제라면 학습 중에 무작위 상대와 겨룬 점수를 보여 줍니다. `bb.evaluate(Duel, [run, "random"])`으로 두 정책을 붙입니다.
 - **역할별 신경망**: `@bb.task(world, roles={"tagger": 1, "runner": 2})`. 역할마다 관측, 행동, 보상, 신경망이 따로입니다. 예제: [examples/tag.py](examples/tag.py)
 - **지형**: `world.terrain(heights, cell=0.1)`
-- **URDF**: `bb.load_urdf("robot.urdf")`. 충돌 메시와 `package://` 경로도 읽습니다. 지원하지 않는 요소를 만나면 무시하지 않고 오류를 냅니다.
+- **URDF**: `bb.load_urdf("robot.urdf")`. 충돌 메시와 `package://` 경로도 읽습니다. 지원하지 않는 요소는 오류를 내고, 빼고 읽은 것은 경고로 알립니다.
 - **MuJoCo 파일**: `bb.load_mjcf("robot.xml", keyframe="home")`. 모터와 접촉 규칙, 키프레임까지 가져옵니다. 행동 -1~1은 모터의 조종 범위
   전체이고, 0이면 서보가 시작 자세를 지킵니다. Gymnasium의 Ant, Half Cheetah, Hopper, Walker, Humanoid 파일로 질량, 자세, 관절 가속도,
   부딪히는 도형 쌍이 MuJoCo와 같은지 시험했습니다. 메시는 MuJoCo처럼 볼록 껍질로 부딪힙니다. 텐던, 볼 관절, equality처럼 지원하지 않는 요소는 한 번에 모아 오류로

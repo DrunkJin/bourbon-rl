@@ -1,6 +1,9 @@
 import json
 import math
 import re
+import signal
+import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -160,7 +163,7 @@ def test_check_accepts_good_and_explains_bad_tasks():
     def messages(**m):
         return " ".join(t for _, t in bb.check(balance(**m), seconds=1, verbose=False))
     assert messages() == ""
-    assert "reward is constant" in messages(reward=lambda self, s: 0.0)
+    assert "reward is constant: 0 in every step" in messages(reward=lambda self, s: 0.0)
     assert "constant" not in messages(reward=lambda self, s: 1.0)  # Survive: episodes can end.
     assert "first step" in messages(terminated=lambda self, s: s.time > 0)
     assert "nan" in messages(reward=lambda self, s: np.full(s.n, np.nan))
@@ -1201,3 +1204,190 @@ def test_copies_with_stiff_springs_are_the_same_alone():
         s.step(substeps=90)
         one.step(substeps=90)
         assert (s.read("q")[0] == one.read("q")[0]).all(), seed
+
+
+def test_a_run_keeps_its_own_policy_when_another_training_uses_its_folder(tmp_path):
+    t, o = cart(), dict(num_envs=16, horizon=8, verbose=False, dir=tmp_path)
+    obs = np.random.default_rng(1).normal(size=(20, bb.make(t, 1).obs_dim))
+    first = bb.train(t, 1, seed=1, **o)
+    mine = first.policy(obs)
+    second = bb.train(t, 3, seed=5, **o)
+    assert not np.array_equal(second.policy(obs), mine)
+    assert np.array_equal(first.policy(obs), mine) and np.array_equal(bb.Policy(first)(obs), mine)
+    # Going on from the first one goes on from its own file.
+    more = bb.train(t, 1, resume=first, num_envs=16, horizon=8, verbose=False, dir=tmp_path / "more")
+    assert more.history[-1]["iteration"] == 2
+
+
+def pair():
+    w = bb.World()
+    for name, y in (("a", 0), ("b", 1)):
+        w.body(name, at=(0, y, 1)).slide(name, axis="x").box((.4, .2, .2), mass=1)
+        w.motor(name, force=5)
+
+    @bb.task(w, seconds=1, roles={"left": 1, "right": 1})
+    class Pair:
+        actions = {"left": 1, "right": 1}
+
+        def control(self, s):
+            return np.stack([s.action[r][:, 0, 0] for r in ("left", "right")], 1)
+
+        def observe(self, s, role, me):
+            return [s.q, s.v]
+
+        def reward(self, s, role, me):
+            return -np.abs(s.angle("a" if role == "left" else "b"))
+    return Pair
+
+
+def test_roles_take_runs_and_explain_what_does_not_fit(tmp_path):
+    t, o = pair(), dict(num_envs=16, horizon=8, verbose=False)
+    run = bb.train(t, 1, dir=tmp_path / "pair", hidden={"right": (32, 32)}, **o)
+    for p in (run, run.path, run.policy, {"left": run, "right": "random"}, {"left": run.path, "right": None}):
+        assert set(bb.evaluate(t, p, 4)) == {"left", "right"}
+    for p in ([run, "random"], run.policy["left"], run.path / "left.policy"):
+        with pytest.raises(ValueError, match="roles; give a policy for each, as in {'left': run"):
+            bb.evaluate(t, p, 4)
+    with pytest.raises(ValueError, match="one policy per role; give one of .*left.policy"):
+        bb.Policy(run.path)
+    with pytest.raises(ValueError, match="one policy per role; take one"):
+        bb.Policy(run)
+    with pytest.raises(TypeError, match="observations by role"):
+        run.policy(np.zeros((1, 4)))
+    with pytest.raises(ValueError, match="resume needs the run folder"):
+        bb.train(t, 1, resume=run.path / "left.policy", dir=tmp_path / "x", **o)
+    with pytest.raises(ValueError, match="hidden by role needs the roles left, right, not middle"):
+        bb.train(t, 1, hidden={"middle": (32,)}, dir=tmp_path / "x", **o)
+    with pytest.raises(ValueError, match="roles must map simple names"):
+        bb.task(bb.World(), roles=["left", "right"])
+    run.policy.export(tmp_path / "out")
+    assert {p.name for p in (tmp_path / "out").iterdir()} == {"left.onnx", "right.onnx"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows ends a process at once")
+@pytest.mark.parametrize("task", ["'cartpole'", "Task"])
+def test_a_request_to_end_the_process_saves_first(tmp_path, task):
+    code = f"""
+import numpy as np, bourbon as bb
+w = bb.World(); w.body("c", at=(0, 0, 1)).slide("x").box((.4, .2, .2), mass=1); w.motor("x", 5)
+@bb.task(w)
+class Task:
+    def observe(self, s): return [s.q, s.v]
+    def reward(self, s): return -np.abs(s.angle("x"))
+bb.train({task}, minutes=5, num_envs=32, dir={str(tmp_path / "run")!r}, callback=lambda s: print("one", flush=True))
+print("goes on")
+"""
+    p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    while "one" not in p.stdout.readline():
+        pass
+    p.send_signal(signal.SIGTERM)
+    out = p.communicate(timeout=60)[0]
+    assert p.returncode == -signal.SIGTERM and "saved first" in out and "goes on" not in out
+    assert bb.Policy(tmp_path / "run").act_dim == 1
+
+
+def test_an_open_page_hears_that_the_training_is_done():
+    from bourbon.train import Live
+    live, heard = Live("0", "x"), []
+    get = lambda: json.load(urllib.request.urlopen(live.url + "/stats"))["done"]
+    assert get() is False
+    page = threading.Timer(.5, lambda: heard.append(get()))
+    page.start()
+    live.done()
+    page.join()
+    assert heard == [True]
+
+
+def test_clips_from_the_side_and_wrong_options(tmp_path):
+    def camera(world):
+        page = open(bb.show(world, seconds=.1, open=False)).read()
+        return float(re.search('"yaw":([-.0-9]+)', page)[1])
+    flat, turned, free = bb.World(), bb.World(), bb.World()
+    flat.body("a", at=(0, 0, 1), planar=True).sphere(.1, mass=1)
+    turned.body("a", at=(0, 0, 1), rotation=bb.euler(0, 0, np.pi / 2)).hinge("j", "x").sphere(.1, mass=1, at=(0, .3, 0))
+    free.body("a", at=(0, 0, 1), free=True).sphere(.1, mass=1)
+    assert [round(camera(w), 2) for w in (flat, turned, free)] == [-1.57, -1.57, -1.0]
+    t = cart()
+    with pytest.raises(TypeError, match="unknown option 'fps'; available: width"):
+        bb.record(t, None, tmp_path / "a.mp4", 1, fps=30)
+    with pytest.raises(ValueError, match="width must be a whole number"):
+        bb.record(t, None, tmp_path / "a.mp4", 1, width=0)
+    bb.record(t, None, tmp_path / "a.html", .1, yaw=.5, distance=7)
+    assert '"dist":7,"yaw":0.5,' in (tmp_path / "a.html").read_text()
+
+
+def test_urdf_says_what_it_leaves_out():
+    def robot(link="", joint="", more="", kind="revolute", name="b"):
+        return f"""<robot name="r"><link name="a"><inertial><mass value="1"/><inertia ixx="1" iyy="1" izz="1"/></inertial></link>
+            <link name="{name}">{link or '<inertial><mass value="1"/><inertia ixx="1" iyy="1" izz="1"/></inertial>'}</link>
+            <joint name="j" type="{kind}"><parent link="a"/><child link="{name}"/>
+            <limit lower="0" upper="1" effort="5" velocity="2"/>{joint}</joint>{more}</robot>"""
+    r = bb.load_urdf(robot())
+    assert r.efforts == {"j": 5} and r.speeds == {"j": 2}
+    assert bb.load_urdf(robot(kind="fixed")).efforts == {}
+    with pytest.raises(ValueError, match="xacro file; expand it first"):
+        bb.load_urdf(robot(link='<inertial><mass value="${m}"/></inertial>'))
+    with pytest.raises(ValueError, match="2 links named 'a'"):
+        bb.load_urdf(robot(name="a"))
+    with pytest.raises(ValueError, match="link 'b': expected a number, not 'x'"):
+        bb.load_urdf(robot(link='<collision><geometry><sphere radius="x"/></geometry></collision>'))
+    with pytest.raises(ValueError, match="joint 'j': expected 3 numbers, not '1 0'"):
+        bb.load_urdf(robot(joint='<axis xyz="1 0"/>'))
+    with pytest.raises(ValueError, match="'b': mass must be 0 or more"):
+        bb.load_urdf(robot(link='<inertial><mass value="-1"/><inertia ixx="1" iyy="1" izz="1"/></inertial>'))
+    with pytest.warns(UserWarning, match="link 'b': no body can have this inertia"):
+        bb.load_urdf(robot(link='<inertial><mass value="1"/><inertia ixx="1" iyy="1" izz="5"/></inertial>'))
+    with pytest.warns(UserWarning, match="<gazebo> are not used"):
+        bb.load_urdf(robot(more='<gazebo reference="b"><mu1>0.2</mu1></gazebo>'))
+
+
+def test_urdf_friction_by_link():
+    text = """<robot name="r"><link name="a"><inertial><mass value="1"/><inertia ixx="1" iyy="1" izz="1"/></inertial>
+        <collision><geometry><box size="1 1 1"/></geometry></collision></link><link name="b">
+        <collision><geometry><sphere radius="1"/></geometry></collision></link>
+        <joint name="j" type="fixed"><parent link="a"/><child link="b"/></joint></robot>"""
+    grips = lambda **o: [b.shapes[0][5] for b in bb.load_urdf(text, **o).bodies[1:]]
+    assert grips() == [.8, .8] and grips(friction=.3) == [.3, .3] and grips(friction={"b": 2}) == [.8, 2]
+    with pytest.raises(ValueError, match="unknown links: c"):
+        grips(friction={"c": 1})
+
+
+def test_degrees_and_empty_terrain_are_noticed():
+    w = bb.World()
+    with pytest.warns(UserWarning, match="use math.radians"):
+        w.body("a").hinge("j", limits=(-90, 90))
+    with pytest.raises(ValueError, match="limits must be .low, high., got 1"):
+        w.body("b").hinge("k", limits=1)
+    with pytest.warns(UserWarning, match="use math.radians"):
+        bb.euler(0, 0, 90)
+    with pytest.raises(ValueError, match="must be more than 0, not 0"):
+        w.terrain(np.zeros((3, 3)), cell=0)
+
+
+def test_check_follows_values_through_each_other():
+    def reward(self, s):
+        out = getattr(self, "z", s.q[:, 0])
+        self.z = getattr(self, "a", s.q[:, 0]) * 1.0
+        self.a = getattr(self, "a", 0 * s.q[:, 0]) + s.q[:, 0]
+        return out
+    t = cart()
+    t.reward = reward
+    found = " ".join(m for _, m in bb.check(t, verbose=False))
+    assert "self.a keeps" in found and "self.z keeps" in found
+
+    def reward(self, s):  # Only one of the two is read before it is written.
+        last, self.prev = getattr(self, "prev", 0), s.q[:, 0].copy()
+        self.zone = np.abs(last) + s.q[:, 0]
+        return self.zone
+    t.reward = reward
+    found = " ".join(m for _, m in bb.check(t, verbose=False))
+    assert "self.prev keeps" in found and "self.zone" not in found
+
+
+def test_the_command_line_takes_the_task_after_live(monkeypatch):
+    from bourbon.__main__ import main
+    seen = []
+    monkeypatch.setattr(bb, "train", lambda task, **a: seen.append((task, a["live"])))
+    for line in ("train --live cartpole", "train cartpole --live", "train --live 8080 cartpole", "train cartpole --live 0.0.0.0:1", "train cartpole"):
+        assert main(line.split()) == 0
+    assert seen == [("cartpole", x) for x in (True, True, "8080", "0.0.0.0:1", None)]

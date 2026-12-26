@@ -123,7 +123,9 @@ def _run(task, seconds, n, seed, threads, say):
             if is_gym(task):
                 say("note", "the reward never changed in this short trial")
             else:
-                say("error", f"the reward{of} is constant, so there is nothing to learn")
+                say("warning", f"the reward{of} is constant: {both.flat[0]:g} in every step of this short trial, without and with "
+                               "random actions. Learning starts only once it changes. A reward for something rare needs luck to "
+                               "be found: reward getting closer as well")
         everything = np.concatenate([s_obs, r_obs]).reshape(-1, t.obs_dim)
         flat = np.flatnonzero(np.ptp(everything, axis=0) < 1e-9)
         if len(flat):
@@ -138,22 +140,37 @@ def _arrays(env):
     return {k for k, x in getattr(task, "__dict__", {}).items() if isinstance(x, np.ndarray) and x.ndim and len(x) == env.worlds}
 
 
+def _kept(x):
+    """A copy of something on `self`, as far as arrays go."""
+    if isinstance(x, np.ndarray):
+        return x.copy()
+    if type(x) in (list, tuple):
+        return type(x)(map(_kept, x))
+    return {k: _kept(v) for k, v in x.items()} if type(x) is dict else x
+
+
 def _leaks(env, names):
     """Those of them that the task reads before it writes them again: spoil them and see what comes out."""
-    found = []
+    if not names:
+        return []
+    found, still = [], join(env, {k: np.zeros((t.num_envs, t.act_dim)) for k, t in parts(env).items()})
+    before = {k: _kept(x) for k, x in vars(env.task).items()}
     for name in sorted(names):
         x = getattr(env.task, name)
         if x.dtype.kind != "f":
             continue
         setattr(env.task, name, np.full_like(x, np.nan))
         try:
-            _, reward, _, _, info = env.step(join(env, {k: np.zeros((t.num_envs, t.act_dim)) for k, t in parts(env).items()}))
-            results = [*split(env, reward).values(), *split(env, info["final_obs"]).values()]
-            if any(np.isnan(r).any() for r in results):
-                found.append(name)
+            for _ in range(2):  # It may reach the results through another one, a step later.
+                _, reward, _, _, info = env.step(still)
+                results = [*split(env, reward).values(), *split(env, info["final_obs"]).values()]
+                if any(np.isnan(r).any() for r in results):
+                    found.append(name)
+                    break
         except Exception:
             pass  # Something in it takes no nan. That says nothing about where it comes from.
-        setattr(env.task, name, x)
+        vars(env.task).clear()  # What the nan reached must not count for the next one.
+        vars(env.task).update({k: _kept(v) for k, v in before.items()})
     return found
 
 

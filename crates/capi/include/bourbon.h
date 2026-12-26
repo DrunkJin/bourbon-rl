@@ -193,6 +193,8 @@ int rl_train(const char *task, const rl_train_options * /* or NULL */, rl_report
 int rl_recorder_create(const rl_sim *, double fps, const char *title,
                        double distance /* of the camera; 0 for the default */, rl_recorder **out);
 int rl_recorder_create_env(const rl_env *, const char *title, rl_recorder **out);
+/* Camera: angle around z (usually -1), angle above the ground (0.3), both in radians, and distance (m), where 0 keeps it. */
+int rl_recorder_look(rl_recorder *, double yaw, double pitch, double distance);
 int rl_recorder_push(rl_recorder *, const rl_sim *, size_t index, const double focus[3],
                      const double goal[3] /* or NULL */);
 int rl_recorder_push_env(rl_recorder *, const rl_env *, size_t index);
@@ -207,6 +209,7 @@ int rl_live_create(const char *at, const char *title, const char *curves, uint16
 int rl_live_point(const rl_live *, size_t iteration, const double *rewards, size_t count);
 int rl_live_wanted(const rl_live *, size_t iteration);
 int rl_live_clip(const rl_live *, size_t iteration, const rl_recorder *);
+/* Say that the training has ended. Waits up to 5 s for a browser that is watching to hear of it. */
 int rl_live_done(const rl_live *);
 void rl_live_free(rl_live *);
 

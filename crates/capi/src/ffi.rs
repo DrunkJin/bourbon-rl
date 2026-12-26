@@ -1207,6 +1207,22 @@ pub unsafe extern "C" fn rl_recorder_create_env(
     })
 }
 
+/// Where the camera stands around the focus: `yaw` around z and `pitch` above the ground (rad), and how far away (m); a distance of 0 keeps it.
+#[no_mangle]
+pub unsafe extern "C" fn rl_recorder_look(r: *mut Recording, yaw: f64, pitch: f64, distance: f64) -> c_int {
+    guard(|| {
+        if !(yaw.is_finite() && pitch.abs() < 1.5 && distance >= 0.0 && distance.is_finite()) {
+            return Err(format!("the camera needs a pitch between -1.5 and 1.5 and a distance that is not negative, got {pitch} and {distance}"));
+        }
+        let r = handle_mut(r)?;
+        (r.yaw, r.pitch) = (yaw, pitch);
+        if distance > 0.0 {
+            r.distance = distance;
+        }
+        Ok(())
+    })
+}
+
 /// Add a frame. The camera follows `focus`; `goal` marks a target and may be NULL.
 #[no_mangle]
 pub unsafe extern "C" fn rl_recorder_push(
@@ -1266,7 +1282,7 @@ pub unsafe extern "C" fn rl_recorder_save_mp4(
     guard(|| {
         let path = text(path, "path")?;
         let r = handle(r)?;
-        let d = VideoOptions { distance: r.distance, ..Default::default() };
+        let d = VideoOptions { distance: r.distance, yaw: r.yaw, pitch: r.pitch, ..Default::default() };
         let o = VideoOptions {
             width: if width > 0 { width } else { d.width },
             height: if height > 0 { height } else { d.height },

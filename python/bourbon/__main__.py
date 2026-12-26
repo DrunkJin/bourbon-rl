@@ -1,6 +1,7 @@
 """Command line: bourbon new | list | show | check | train | record | export"""
 import argparse
 import importlib.util
+import re
 import sys
 import traceback
 from pathlib import Path
@@ -78,7 +79,13 @@ def main(argv=None):
     x.add_argument("--out", default="policy.onnx")
     c = sub.add_parser("check", help="look for mistakes in a task")
     c.add_argument("task")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    for i, x in enumerate(argv[:-1]):  # `--live file.py:Task`: that is the task, not an address.
+        if x == "--live" and argv[i + 1][0] != "-" and not re.fullmatch(r"(\S+:)?\d+", argv[i + 1]):
+            argv[i] = "--live="
     a = vars(p.parse_args(argv))
+    if a.get("live") == "":
+        a["live"] = True
     command = a.pop("command")
     try:
         if command == "new":

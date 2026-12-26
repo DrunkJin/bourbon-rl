@@ -257,7 +257,7 @@ def to_gym(task, num_envs=None, seed=1, threads=0, device="cpu"):
                     last = {k: x for k, x in more.items() if k != "success_rate"}
                     if "success_rate" in more:
                         last["is_success"] = more["success_rate"].astype(bool)
-                    extra["final_info"] = last | {"_" + k: done for k in last if "_" + k not in last}
+                    extra["final_info"] = last | {"_" + k: done for k in last}  # A mask wins over a metric of that name.
                     extra["_final_info"] = done
             return obs, reward, term, trunc, extra
     return Many()

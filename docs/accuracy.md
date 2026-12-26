@@ -201,11 +201,11 @@ friction, gravity, or contacts (median, 1 at the start):
 - **Fast chains on stiff springs** could gain energy without end where poses change much within a step: an undamped chain of three
   links with 3000 N m/rad, thrown at 20 rad/s, overflowed with 4 ms, and often with 2 ms. Now each chain gets no more energy than it had, plus
   the work of forces and contacts. Of 128 such throws at 5, 20, and 60 rad/s, none had more than 2.2 times its energy after 4 s, with steps
-  from 0.5 to 4 ms. The median at 20 rad/s is 0.99 with 2 ms and 1.07 with 1 ms, but 0.07 with 4 ms: steps too coarse for the springs lose
+  from 0.5 to 4 ms. The median at 20 rad/s is 0.97 with 2 ms and 1.06 with 1 ms, but 0.07 with 4 ms: steps too coarse for the springs lose
   energy. A chain hit from outside takes up what it should with fine enough steps (0.670 of the energy of the ball with 1 ms, 0.673 with
   0.1 ms), and too little with 4 ms (0.31). Chains on moving bases are not looked after.
-- **Several servos at their limit at once** are solved together, so that arms do not shake. In hard cases, one step in 500 let a servo
-  give over 1% more than its `force`.
+- **Several servos at their limit at once** are solved together, so that arms do not shake. None of them ever gives more than
+  its `force`.
 - **Damping of servos** (`servo(damping=...)`, `kv` in MJCF) is part of the force that `force` limits. A joint with the numbers of a Panda arm
   follows MuJoCo to within 0.5% with 4 ms.
 - Worlds with moving bases, and `rk4`, do without this.

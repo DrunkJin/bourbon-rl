@@ -782,6 +782,8 @@ class _Loader:
                 if not (even and control):
                     limits.append(sorted(x / scale for x in f))
             lo, hi = max((x[0] for x in limits), default=-max(1.0, abs(held or 0))), min((x[1] for x in limits), default=max(1.0, abs(held or 0)))
+            if damping and held is not None and not control:  # More than the force at rest: only damping makes that useful.
+                lo, hi = min(lo, -abs(held)), max(hi, abs(held))
             most = max(abs(lo), abs(hi))
             if not lo < hi:
                 self.problem(f"{where}: empty control range")

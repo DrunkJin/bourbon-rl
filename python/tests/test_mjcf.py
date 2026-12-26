@@ -319,3 +319,13 @@ def test_what_is_left_out_of_a_file_is_said():
         bb.load_mjcf(f'<mujoco>{body}<actuator><motor joint="j" gear="5"/><motor joint="j" gear="5"/></actuator></mujoco>')
     with pytest.warns(UserWarning, match="speeds are not taken over"):
         bb.load_mjcf(f'<mujoco>{body}<keyframe><key qpos="1" qvel="3"/></keyframe></mujoco>', keyframe=0)
+
+
+def test_a_speed_servo_starts_at_a_command_above_its_force_limit():
+    w = bb.load_mjcf("""<mujoco><option timestep=".01" gravity="0 0 0"/><worldbody><body name="b"><joint type="slide" name="x"/>
+        <geom type="sphere" size=".1" mass="1"/></body></worldbody><actuator><velocity joint="x" kv="1" forcerange="-2 2"/></actuator>
+        <keyframe><key ctrl="10"/></keyframe></mujoco>""", keyframe=0)
+    s = bb.Sim(w, 1)
+    s.write([True], [[0]], [[10]])
+    s.step(s.home)
+    assert abs(s.read("v")[0, 0] - 10) < 1e-9

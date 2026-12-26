@@ -114,6 +114,7 @@ _SIGNATURES = {
     "rl_train": [_T, _P, Report, _P, _P, _S],
     "rl_recorder_create": [_P, _D, _T, _D, _P],
     "rl_recorder_create_env": [_P, _T, _P],
+    "rl_recorder_look": [_P, _D, _D, _D],
     "rl_recorder_push": [_P, _P, _S, _P, _P],
     "rl_recorder_push_env": [_P, _P, _S],
     "rl_recorder_save_html": [_P, _T],
