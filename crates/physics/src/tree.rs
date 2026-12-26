@@ -52,6 +52,8 @@ pub struct Tree<T = f64> {
     pub(crate) twists: Vec<Sv<T>>,
     /// One for each of `Model::spins`.
     pub(crate) flights: Vec<Flight<T>>,
+    /// Twice the kinetic energy that `compute_bias` found, without armatures. With `flies` that is of the bodies on joints.
+    moving: T,
     /// See `coast`.
     pub(crate) coasting: bool,
     /// What the motion by itself changed of the velocities, if `coasting`.
@@ -324,6 +326,7 @@ impl<T: Real> Tree<T> {
             bias: vec![zero; nv],
             way: vec![zero; model.geoms.len()],
             twists: vec![Sv::default(); nb],
+            moving: zero,
             coasting: false,
             own: vec![zero; nv],
             held: vec![],
@@ -432,13 +435,16 @@ impl<T: Real> Tree<T> {
     pub(crate) fn compute_bias(&mut self, model: &Model, flies: bool, forces: bool) {
         let zero = V3::ZERO.all::<T>();
         let gravity = Sv { a: zero, l: if forces { (-model.gravity).all() } else { zero } };
+        let mut moving = T::of(0.0);
         for b in 1..model.bodies.len() {
             let i = &self.inertia[b];
             let v = self.body_v[b];
             let mut f = if flies && model.spinning[b] {
                 i.apply(gravity)
             } else {
-                i.apply(self.body_a[b] + gravity) + v.cross_force(i.apply(v))
+                let momentum = i.apply(v);
+                moving += v.dot(momentum);
+                i.apply(self.body_a[b] + gravity) + v.cross_force(momentum)
             };
             let (force, torque) = self.xfrc[b];
             if forces && (force, torque) != (zero, zero) {
@@ -447,6 +453,7 @@ impl<T: Real> Tree<T> {
             }
             self.force[b] = f;
         }
+        self.moving = moving;
         for b in (1..model.bodies.len()).rev() {
             for j in &model.joints[model.body_joints[b].clone()] {
                 for d in j.vadr..j.vadr + j.nv() {
@@ -622,7 +629,7 @@ impl<T: Real> Tree<T> {
         }
         // The change comes from what turns: more than some times the turn in a step it hardly is of the velocity. That spares
         // most robots the sums below.
-        let energy = self.moving_energy(model);
+        let energy = self.with_armatures(model, self.moving);
         let mut turn = T::of(0.0);
         for b in (1..model.bodies.len()).filter(|&b| !model.spinning[b]) {
             let w = self.body_v[b].a;
@@ -1095,12 +1102,16 @@ impl<T: Real> Tree<T> {
 
     /// Twice the kinetic energy of the bodies on joints.
     fn moving_energy(&self, model: &Model) -> T {
-        let mut energy = T::of(0.0);
+        let mut moving = T::of(0.0);
         for b in 1..model.bodies.len() {
             if !model.spinning[b] {
-                energy += self.body_v[b].dot(self.inertia[b].apply(self.body_v[b]));
+                moving += self.body_v[b].dot(self.inertia[b].apply(self.body_v[b]));
             }
         }
+        self.with_armatures(model, moving)
+    }
+
+    fn with_armatures(&self, model: &Model, mut energy: T) -> T {
         for j in model.joints.iter().filter(|j| !model.spinning[j.body] && j.armature != 0.0) {
             for d in j.vadr..j.vadr + j.nv() {
                 energy += self.v[d] * self.v[d] * T::of(j.armature);
