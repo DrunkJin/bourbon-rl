@@ -35,8 +35,6 @@ pub struct Joint {
     pub armature: f64,
     pub qadr: usize,
     pub vadr: usize,
-    /// How far into the step the spring looks: see `Tree::spring_looks`.
-    pub(crate) look: f64,
 }
 
 impl Joint {
@@ -54,7 +52,6 @@ impl Joint {
             armature: 0.0,
             qadr: 0,
             vadr: 0,
-            look: 1.0,
         }
     }
     pub fn free() -> Joint {
@@ -77,10 +74,6 @@ impl Joint {
     pub fn damping(mut self, d: f64) -> Joint {
         self.damping = d;
         self
-    }
-    /// What damping and the spring add to the inertia of a coordinate in a step.
-    pub fn drag(&self, dt: f64) -> f64 {
-        dt * (self.damping + self.look * dt * self.stiffness)
     }
     pub fn stiffness(mut self, k: f64) -> Joint {
         self.stiffness = k;
@@ -257,15 +250,27 @@ pub enum Drive {
     Position { kp: f64 },
 }
 
+/// A joint whose spring and servos may be too stiff for the time step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shaky {
+    pub joint: usize,
+    /// Stiffness times the time step squared.
+    pub pull: f64,
+    pub tree: usize,
+    /// What it may have of `MOST` once that is used up: the same for all in its tree.
+    pub share: f64,
+}
+
+impl Shaky {
+    /// Steps are stable up to 4.
+    pub const MOST: f64 = 3.0;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Actuator {
     pub joint: usize,
     pub drive: Drive,
     pub max_force: f64,
-    /// How far into the step a servo looks, as a share of it: see `Tree::spring_looks`. 0 for all but very stiff ones.
-    pub look: f64,
-    /// Then the largest entry of its joint in the inverse mass matrix.
-    pub gives: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -337,6 +342,8 @@ pub struct Model {
     pub(crate) row_dofs: Vec<u32>,
     /// Which tree of joints each coordinate belongs to, and the number of trees.
     pub(crate) dof_tree: Vec<u32>,
+    /// Joints with springs or servos that may be too stiff for the time step in some pose: see `Tree::hold`.
+    pub shaky: Vec<Shaky>,
     pub(crate) trees: usize,
     /// Free joints of bodies that carry no other joint.
     pub loose: Vec<usize>,
@@ -422,6 +429,7 @@ impl Model {
             dof_block: vec![],
             row_at: vec![],
             dof_tree: vec![],
+            shaky: vec![],
             trees: 0,
             loose: vec![],
             loose_com: vec![],
@@ -511,7 +519,7 @@ impl Model {
     pub fn actuator(&mut self, joint: usize, drive: Drive, max_force: f64) -> usize {
         assert!(joint < self.joints.len(), "joint {joint} does not exist");
         assert!(self.joints[joint].kind != JointKind::Free, "free joints cannot be actuated");
-        self.actuators.push(Actuator { joint, drive, max_force, look: 0.0, gives: 0.0 });
+        self.actuators.push(Actuator { joint, drive, max_force });
         self.actuators.len() - 1
     }
 
@@ -671,9 +679,7 @@ impl Model {
             let ok = subtree[j.body] > 0.0 || (j.armature > 0.0 && j.kind != JointKind::Free);
             assert!(ok, "body {} moves but has no mass; give a geom mass or call set_mass", j.body);
         }
-        let (springs, servos) = Tree::<f64>::spring_looks(&self);
-        self.joints.iter_mut().zip(springs).for_each(|(j, look)| j.look = look);
-        self.actuators.iter_mut().zip(servos).for_each(|(a, (look, gives))| (a.look, a.gives) = (look, gives));
+        self.find_shaky();
         if let Some(d) = Tree::<f64>::idle_coordinate(&self) {
             panic!(
                 "body {} has a joint that moves nothing on its own; remove a joint that repeats another, or give the \
@@ -819,6 +825,34 @@ impl Model {
             JointKind::Hinge => j.vadr == dof,
             JointKind::Slide => false,
         })
+    }
+
+    /// The tree that a coordinate belongs to.
+    pub fn tree_of(&self, d: usize) -> usize {
+        self.dof_tree[d] as usize
+    }
+
+    fn find_shaky(&mut self) {
+        let kp = |a: &Actuator| if let Drive::Position { kp } = a.drive { kp.max(0.0) } else { 0.0 };
+        let square = self.dt * self.dt;
+        let mut all: Vec<Shaky> = vec![];
+        for (joint, j) in self.joints.iter().enumerate().filter(|(_, j)| j.kind != JointKind::Free) {
+            let pull = square * (j.stiffness.max(0.0) + self.actuators.iter().filter(|a| a.joint == joint).map(kp).sum::<f64>());
+            if pull > 0.0 {
+                all.push(Shaky { joint, pull, tree: self.dof_tree[j.vadr] as usize, share: 0.0 });
+            }
+        }
+        // Armature and damping alone may be enough in every pose: the mass matrix less those is never negative.
+        let mut most = vec![0.0; self.trees];
+        let mut count = vec![0; self.trees];
+        for s in &all {
+            let j = &self.joints[s.joint];
+            most[s.tree] += s.pull / (j.armature + 0.5 * self.dt * j.damping);
+            count[s.tree] += 1;
+        }
+        all.retain(|s| most[s.tree] > Shaky::MOST);
+        all.iter_mut().for_each(|s| s.share = Shaky::MOST / count[s.tree] as f64);
+        self.shaky = all;
     }
 
     fn find_reach(&mut self) {

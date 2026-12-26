@@ -805,7 +805,7 @@ def test_an_undamped_pendulum_with_two_links_does_not_run_away():
 @pytest.mark.parametrize("device", ["cpu", "gpu"])
 def test_springs_swing_on_without_damping(device):
     # Springs that act with their force at the end of a step are always stable, but the swing faded: 99% of it in 5 s.
-    for turn, left in ((.02, .99), (.1, .97)):  # Angular frequency times dt.
+    for turn, left in ((.02, .99), (.1, .99), (.3, .99)):  # Angular frequency times dt.
         w = bb.World(dt=.004, ground=False, gravity=(0, 0, 0))
         w.body("a").slide("x", axis="x", stiffness=(turn / .004)**2).sphere(.1, mass=1)
         s, top = bb.Sim(w, 1, device=device), 0
@@ -814,7 +814,7 @@ def test_springs_swing_on_without_damping(device):
         for _ in range(250):
             s.step()
             top = max(top, abs(s.read("q")[0, 0]))
-        assert .1 * left < top < .1001, turn
+        assert .1 * left < top < .102, turn
     # However stiff they are, and however many.
     w = bb.World(dt=.004, ground=False, gravity=(0, 0, 0))
     b = w

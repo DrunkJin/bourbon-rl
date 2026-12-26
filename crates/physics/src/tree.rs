@@ -56,8 +56,10 @@ pub struct Tree<T = f64> {
     pub(crate) coasting: bool,
     /// What the motion by itself changed of the velocities, if `coasting`.
     pub(crate) own: Vec<T>,
-    /// What servos that look ahead added to the inertia of each coordinate in this step; empty if none does.
+    /// What springs and servos that look ahead added to the inertia of each coordinate in this step; empty if none may.
     pub(crate) held: Vec<T>,
+    /// The mass matrix before it is factored, for `hold`.
+    whole: Vec<T>,
     arc: Vec<T>,
     scratch: Option<Box<Tree<T>>>,
 }
@@ -297,6 +299,7 @@ impl<T: Real> Tree<T> {
             coasting: false,
             own: vec![zero; nv],
             held: vec![],
+            whole: vec![],
             arc: vec![zero; nv],
             scratch: None,
             flights: {
@@ -491,7 +494,7 @@ impl<T: Real> Tree<T> {
             t.compute_mass(model);
             for j in &model.joints {
                 for d in j.vadr..j.vadr + j.nv() {
-                    t.mass[model.row_at[d + 1] - 1] += j.drag(model.dt);
+                    t.mass[model.row_at[d + 1] - 1] += model.dt * (j.damping + model.dt * j.stiffness);
                 }
             }
             let whole: Vec<f64> = (0..model.nv).map(|d| t.mass[model.row_at[d + 1] - 1]).collect();
@@ -503,64 +506,6 @@ impl<T: Real> Tree<T> {
             found?;
         }
         found
-    }
-
-    /// How far into the step each spring of a joint and each servo looks, as a share of it. One that acts with its force at the
-    /// end of the step is stable however stiff it is, but damps the motion: a swing with the angular frequency f fades with
-    /// f^2 dt / 2. One that acts with its force at the start (and moves with the new velocity) damps nothing, and is
-    /// unstable for z = (f dt)^2 > 4. With the share a of the way, steps are stable while the sum of (1 - 2 a) z is at
-    /// most 4, where z = k dt^2 times the diagonal of the inverse mass matrix. For springs a = z / (4 + z) does little to soft ones and
-    /// all to stiff ones. Servos have a motor and most have damping: they look ahead only for z > 2, and also give that entry
-    /// of the matrix.
-    pub(crate) fn spring_looks(model: &Model) -> (Vec<f64>, Vec<(f64, f64)>) {
-        let mut gives = vec![0.0f64; model.joints.len()];
-        let kp = |a: &crate::model::Actuator| if let Drive::Position { kp } = a.drive { kp.max(0.0) } else { 0.0 };
-        let held = |i: usize| model.actuators.iter().any(|a| a.joint == i && kp(a) > 0.0);
-        let sprung: Vec<usize> = (0..gives.len()).filter(|&i| model.joints[i].stiffness > 0.0 || held(i)).collect();
-        for pose in 0..if sprung.is_empty() { 0 } else { 5 } {
-            let mut t = Tree::<f64>::new(model);
-            for j in model.joints.iter().filter(|j| j.kind == JointKind::Free) {
-                t.q[j.qadr + 3] = 1.0;
-            }
-            for (b, body) in model.bodies.iter().enumerate() {
-                t.local[b] = body.local;
-            }
-            let turn: Vec<f64> = (0..model.nv).map(|d| pose as f64 * (0.3 + 0.17 * (d % 7) as f64)).collect();
-            Tree::advance(&mut t.q, &turn, model, 1.0);
-            t.forward(model, None);
-            t.compute_mass(model);
-            t.factor(model);
-            for &i in &sprung {
-                let d = model.joints[i].vadr;
-                let mut x = vec![0.0; model.nv];
-                x[d] = 1.0;
-                t.solve(model, &mut x);
-                // Without inertia of its own: as stiff as can be.
-                gives[i] = gives[i].max(if x[d] >= 0.0 { x[d] } else { f64::INFINITY });
-            }
-        }
-        // Other poses may have less inertia than those above.
-        let square = |k: f64, i: usize| if k > 0.0 { 1.5 * k * model.dt * model.dt * gives[i] } else { 0.0 };
-        let share = |z: f64, spring: bool| match z {
-            z if !z.is_finite() => 1.0,
-            z if spring => z / (4.0 + z),
-            z => ((z - 2.0) / (z + 2.0)).max(0.0),
-        };
-        let springs: Vec<f64> = model.joints.iter().enumerate().map(|(i, j)| square(j.stiffness, i)).collect();
-        let servos: Vec<f64> = model.actuators.iter().map(|a| square(kp(a), a.joint)).collect();
-        // Where many together are too much, all look further.
-        let mut more = 1.0;
-        let left = |more: f64| {
-            let of = |z: &[f64], spring| {
-                z.iter().filter(|z| z.is_finite()).map(|&z| ((1.0 - 2.0 * share(more * z, spring)) * z).max(0.0)).sum::<f64>()
-            };
-            of(&springs, true) + of(&servos, false)
-        };
-        while left(more) > 4.0 {
-            more *= 1.25;
-        }
-        let springs = springs.iter().map(|&z| share(more * z, true)).collect();
-        (springs, servos.iter().zip(&model.actuators).map(|(&z, a)| (share(more * z, false), gives[a.joint])).collect())
     }
 
     /// Solve M x = f with the factored mass matrix, in place.
@@ -579,14 +524,14 @@ impl<T: Real> Tree<T> {
     pub(crate) fn predict(&mut self, model: &Model, coasts: bool) {
         self.compute_bias(model, true, true);
         self.compute_mass(model);
-        // Applied forces. Damping and springs are implicit, so stiff gains stay stable.
+        // Applied forces. Damping is implicit; springs and servos are where they have to be: see `hold`.
         let dt = model.dt;
         let mut dv = std::mem::take(&mut self.bias);
         for (d, f) in dv.iter_mut().enumerate() {
             *f = (self.qfrc[d] - *f) * T::of(dt);
         }
         for j in &model.joints {
-            let drag = j.drag(dt);
+            let drag = dt * j.damping;
             if drag != 0.0 {
                 for d in j.vadr..j.vadr + j.nv() {
                     self.mass[model.row_at[d + 1] - 1] += T::of(drag);
@@ -597,9 +542,9 @@ impl<T: Real> Tree<T> {
                 dv[j.vadr] -= T::of(dt * j.stiffness) * (self.q[j.qadr] - T::of(j.rest));
             }
         }
-        self.add_drives(model, &mut dv, dt, true);
-        if model.actuators.iter().any(|a| a.look > 0.0) {
-            self.add_stiff_servos(model, &mut dv);
+        self.add_drives(model, &mut dv, dt);
+        if !model.shaky.is_empty() {
+            self.hold(model, &mut dv);
         }
         self.factor(model);
         self.solve(model, &mut dv);
@@ -868,12 +813,11 @@ impl<T: Real> Tree<T> {
         }
     }
 
-    /// Add actuator forces times `scale`. In `steps` without those of servos that look ahead.
-    pub(crate) fn add_drives(&self, model: &Model, out: &mut [T], scale: f64, steps: bool) {
+    /// Add actuator forces times `scale`.
+    pub(crate) fn add_drives(&self, model: &Model, out: &mut [T], scale: f64) {
         for (a, &ctrl) in model.actuators.iter().zip(&self.ctrl) {
             let j = &model.joints[a.joint];
             let f = match a.drive {
-                Drive::Position { .. } if a.look > 0.0 && steps => continue,
                 Drive::Force { gear } => T::of(gear) * ctrl,
                 Drive::Position { kp } => T::of(kp) * (ctrl - self.q[j.qadr]),
             };
@@ -881,33 +825,74 @@ impl<T: Real> Tree<T> {
         }
     }
 
-    /// Servos that look ahead are springs from where the joint will be, as long as the motor is strong enough for that.
-    #[cold]
-    fn add_stiff_servos(&mut self, model: &Model, out: &mut [T]) {
+    /// Let springs and servos that are too stiff for the time step act with a force from later in the step.
+    ///
+    /// One that acts with its force at the start of the step, and moves with the new velocity, damps nothing. That is
+    /// stable as long as M - K dt^2 / 4 is positive, with the mass matrix M (and half of what damping adds to it) and the
+    /// stiffness K of all joints. The sum of z = k dt^2 (M^-1)_dd over the joints is at least the largest eigenvalue of
+    /// M^-1 K dt^2, so a sum below 4 is enough. Where it is above 3 in the present pose, joints with z above the share h
+    /// of 3 that each may have look the part a = 1 - h / z of the step ahead. Then (1 - 2 a) z is at most h, so that the
+    /// sum over all is below 4 again.
+    ///
+    /// Expects the mass matrix with damping, not factored, and changes it and the impulses `out`.
+    #[inline(never)]
+    fn hold(&mut self, model: &Model, out: &mut [T]) {
+        let zero = T::of(0.0);
         self.held.clear();
-        self.held.resize(model.nv, T::of(0.0));
-        for (a, &ctrl) in model.actuators.iter().zip(&self.ctrl) {
-            let (d, kp) = (model.joints[a.joint].vadr, if let Drive::Position { kp } = a.drive { kp } else { 0.0 });
-            if a.look == 0.0 || kp == 0.0 {
+        self.held.resize(model.nv, zero);
+        let mut whole = std::mem::take(&mut self.whole);
+        whole.clone_from(&self.mass);
+        for j in &model.joints {
+            let half = T::of(0.5 * model.dt * j.damping);
+            (j.vadr..j.vadr + j.nv()).for_each(|d| self.mass[model.row_at[d + 1] - 1] -= half);
+        }
+        self.factor(model);
+        // For each joint its diagonal entry of the inverse mass matrix.
+        let mut gives = vec![zero; model.shaky.len()];
+        let mut sums = vec![[0.0f64; 8]; model.trees];
+        let mut x = vec![zero; model.nv];
+        for (g, s) in gives.iter_mut().zip(&model.shaky) {
+            let d = model.joints[s.joint].vadr;
+            let chain = &model.row_dofs[model.row_at[d]..model.row_at[d + 1]];
+            x[d] = T::of(1.0);
+            for &i in chain.iter().rev() {
+                let own = std::mem::replace(&mut x[i as usize], zero);
+                *g = (own * own).madd(self.inv_diag[i as usize], *g);
+                row(&self.mass, model, i as usize).for_each(|(l, k)| x[k] = (-l).madd(own, x[k]));
+            }
+            // Without inertia of its own: as stiff as can be.
+            let lanes = *g;
+            *g = T::from_lanes(|i| if lanes.lane(i) > 0.0 && lanes.lane(i) < 1e30 { lanes.lane(i) } else { 1e30 });
+            (0..T::N).for_each(|i| sums[s.tree][i] += s.pull * g.lane(i));
+        }
+        self.mass.clone_from(&whole);
+        self.whole = whole;
+        for (g, s) in gives.iter().zip(&model.shaky) {
+            let sum = &sums[s.tree];
+            if (0..T::N).all(|i| sum[i] <= Shaky::MOST) {
                 continue;
             }
-            let ahead = a.look * model.dt * kp;
-            let start = T::of(kp) * (ctrl - self.q[model.joints[a.joint].qadr]) - T::of(ahead) * self.v[d];
-            // About the force that it ends up with.
-            let f = start * T::of(1.0 / (1.0 + ahead * model.dt * a.gives));
-            let most = T::of(a.max_force);
-            let weak = f.above(most) | (-f).above(most);
-            let (mut give, mut drag) = (start, T::of(ahead * model.dt));
-            if weak != 0 {
-                let full = f.clamp(-most, most);
-                for i in (0..T::N).filter(|i| weak >> i & 1 == 1) {
-                    give.set_lane(i, full.lane(i));
-                    drag.set_lane(i, 0.0);
-                }
+            let look = T::from_lanes(|i| if sum[i] > Shaky::MOST { (1.0 - s.share / (s.pull * g.lane(i))).max(0.0) } else { 0.0 });
+            let j = &model.joints[s.joint];
+            let (d, dt) = (j.vadr, model.dt);
+            let mut drag = look * T::of(dt * dt * j.stiffness);
+            out[d] -= drag * self.v[d];
+            for (a, &ctrl) in model.actuators.iter().zip(&self.ctrl).filter(|(a, _)| a.joint == s.joint) {
+                let Drive::Position { kp } = a.drive else { continue };
+                // As long as the motor is strong enough for about the force that it ends up with.
+                let start = T::of(kp) * (ctrl - self.q[j.qadr]);
+                let ahead = start - look * T::of(dt * kp) * self.v[d];
+                let end = ahead * (T::of(1.0) + look * T::of(dt * dt * kp) * *g).recip();
+                let most = a.max_force;
+                let before = start.clamp(T::of(-most), T::of(most));
+                let strong = |i: usize| look.lane(i) > 0.0 && end.lane(i).abs() <= most;
+                let full = ahead.clamp(T::of(-most), T::of(most));
+                let force = T::from_lanes(|i| if strong(i) { ahead.lane(i) } else if look.lane(i) > 0.0 { full.lane(i) } else { before.lane(i) });
+                out[d] += T::of(dt) * (force - before);
+                drag += T::from_lanes(|i| if strong(i) { look.lane(i) * dt * dt * kp } else { 0.0 });
             }
-            out[d] += give * T::of(model.dt);
             self.mass[model.row_at[d + 1] - 1] += drag;
-            self.held[d] += drag;
+            self.held[d] = drag;
         }
     }
 

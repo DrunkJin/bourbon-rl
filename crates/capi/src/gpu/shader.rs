@@ -359,7 +359,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         m.nq.max(1), nonzero.max(1), geoms.len().max(1), geoms.len().max(1), touches.len().max(1), if bouncy(m) { nv.max(1) } else { 1 }, (m.spins.len() + links.len()).max(1),
         (13 * still.len()).max(1),
     ).unwrap();
-    for i in (0..m.actuators.len()).filter(|&i| m.actuators[i].look > 0.0) {
+    for i in m.shaky.iter().map(|s| s.joint) {
         writeln!(s, "var<private> held{i}: f32;").unwrap();
     }
     let mut at = parts_at;
@@ -711,7 +711,7 @@ impl Writer<'_> {
                     writeln!(s, "    var m{d}_{i} = dot(sa[{i}], fn{d}) + dot(sl[{i}], ff{d});").unwrap();
                     k = m.dof_parent[i];
                 }
-                let damp = j.drag(dt);
+                let damp = dt * j.damping;
                 writeln!(s, "    m{d}_{d} += {};", f(j.armature + damp)).unwrap();
                 if !still {
                     writeln!(s, "    var o{d} = -(dot(sa[{d}], fa{b}) + dot(sl[{d}], fl{b}));").unwrap();
@@ -739,21 +739,9 @@ impl Writer<'_> {
                 Drive::Position { kp } => format!("{} * ({ctrl} - q[{}])", f(kp), j.qadr),
             };
             let (most, d) = (f(a.max_force.min(1e30)), j.vadr);
-            let Drive::Position { kp } = a.drive else {
-                writeln!(s, "    x{d} += DT * clamp({force}, -{most}, {most});").unwrap();
-                continue;
-            };
-            if a.look == 0.0 {
-                writeln!(s, "    x{d} += DT * clamp({force}, -{most}, {most});").unwrap();
-                continue;
-            }
-            // Very stiff: see `Tree::add_stiff_servos` of the physics crate.
-            let ahead = a.look * dt * kp;
-            writeln!(s, "    let want{i} = {force} - {} * v[{d}];", f(ahead)).unwrap();
-            writeln!(s, "    let strong{i} = abs(want{i}) * {} <= {most};", f(1.0 / (1.0 + ahead * dt * a.gives.min(1e30)))).unwrap();
-            writeln!(s, "    x{d} += DT * select(clamp(want{i}, -{most}, {most}), want{i}, strong{i});").unwrap();
-            writeln!(s, "    let hold{i} = select(0.0, {}, strong{i});\n    m{d}_{d} += hold{i};\n    held{i} = hold{i};", f(ahead * dt)).unwrap();
+            writeln!(s, "    x{d} += DT * clamp({force}, -{most}, {most});").unwrap();
         }
+        self.hold(s);
         // M = L' D L, and x = L^-T tau on the way.
         (0..m.nv).for_each(|k| self.remember(s, k));
         for k in (0..m.nv).rev() {
@@ -1174,6 +1162,65 @@ impl Writer<'_> {
         writeln!(s, ";\n    v[{k}] = v{k};").unwrap();
     }
 
+    /// Stiff springs and servos look ahead: see `Tree::hold` of the physics crate.
+    fn hold(&self, s: &mut String) {
+        let (m, dt) = (self.m, self.m.dt);
+        if m.shaky.is_empty() {
+            return;
+        }
+        m.shaky.iter().for_each(|k| writeln!(s, "    var give{} = 0.0;", k.joint).unwrap());
+        s.push_str("    {\n");
+        let up = |k: usize| std::iter::successors(m.dof_parent[k], |i| m.dof_parent[*i]).collect::<Vec<usize>>();
+        let dofs: Vec<usize> = (0..m.nv).filter(|&d| m.shaky.iter().any(|k| k.tree == m.tree_of(d))).collect();
+        for &d in &dofs {
+            let damping = m.joints.iter().find(|j| (j.vadr..j.vadr + j.nv()).contains(&d)).map_or(0.0, |j| j.damping);
+            writeln!(s, "    var t{d}_{d} = m{d}_{d} - {};", f(0.5 * dt * damping)).unwrap();
+            up(d).iter().for_each(|i| writeln!(s, "    var t{d}_{i} = m{d}_{i};").unwrap());
+        }
+        for &k in dofs.iter().rev() {
+            writeln!(s, "    let ti{k} = 1.0 / t{k}_{k};").unwrap();
+            let up = up(k);
+            for (n, i) in up.iter().enumerate() {
+                writeln!(s, "    let te{k}_{i} = t{k}_{i} * ti{k};").unwrap();
+                up[n..].iter().for_each(|j| writeln!(s, "    t{i}_{j} -= te{k}_{i} * t{k}_{j};").unwrap());
+            }
+        }
+        for k in &m.shaky {
+            let (n, d) = (k.joint, m.joints[k.joint].vadr);
+            let mut chain = vec![d];
+            chain.extend(up(d));
+            for (at, i) in chain.iter().enumerate() {
+                let sum: Vec<String> = chain[..at].iter().map(|l| format!("te{l}_{i} * y{n}_{l}")).collect();
+                writeln!(s, "    let y{n}_{i} = {};", if at == 0 { "1.0".into() } else { format!("-({})", sum.join(" + ")) }).unwrap();
+                writeln!(s, "    give{n} += y{n}_{i} * y{n}_{i} * ti{i};").unwrap();
+            }
+            writeln!(s, "    if !(give{n} > 0.0 && give{n} < 1e30) {{ give{n} = 1e30; }}").unwrap();
+        }
+        s.push_str("    }\n");
+        let mut trees: Vec<usize> = m.shaky.iter().map(|k| k.tree).collect();
+        trees.dedup();
+        for t in trees {
+            let sum: Vec<String> = m.shaky.iter().filter(|k| k.tree == t).map(|k| format!("{} * give{}", f(k.pull), k.joint)).collect();
+            writeln!(s, "    let shaky{t} = {} > {};", sum.join(" + "), f(Shaky::MOST)).unwrap();
+        }
+        for k in &m.shaky {
+            let (n, j) = (k.joint, &m.joints[k.joint]);
+            let d = j.vadr;
+            writeln!(s, "    let look{n} = select(0.0, max(1.0 - {} / ({} * give{n}), 0.0), shaky{});", f(k.share), f(k.pull), k.tree).unwrap();
+            writeln!(s, "    held{n} = look{n} * {};\n    x{d} -= held{n} * v[{d}];", f(dt * dt * j.stiffness)).unwrap();
+            for (i, a) in m.actuators.iter().enumerate().filter(|(_, a)| a.joint == n) {
+                let Drive::Position { kp } = a.drive else { continue };
+                let most = f(a.max_force.min(1e30));
+                writeln!(s, "    if look{n} > 0.0 {{\n        let start = {} * (inp[{i}u * par.n + env] - q[{}]);", f(kp), j.qadr).unwrap();
+                writeln!(s, "        let ahead = start - look{n} * {} * v[{d}];", f(dt * kp)).unwrap();
+                writeln!(s, "        let strong = abs(ahead) <= {most} * (1.0 + look{n} * {} * give{n});", f(dt * dt * kp)).unwrap();
+                writeln!(s, "        x{d} += DT * (select(clamp(ahead, -{most}, {most}), ahead, strong) - clamp(start, -{most}, {most}));").unwrap();
+                writeln!(s, "        held{n} += select(0.0, look{n} * {}, strong);\n    }}", f(dt * dt * kp)).unwrap();
+            }
+            writeln!(s, "    m{d}_{d} += held{n};").unwrap();
+        }
+    }
+
     /// Twice the energy that chains have when something struck them, in `struck`, if that made a joint fast; otherwise 0. They
     /// must not have more of it in the pose at the end of the step: see `Sim::keep_struck` of the physics crate.
     fn strike(&self, s: &mut String) {
@@ -1190,13 +1237,12 @@ impl Writer<'_> {
             own.iter().for_each(|d| writeln!(s, "    struck += w[{d}] * w[{d}];").unwrap());
             for j in m.joints.iter().filter(|j| !m.spinning[j.body]) {
                 // The solver counts damping as mass.
-                let drag = j.drag(m.dt);
+                let drag = m.dt * j.damping;
                 if drag != 0.0 {
                     (j.vadr..j.vadr + j.nv()).for_each(|d| writeln!(s, "    struck -= {} * v[{d}] * v[{d}];", f(drag)).unwrap());
                 }
             }
-            for (i, a) in m.actuators.iter().enumerate().filter(|(_, a)| a.look > 0.0 && !m.spinning[m.joints[a.joint].body]) {
-                let d = m.joints[a.joint].vadr;
+            for (i, d) in m.shaky.iter().filter(|s| !m.spinning[m.joints[s.joint].body]).map(|s| (s.joint, m.joints[s.joint].vadr)) {
                 writeln!(s, "    struck -= held{i} * v[{d}] * v[{d}];").unwrap();
             }
             if self.extras.coast {
