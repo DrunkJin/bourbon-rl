@@ -99,7 +99,8 @@ run = bb.train(Balance, live=True)
 - **목표를 피한다면**: 매 스텝 보상을 주면서 목표 도달 때 에피소드를 끝내면 버티는 쪽이 이득입니다. 마지막 보상을 남은 스텝의 보상보다 크게 하세요.
 - **이미 만든 Gymnasium 환경**: `run = bb.train(gym.make("CartPole-v1"))`처럼 바로 학습합니다. `bb.evaluate`, `bb.check`,
   환경의 창을 여는 `bb.show(run)`에도 그대로 넣습니다. 복사할 수 없는 환경이면 환경을 만드는 함수를 넣고, 같은 스텝에서 다시 시작하는
-  `VectorEnv`도 됩니다. 관측은 한 줄로 펴고(이미지용 합성곱은 없습니다), 행동은 -1~1을 원래 범위로 바꿉니다. `live`와 `record`는
+  `VectorEnv`도 됩니다. 관측은 한 줄로 펴고(이미지용 합성곱은 없습니다), 행동은 -1~1을 원래 범위로 바꿉니다. 직접 쓴 반복문에서는
+  `act = bb.actor(env, run)`이 같은 일을 합니다: `env.step(act(obs))`. `live`와 `record`는
   bourbon 세계에서만 됩니다.
 - **다른 학습 라이브러리**: `bb.to_gym(Balance)`는 Gymnasium 환경, `bb.to_gym(Balance, 64)`는 벡터 환경입니다.
 - **물리만 쓰기**: `sim = bb.Sim(world, 4096)`을 만들고 `sim.step(ctrl, substeps=5)`로 진행합니다. `ctrl`의 모양은 (4096, 모터 수)입니다. 상태는 `sim.read("q")`, `"v"`, `"position"`, `"contact"`로 읽고 `sim.write(mask, q, v)`로 씁니다.

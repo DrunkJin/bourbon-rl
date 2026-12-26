@@ -78,7 +78,7 @@ run.record("balance.html")              # a 3D replay in one file; .mp4 makes a 
 |---|---|
 | Moves freely in 3D | `world.body("ball", at=(0, 0, 1), free=True)` |
 | Moves in 2D (x and z) | `world.body("hero", planar=True)`: joints `hero_x`, `hero_z`, `hero_angle` |
-| Moves along or around an axis | `.slide("x", axis="x")`, `.hinge("knee", axis="y", limits=(0, 2))` |
+| Moves along or around an axis | `.slide("x", axis="x")`, `.hinge("knee", axis="y", limits=(0, 2))`, in m and rad |
 | Attached to another body | `arm.body("hand", at=(0, 0, .5))` |
 | Shapes | `.box((x, y, z), mass=1)` with full side lengths, `.sphere(r, mass=1)`, `.capsule(start, end, radius=r, mass=1)`, `.cylinder(start, end, radius=r, mass=1)` |
 | Mesh | `.mesh("part.stl", mass=1, scale=.001)`: STL, OBJ, or MSH, or an array of points. It collides as its convex hull with up to 64 corners, so hollows are filled; give a hollow thing as several meshes |
@@ -196,7 +196,8 @@ newest. Any saved policy can be recorded later: `bourbon record biped runs/biped
 - **Your Gymnasium environment here**: `run = bb.train(gym.make("CartPole-v1"))`. `bb.evaluate`, `bb.check`, and
   `bb.show(run)`, which opens the window of the environment, take it too. Give a function that makes the environment if it
   cannot be copied, or a `VectorEnv` that restarts in the same step. Observations are flattened, there are no
-  convolutions for images, and actions from -1 to 1 cover the action space. `live` and `record` need a bourbon world.
+  convolutions for images, and actions from -1 to 1 cover the action space. `act = bb.actor(env, run)` does the same in
+  your own loop: `env.step(act(obs))`. `live` and `record` need a bourbon world.
 - **Our tasks in other Gymnasium libraries**: `bb.to_gym(Balance)` or, vectorized, `bb.to_gym(Balance, 64)`.
 - **Physics alone**: `sim = bb.Sim(world, 4096)`, then `sim.step(ctrl, substeps=5)` with `ctrl` of shape
   (4096, motors), and `sim.read("q")`, `"v"`, `"position"`, or `"contact"`. `sim.write(mask, q, v)` sets a state.

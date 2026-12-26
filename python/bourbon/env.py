@@ -395,6 +395,21 @@ class State:
     def __getattr__(self, name):  # Only called for names that do not exist.
         raise AttributeError(_no_memory(name, self.__dict__.get("_memory", ())))
 
+    def __setattr__(self, name, value):
+        """`s.last = x` for something in `memory` keeps x: restarts write there, too."""
+        memory = self.__dict__.get("_memory", ())
+        if name in memory:
+            x, old = np.array(value, float), memory[name]
+            if x.shape != old.shape:
+                try:
+                    x = np.broadcast_to(x, old.shape).copy()
+                except ValueError:
+                    raise ValueError(f"s.{name} has shape {old.shape}, as declared in `memory`; it cannot take shape "
+                                     f"{x.shape}" + (". Write x[:, None] for one number per environment"
+                                                     if x.shape == old.shape[:1] else "")) from None
+            memory[name] = value = x
+        object.__setattr__(self, name, value)
+
     def push(self, body, force=(0, 0, 0), torque=(0, 0, 0)):
         """Apply a world-frame force (N) and torque (N m) until the next control step."""
         w = self._wrench[:, _index(self._sim.bodies, body, "body")]
@@ -611,7 +626,7 @@ def task(world, control_hz=50, seconds=10, agents=1, roles=None):
                          control(), or with `actions` or `choices`, motors stay at rest
       camera(s), goal(s) points (3 numbers) for recordings of environment 0
 
-    `control_hz` is rounded so that a control step is a whole number of steps of the world's `dt` (2 ms unless given).
+    `control_hz` is rounded so that a control step is a whole number of steps of the world's `dt` (5 ms unless given).
     Forces from s.push(...) stay the same for a whole control step.
 
     Class attributes:
@@ -725,8 +740,9 @@ class TaskEnv(Env):
             if hasattr(self.state, k) or hasattr(Start, k):
                 raise ValueError(f"memory name {k!r} is reserved")
             self.memory[k] = np.zeros((num_envs,) + ((w,) if np.isscalar(w) else tuple(w)))
-            setattr(self.state, k, self.memory[k])
         self.state._memory = self.memory
+        for k, x in self.memory.items():
+            setattr(self.state, k, x)
         self.linger, self._late = 0, 0  # Steps a recording runs on after an episode ends.
         self._seen = {}
         self.rng = np.random.default_rng(seed)
@@ -864,7 +880,13 @@ class TaskEnv(Env):
     def reset(self, seed=None):
         if seed is not None:
             self.rng = np.random.default_rng(seed)
-        self._start(np.arange(self.worlds))
+        return self.restart(np.arange(self.worlds))
+
+    def restart(self, ids, seed=None):
+        """Restart some of the environments. Returns the observations of all."""
+        if seed is not None:
+            self.rng = np.random.default_rng(seed)
+        self._start(np.asarray(ids, int))
         return self._observe()
 
     def _control(self):

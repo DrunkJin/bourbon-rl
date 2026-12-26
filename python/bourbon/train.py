@@ -165,20 +165,26 @@ class Policy:
 
     def export(self, path):
         """Write an ONNX model for game engines, browsers, or robots. It maps "obs" (n, obs_dim) to
-        "action" (n, act_dim), the same as calling this policy. Returns the path, which ends in .onnx."""
+        "action" (n, act_dim), the same as calling this policy. Continuous actions still have to be clipped
+        to -1 to 1, and for a Gymnasium environment mapped to its range: low + (high - low) * (a + 1) / 2.
+        Returns the path, which ends in .onnx."""
         path = Path(path) if Path(path).suffix == ".onnx" else Path(f"{path}.onnx")
         path.parent.mkdir(parents=True, exist_ok=True)
         lib.rl_policy_export(self._h, encode(path))
         return path
 
     def __call__(self, obs):
+        """The best actions for one observation or for rows of them. Continuous ones are meant for -1 to 1 and can
+        be a little outside: tasks clip them. In a Gymnasium environment use bourbon.actor(env, policy), which also
+        maps them to the range of its actions."""
         o = np.ascontiguousarray(obs, np.float32)
         if not np.isfinite(o).all():
             raise ValueError("observations contain nan or inf")
-        rows = o.reshape(-1, self.obs_dim) if o.ndim == 1 else o
+        rows = np.atleast_2d(o)
         if rows.ndim != 2 or rows.shape[1] != self.obs_dim:
             raise ValueError(f"this policy takes {self.obs_dim} observations and got {rows.shape[-1]}; "
-                             "was it trained on another task, or did observe() change since?")
+                             "was it trained on another task, or did observe() change since? For a Gymnasium "
+                             "environment use bourbon.actor(env, policy)")
         a = np.empty((len(rows), self.act_dim), np.float32)
         lib.rl_policy_act(self._h, len(rows), rows.ctypes.data, rows.size, a.ctypes.data, a.size)
         return a[0] if o.ndim == 1 else a
@@ -845,13 +851,16 @@ def evaluate(task, policy, episodes=100, seed=1, threads=0, device="cpu"):
     """Play `episodes` episodes without exploration noise and return the average results.
 
     policy      a Run, run folder, policy file, Policy, or function from observations to
-                actions; "random"; or None for no action. With roles also a dict by role, as in
+                actions; "random"; or None for no action (all 0; with `choices` the first options). With roles also a dict by role, as in
                 {"left": run, "right": "random"}. With agents=2 also one for each
                 player, as in [run, "random"]; the result then has a dict per player: 0, 1, ...
 
     The result has "return" (sum of rewards), "length" (steps), "failure_rate" (share that ended
     through terminated()), "success_rate" if the task has succeeded(), and every value of the
     task's metrics(). A task with roles gives the first three per role.
+
+    A Gymnasium environment does not say whether an end is good or bad, so there "terminated_rate" stands
+    in place of "failure_rate".
 
     A Gymnasium VectorEnv plays one episode in each of its environments, whatever `episodes` says.
 
@@ -893,5 +902,7 @@ def evaluate(task, policy, episodes=100, seed=1, threads=0, device="cpu"):
     else:
         out = join(env, {k: {"return": float(total[k].mean()), "length": float(length[k].mean()),
                              "failure_rate": float(failed[k].mean())} for k in teams})
+    if is_gym(task):
+        out["terminated_rate"] = out.pop("failure_rate")
     out.update({k: float(x.mean()) for k, x in metrics.items()})
     return out

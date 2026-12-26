@@ -1526,3 +1526,102 @@ def test_the_c_interface_checks_before_it_changes_a_model():
     for cell, x in ((1, np.nan), (np.inf, 0)):
         with pytest.raises((bb.Error, ValueError)):
             bb.Sim(bb.World().terrain([[1, 1], [1, 1]], cell, (x, 0)))
+
+
+def test_memory_that_is_assigned_restarts():
+    w = bb.World("m", ground=False)
+    w.body("a").slide("x").box((.1, .1, .1), mass=1)
+    w.motor("x", 1)
+
+    def values(change):
+        @bb.task(w, control_hz=10, seconds=.5)
+        class Count:
+            memory = {"left": 1, "right": 1}
+
+            def reset(self, s, rng):
+                s.left, s.right = np.full((s.n, 1), 100.), np.zeros((s.n, 1))
+
+            def observe(self, s):
+                return [s.left, s.right]
+
+            def reward(self, s):
+                change(s)
+                return np.zeros(s.n)
+        env = bb.make(Count, 2)
+        return [env.reset()[1].tolist()] + [env.step(np.zeros((2, 1)))[0][1].tolist() for _ in range(6)]
+
+    def assign(s):
+        s.left = s.left - 1
+
+    def write(s):
+        s.left[:] = s.left - 1
+
+    def swap(s):
+        s.left, s.right = s.right, s.left
+
+    def flat(s):
+        s.left = s.left[:, 0]
+    assert values(assign) == values(write)
+    assert [x[0] for x in values(assign)] == [100, 99, 98, 97, 96, 100, 99]
+    assert values(swap)[:3] == [[100, 0], [0, 100], [100, 0]]
+    with pytest.raises(ValueError, match=r"s.left has shape \(2, 1\).*None"):
+        values(flat)
+
+
+def test_policies_act_in_gymnasium_loops():
+    gym = pytest.importorskip("gymnasium")
+
+    class Aim(gym.Env):
+        """The best action is the observation, in a range that is not -1 to 1."""
+        observation_space = gym.spaces.Dict({"at": gym.spaces.Box(0, 5, (2,), np.float32)})
+        action_space = gym.spaces.Box(np.array([0, -1], np.float32), np.array([5, 9], np.float32))
+
+        def reset(self, *, seed=None, options=None):
+            super().reset(seed=seed)
+            self.left, self.at = 8, self.np_random.uniform(0, 5, 2).astype(np.float32)
+            return {"at": self.at}, {}
+
+        def step(self, action):
+            assert self.action_space.contains(action)
+            self.left -= 1
+            cost = float(np.abs(action - self.at).sum())
+            return {"at": self.at}, -cost, self.left == 0, False, {}
+    env = Aim()
+    policy = lambda o: 3 * o - 4  # Leaves -1 to 1 often.
+    r = bb.evaluate(env, policy, episodes=5, seed=3)
+    assert "failure_rate" not in r and r["terminated_rate"] == 1
+    act, total = bb.actor(env, policy), 0
+    for i in range(5):
+        obs, done = env.reset(seed=3 + i)[0], False
+        while not done:
+            obs, reward, done, _, _ = env.step(act(obs))
+            total += reward
+    assert total / 5 == pytest.approx(r["return"], rel=1e-5)
+    many = gym.vector.SyncVectorEnv([Aim] * 3)
+    assert many.action_space.contains(bb.actor(many, policy)(many.reset(seed=1)[0]))
+    lake = gym.make("CliffWalking-v1")
+    assert lake.action_space.contains(bb.actor(lake, None)(lake.reset()[0]))
+    with pytest.raises(TypeError, match="to_gym"):
+        bb.actor("cartpole", None)
+
+
+def test_masked_restarts_in_gymnasium():
+    pytest.importorskip("gymnasium")
+    with pytest.raises(ValueError, match="cartpole"):
+        bb.to_gym("cartpole", 4).reset(options={"reset_mask": np.ones(4, bool)})
+    env = bb.to_gym(balance(reset=lambda self, s, rng: s.set("x", rng.uniform(-.1, .1, s.n))), 4)
+    first = env.reset(seed=1)[0]
+    for _ in range(3):
+        seen = env.step(np.ones((4, 1), np.float32))[0]
+    new = env.reset(options={"reset_mask": np.array([True, False, False, True])})[0]
+    assert (new[1:3] == seen[1:3]).all() and (new[[0, 3]] != seen[[0, 3]]).any(1).all() and first.shape == new.shape
+    with pytest.raises(ValueError, match="reset_mask"):
+        env.reset(options={"reset_mask": [1, 0]})
+
+
+def test_a_policy_takes_no_row_that_is_too_long(tmp_path):
+    run = bb.train("cartpole", 1, dir=tmp_path, num_envs=16, verbose=False)
+    size = run.policy.obs_dim
+    assert run.policy(np.zeros(size)).shape == (1,) and run.policy(np.zeros((2, size))).shape == (2, 1)
+    with pytest.raises(ValueError, match="takes"):
+        run.policy(np.zeros(2 * size))

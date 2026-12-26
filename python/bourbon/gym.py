@@ -44,7 +44,6 @@ class GymEnv(Env):
     """
 
     def __init__(self, task, num_envs=1, seed=1):
-        from gymnasium import spaces
         from gymnasium.vector import SyncVectorEnv, VectorEnv
         self.envs, self.vector = None, None
         if type(task) is SyncVectorEnv:  # Its parts can be stepped here, whatever its reset mode.
@@ -58,16 +57,19 @@ class GymEnv(Env):
             self.vector = task
         else:
             self.envs = _copies(task, num_envs)
+        self.num_envs = self.vector.num_envs if self.vector else len(self.envs)
+        self._spaces(self.vector or self.envs[0])
         one = self.vector or self.envs[0]
-        self.num_envs = one.num_envs if self.vector else len(self.envs)
-        self.seen = one.single_observation_space if self.vector else one.observation_space
-        self.acts = a = one.single_action_space if self.vector else one.action_space
         self.spec = one.spec
         self.name = (self.spec.id if self.spec else type(one.unwrapped).__name__)
         self.name = self.name.replace("/", "-").replace(":", "-")
         self.control_dt = 1 / (one.metadata.get("render_fps") or 50)
         self.seed, self.first = seed, True
 
+    def _spaces(self, one):
+        from gymnasium import spaces
+        self.seen = one.single_observation_space if self.vector else one.observation_space
+        self.acts = a = one.single_action_space if self.vector else one.action_space
         try:
             self.obs_dim = spaces.flatdim(self.seen)
         except (NotImplementedError, ValueError) as e:
@@ -163,6 +165,32 @@ class GymEnv(Env):
                          "environment use bourbon.show(run) or gymnasium.wrappers.RecordVideo")
 
 
+def actor(env, policy, seed=1):
+    """The policy as a function from an observation of a Gymnasium environment to an action for its step().
+
+        act = bourbon.actor(env, run)
+        obs, info = env.reset()
+        obs, reward, terminated, truncated, info = env.step(act(obs))
+
+    The policy itself takes flat rows of numbers and answers with numbers from about -1 to 1. This
+    flattens the observation, and maps the answer to the range of the action space, as training does.
+    `env` is one environment or a VectorEnv; `policy` is what evaluate() takes.
+    """
+    from gymnasium.vector import VectorEnv
+    from .train import _player
+    if not is_gym(env) or isinstance(env, type) or not hasattr(env, "action_space"):
+        raise TypeError(f"actor() needs a Gymnasium environment, not {type(env).__name__}; for a task of bourbon call "
+                        "run.policy(obs), or use to_gym(task)")
+    one = GymEnv.__new__(GymEnv)
+    one.vector = env if isinstance(env, VectorEnv) else None
+    one.num_envs, one.name = env.num_envs if one.vector else 1, type(env.unwrapped).__name__
+    one._spaces(env)
+    play = _player(policy, one, seed)
+    if one.vector:
+        return lambda obs: one.actions(play(one._rows(obs)))
+    return lambda obs: one.actions(play(one._row(obs)[None].astype(np.float32)))[0]
+
+
 def _take(x, i):
     return {k: _take(v, i) for k, v in x.items() if not k.startswith("_")} if isinstance(x, dict) else x[i]
 
@@ -243,7 +271,17 @@ def to_gym(task, num_envs=None, seed=1, threads=0, device="cpu"):
             self.action_space = batch_space(acts, num_envs)
 
         def reset(self, *, seed=None, options=None):
-            return env.reset(seed), {}
+            """`seed` is one for all copies. options={"reset_mask": mask} restarts only the chosen ones."""
+            mask = (options or {}).get("reset_mask")
+            if mask is None:
+                return env.reset(seed), {}
+            if not hasattr(env, "restart"):
+                raise ValueError(f"the built-in task {env.name!r} cannot restart single copies on request; those whose "
+                                 "episode ends restart by themselves")
+            mask = np.asarray(mask)
+            if mask.shape != (num_envs,) or mask.dtype != bool:
+                raise ValueError(f"reset_mask must be {num_envs} times True or False, got {mask.dtype} of shape {mask.shape}")
+            return env.restart(np.flatnonzero(mask), seed), {}
 
         def step(self, actions):
             obs, reward, term, trunc, info = env.step(rows(actions))
