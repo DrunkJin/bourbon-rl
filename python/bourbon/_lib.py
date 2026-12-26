@@ -133,7 +133,10 @@ def _check(code, _function, _arguments):
 
 
 for _name, _args in _SIGNATURES.items():
-    _f = getattr(lib, _name)
+    _f = getattr(lib, _name, None)
+    if _f is None:
+        raise ImportError(f"{lib._name} is older than this package: it has no {_name}. Build it again with "
+                          "`cargo build --release`, or unset BOURBON_LIBRARY if that names it")
     _f.argtypes, _f.restype, _f.errcheck = _args, C.c_int, _check
 lib.rl_last_error.restype = lib.rl_task_name.restype = C.c_char_p
 lib.rl_task_name.argtypes = [_S]
