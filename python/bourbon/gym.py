@@ -253,8 +253,11 @@ def to_gym(task, num_envs=None, seed=1, threads=0, device="cpu"):
                 for i in np.flatnonzero(done):
                     final[i] = info["final_obs"][i]
                 extra = {"final_obs": final, "_final_obs": done}
-                for k, x in info.get("metrics", {}).items():
-                    k = "is_success" if k == "success_rate" else k
-                    extra[k], extra["_" + k] = x.astype(bool) if k == "is_success" else x, done
+                if more := info.get("metrics"):
+                    last = {k: x for k, x in more.items() if k != "success_rate"}
+                    if "success_rate" in more:
+                        last["is_success"] = more["success_rate"].astype(bool)
+                    extra["final_info"] = last | {"_" + k: done for k in last if "_" + k not in last}
+                    extra["_final_info"] = done
             return obs, reward, term, trunc, extra
     return Many()

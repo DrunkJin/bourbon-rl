@@ -254,7 +254,7 @@ pub enum Drive {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shaky {
     pub joint: usize,
-    /// Stiffness times the time step squared.
+    /// Stiffness times the time step squared. 0 if it is never too stiff.
     pub pull: f64,
     pub tree: usize,
     /// What it may have of `MOST` once that is used up: the same for all in its tree.
@@ -851,14 +851,19 @@ impl Model {
         for s in &all {
             let j = &self.joints[s.joint];
             if s.pull > 0.0 {
-                most[s.tree] += s.pull / (j.armature + 0.5 * self.dt * j.damping);
+                most[s.tree] += s.pull / (j.armature + 0.5 * self.dt * j.damping).abs();
                 count[s.tree] += 1;
             }
         }
         // Whether a damped motor reaches its limit depends on what it moves, too.
         let damped = |s: &Shaky| self.actuators.iter().any(|a| a.joint == s.joint && a.damping > 0.0);
         all.retain(|s| most[s.tree] > Shaky::MOST || damped(s));
-        all.iter_mut().for_each(|s| s.share = Shaky::MOST / count[s.tree].max(1) as f64);
+        for s in &mut all {
+            s.share = Shaky::MOST / count[s.tree].max(1) as f64;
+            if most[s.tree] <= Shaky::MOST {
+                s.pull = 0.0;  // Only its motor needs a look.
+            }
+        }
         self.shaky = all;
     }
 

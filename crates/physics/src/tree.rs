@@ -267,6 +267,9 @@ pub const COAST: [f64; 2] = [0.1, 1e-3];
 pub const CLOSE: f64 = 0.1;
 pub const MUCH: f64 = 2e-3;
 
+/// How often `Tree::hold` finds more motors at their limit.
+pub const LIMITED: usize = 3;
+
 impl<T: Real> Tree<T> {
     pub(crate) fn new(model: &Model) -> Tree<T> {
         let (nb, nv, zero) = (model.bodies.len(), model.nv, T::of(0.0));
@@ -543,11 +546,12 @@ impl<T: Real> Tree<T> {
             }
         }
         self.add_drives(model, &mut dv, dt);
-        if !model.shaky.is_empty() {
+        if model.shaky.is_empty() {
+            self.factor(model);
+            self.solve(model, &mut dv);
+        } else {
             self.hold(model, &mut dv);
         }
-        self.factor(model);
-        self.solve(model, &mut dv);
         self.coasting = false;
         if coasts && model.chained {
             let (mut fast, mut hurried) = (0, 0);
@@ -833,16 +837,91 @@ impl<T: Real> Tree<T> {
     /// stiffness K of all joints. The sum of z = k dt^2 (M^-1)_dd over the joints is at least the largest eigenvalue of
     /// M^-1 K dt^2, so a sum below 4 is enough. Where it is above 3 in the present pose, joints with z above the share h
     /// of 3 that each may have look the part a = 1 - h / z of the step ahead. Then (1 - 2 a) z is at most h, so that the
-    /// sum over all is below 4 again.
+    /// sum over all (of the positive ones) is below 4 again. Between 3 and 3.5 that fades in, so that rounding changes little.
     ///
-    /// Expects the mass matrix with damping, not factored, and changes it and the impulses `out`.
+    /// Motors that act through this never give more than their largest force: all are solved together, and then again with
+    /// those at their limit that would have needed more. Contacts come later and are not in that.
+    ///
+    /// Expects the mass matrix with damping, not factored. Leaves it factored, and turns the impulses `out` into changes of
+    /// the velocities.
     #[inline(never)]
     fn hold(&mut self, model: &Model, out: &mut [T]) {
         let zero = T::of(0.0);
-        self.held.clear();
-        self.held.resize(model.nv, zero);
+        let dt = model.dt;
         let mut whole = std::mem::take(&mut self.whole);
         whole.clone_from(&self.mass);
+        let mut looks = vec![zero; model.joints.len()];
+        if model.shaky.iter().any(|s| s.pull > 0.0) {
+            self.look_ahead(model, &mut looks);
+        }
+        let force = |t: &Tree<T>, a: &Actuator, ctrl: T| {
+            let j = &model.joints[a.joint];
+            match a.drive {
+                Drive::Position { kp } => (kp, T::of(kp) * (ctrl - t.q[j.qadr])),
+                Drive::Force { gear } => (0.0, T::of(gear) * ctrl),
+            }
+        };
+        let mut held = std::mem::take(&mut self.held);
+        // Motors that act through this, with the slope of their force over the speed; and what they gave to `out`.
+        let mut motors: Vec<(usize, T, u32, T)> = vec![];
+        for s in &model.shaky {
+            let (j, look) = (&model.joints[s.joint], looks[s.joint]);
+            out[j.vadr] -= look * T::of(dt * dt * j.stiffness) * self.v[j.vadr];
+            for (i, a) in model.actuators.iter().enumerate().filter(|(_, a)| a.joint == s.joint) {
+                let (kp, own) = force(self, a, self.ctrl[i]);
+                if kp > 0.0 || a.damping > 0.0 {
+                    let start = if a.damping > 0.0 { own - T::of(a.damping) * self.v[j.vadr] } else { own };
+                    out[j.vadr] -= T::of(dt) * start.clamp(T::of(-a.max_force), T::of(a.max_force));
+                    motors.push((i, look * T::of(dt * kp) + T::of(a.damping), 0, zero));
+                }
+            }
+        }
+        let base = out.to_vec();
+        for pass in 0..=LIMITED {
+            self.mass.clone_from(&whole);
+            out.copy_from_slice(&base);
+            held.clear();
+            held.resize(model.nv, zero);
+            for s in &model.shaky {
+                held[model.joints[s.joint].vadr] = looks[s.joint] * T::of(dt * dt * model.joints[s.joint].stiffness);
+            }
+            for &(i, slows, full, most) in &motors {
+                let a = &model.actuators[i];
+                let d = model.joints[a.joint].vadr;
+                let ahead = force(self, a, self.ctrl[i]).1 - slows * self.v[d];
+                out[d] += T::of(dt) * T::from_lanes(|k| if full >> k & 1 == 1 { most.lane(k) } else { ahead.lane(k) });
+                held[d] += T::of(dt) * T::from_lanes(|k| if full >> k & 1 == 1 { 0.0 } else { slows.lane(k) });
+            }
+            (0..model.nv).for_each(|d| self.mass[model.row_at[d + 1] - 1] += held[d]);
+            self.factor(model);
+            self.solve(model, out);
+            let mut more = false;
+            for (i, slows, full, most) in motors.iter_mut().filter(|_| pass < LIMITED) {
+                let a = &model.actuators[*i];
+                let d = model.joints[a.joint].vadr;
+                let end = force(self, a, self.ctrl[*i]).1 - *slows * (self.v[d] + out[d]);
+                for k in 0..T::N {
+                    let (f, was) = (end.lane(k), *full >> k & 1 == 1);
+                    let needs = f.abs() > a.max_force;
+                    // Others at their limit may leave less to do. Only once, or some could take turns without end.
+                    if needs && !was || pass == 1 && was && (!needs || f * most.lane(k) < 0.0) {
+                        *full = *full & !(1 << k) | (needs as u32) << k;
+                        most.set_lane(k, a.max_force.copysign(f));
+                        more = true;
+                    }
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        self.whole = whole;
+        self.held = held;
+    }
+
+    /// How far each joint looks into the step, as a share of it. Changes the mass matrix.
+    fn look_ahead(&mut self, model: &Model, looks: &mut [T]) {
+        let zero = T::of(0.0);
         for j in &model.joints {
             let half = T::of(0.5 * model.dt * j.damping);
             (j.vadr..j.vadr + j.nv()).for_each(|d| self.mass[model.row_at[d + 1] - 1] -= half);
@@ -863,45 +942,15 @@ impl<T: Real> Tree<T> {
             }
             // Without inertia of its own: as stiff as can be.
             let lanes = *g;
-            *g = T::from_lanes(|i| if lanes.lane(i) > 0.0 && lanes.lane(i) < 1e30 { lanes.lane(i) } else { 1e30 });
+            *g = T::from_lanes(|i| if lanes.lane(i) > 0.0 && lanes.lane(i).is_finite() { lanes.lane(i) } else { 1e30 });
             (0..T::N).for_each(|i| sums[s.tree][i] += s.pull * g.lane(i));
         }
-        self.mass.clone_from(&whole);
-        self.whole = whole;
         for (g, s) in gives.iter().zip(&model.shaky) {
             let sum = &sums[s.tree];
-            let damped = model.actuators.iter().any(|a| a.joint == s.joint && a.damping > 0.0);
-            if !damped && (0..T::N).all(|i| sum[i] <= Shaky::MOST) {
-                continue;
-            }
-            let look = T::from_lanes(|i| if s.pull > 0.0 && sum[i] > Shaky::MOST { (1.0 - s.share / (s.pull * g.lane(i))).max(0.0) } else { 0.0 });
-            let j = &model.joints[s.joint];
-            let (d, dt) = (j.vadr, model.dt);
-            let mut drag = look * T::of(dt * dt * j.stiffness);
-            out[d] -= drag * self.v[d];
-            for (a, &ctrl) in model.actuators.iter().zip(&self.ctrl).filter(|(a, _)| a.joint == s.joint) {
-                let (kp, own) = match a.drive {
-                    Drive::Position { kp } => (kp, T::of(kp) * (ctrl - self.q[j.qadr])),
-                    Drive::Force { gear } => (0.0, T::of(gear) * ctrl),
-                };
-                if kp == 0.0 && a.damping == 0.0 {
-                    continue;
-                }
-                // As long as the motor is strong enough for about the force that it ends up with.
-                let start = if a.damping > 0.0 { own - T::of(a.damping) * self.v[d] } else { own };
-                let ahead = start - look * T::of(dt * kp) * self.v[d];
-                let end = ahead * (T::of(1.0) + (look * T::of(dt * dt * kp) + T::of(dt * a.damping)) * *g).recip();
-                let most = a.max_force;
-                let before = start.clamp(T::of(-most), T::of(most));
-                let acts = |i: usize| look.lane(i) > 0.0 || a.damping > 0.0;
-                let strong = |i: usize| acts(i) && end.lane(i).abs() <= most;
-                let full = ahead.clamp(T::of(-most), T::of(most));
-                let force = T::from_lanes(|i| if strong(i) { ahead.lane(i) } else if acts(i) { full.lane(i) } else { before.lane(i) });
-                out[d] += T::of(dt) * (force - before);
-                drag += T::from_lanes(|i| if strong(i) { look.lane(i) * dt * dt * kp + dt * a.damping } else { 0.0 });
-            }
-            self.mass[model.row_at[d + 1] - 1] += drag;
-            self.held[d] = drag;
+            looks[s.joint] = T::from_lanes(|i| {
+                let need = (2.0 * (sum[i] - Shaky::MOST)).clamp(0.0, 1.0);
+                if s.pull > 0.0 && need > 0.0 { need * (1.0 - s.share / (s.pull * g.lane(i))).max(0.0) } else { 0.0 }
+            });
         }
     }
 

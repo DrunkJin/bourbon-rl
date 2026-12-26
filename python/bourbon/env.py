@@ -408,9 +408,9 @@ OTHER_METHODS = {"step": "control", "_get_obs": "observe", "get_obs": "observe",
 
 
 def _no_memory(name, memory, value=None, start=False):
-    if name in OTHER_NAMES and (value is None or name in ("qpos", "qvel")):
+    if name in OTHER_NAMES and (value is None and not start or name in ("qpos", "qvel")):
         return f"there is no s.{name}; here it is {OTHER_NAMES[name]}"
-    if start and hasattr(State, name):
+    if start and (hasattr(State, name) or name in ("time", "steps", "dt", "action", "last_action")):
         return (f"s.{name} is not there in reset(), where the new episode is only being made: change s.q and s.v, or use s.set() and "
                 "s.place()")
     if not start and hasattr(Start, name):
@@ -546,7 +546,11 @@ def rounded(env):
 def misspelled(cls):
     """Names in a task class that nothing uses and that look like one that is missing: [(name, meant)]."""
     out = []
+    # What other methods use is a helper, whatever its name.
+    used = {n for f in vars(cls).values() if hasattr(f, "__code__") for n in f.__code__.co_names}
     for name in vars(cls):
+        if name in used:
+            continue
         if name in OTHER_METHODS and callable(getattr(cls, name)) and not hasattr(cls, OTHER_METHODS[name]):
             out.append((name, OTHER_METHODS[name]))
             continue

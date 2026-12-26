@@ -4,6 +4,7 @@ import re
 import threading
 import time
 import urllib.request
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -1127,7 +1128,7 @@ def test_names_from_mujoco_and_gymnasium():
 
 def test_check_finds_newtons_and_values_kept_on_self():
     say = lambda t: " ".join(m for _, m in bb.check(t, verbose=False))
-    assert "commands are cut to -1..1, where 1 is its largest force of 20" in say(cart(lambda self, s: 5 * s.action))
+    assert "commands are cut to -1..1, where 1 is a force of 20" in say(cart(lambda self, s: 5 * s.action))
 
     def reward(self, s):
         last, self.prev = getattr(self, "prev", 0), s.q[:, 0].copy()
@@ -1136,6 +1137,15 @@ def test_check_finds_newtons_and_values_kept_on_self():
     assert "self." not in say(t) and "commands" not in say(t)
     t.reward = reward
     assert "self.prev keeps values from one episode to the next" in say(t)
+
+    def reward(self, s):
+        self.far, self.groups = abs(s.q[:, 0]), [[1], [2, 3]]
+        return -self.far
+    t.reward = reward
+    assert "self." not in say(t)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        cart(truncated=lambda self, s: s.time > 1, terminated=lambda self, s: self.truncated(s))
 
 
 @pytest.mark.parametrize("device", ["cpu", "gpu"])
@@ -1151,6 +1161,23 @@ def test_the_damping_of_a_servo_stays_within_its_force(device):
     assert abs(s.read("v")[0, 0] - 4.35) < .01
     s.step([[3.]], substeps=2000)
     assert abs(s.read("q")[0, 0] - 3) < 1e-3
+    # A motor without a spring gives no more than its force either, whatever else pulls.
+    w = bb.World(dt=.01, gravity=(0, 0, 0), ground=False)
+    w.body("cart").slide("x", axis="x").sphere(.1, mass=1)
+    w.servo("x", stiffness=0, damping=100, force=1)
+    pulled = bb.Sim(w, 1, device=device)
+    pulled.push([[[0] * 6, [100, 0, 0, 0, 0, 0]]])
+    pulled.step([[0]])
+    assert pulled.read("v")[0, 0] == pytest.approx(.99)
+    # Trees whose joints take turns.
+    w = bb.World(dt=.01, gravity=(0, 0, 0), ground=False)
+    a = w.body("a").slide("ax", axis="x", stiffness=1e5).sphere(.1, mass=1)
+    w.body("b", at=(0, 1, 0)).slide("bx", axis="x", stiffness=1e5).sphere(.1, mass=1)
+    a.body("c", at=(0, 0, 1)).slide("cx", axis="x", stiffness=1e5).sphere(.1, mass=1)
+    three = bb.Sim(w, 1, device=device)
+    three.write([True], [[.1, .1, .1]], np.zeros((1, 3)))
+    three.step(substeps=500)
+    assert np.abs(three.read("q")).max() < 1e-3
     # A push that the motor cannot hold moves it with what is left.
     s.push([[[0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 187.]]])
     before = s.read("v")[0, 0]

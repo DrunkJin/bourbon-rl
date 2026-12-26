@@ -1163,74 +1163,112 @@ impl Writer<'_> {
         writeln!(s, ";\n    v[{k}] = v{k};").unwrap();
     }
 
-    /// Stiff springs and servos look ahead: see `Tree::hold` of the physics crate.
+    /// Stiff springs and servos look ahead, and motors with damping keep to their limits: see `Tree::hold` of the physics crate.
     fn hold(&self, s: &mut String) {
         let (m, dt) = (self.m, self.m.dt);
         if m.shaky.is_empty() {
             return;
         }
-        m.shaky.iter().for_each(|k| writeln!(s, "    var give{} = 0.0;", k.joint).unwrap());
-        s.push_str("    {\n");
         let up = |k: usize| std::iter::successors(m.dof_parent[k], |i| m.dof_parent[*i]).collect::<Vec<usize>>();
         let dofs: Vec<usize> = (0..m.nv).filter(|&d| m.shaky.iter().any(|k| k.tree == m.tree_of(d))).collect();
-        for &d in &dofs {
-            let damping = m.joints.iter().find(|j| (j.vadr..j.vadr + j.nv()).contains(&d)).map_or(0.0, |j| j.damping);
-            writeln!(s, "    var t{d}_{d} = m{d}_{d} - {};", f(0.5 * dt * damping)).unwrap();
-            up(d).iter().for_each(|i| writeln!(s, "    var t{d}_{i} = m{d}_{i};").unwrap());
-        }
-        for &k in dofs.iter().rev() {
-            writeln!(s, "    let ti{k} = 1.0 / t{k}_{k};").unwrap();
-            let up = up(k);
-            for (n, i) in up.iter().enumerate() {
-                writeln!(s, "    let te{k}_{i} = t{k}_{i} * ti{k};").unwrap();
-                up[n..].iter().for_each(|j| writeln!(s, "    t{i}_{j} -= te{k}_{i} * t{k}_{j};").unwrap());
+        // The mass matrix as t, with te and ti of its factors. `add` goes to the diagonal.
+        let factor = |s: &mut String, add: &dyn Fn(usize) -> String| {
+            for &d in &dofs {
+                writeln!(s, "    var t{d}_{d} = m{d}_{d}{};", add(d)).unwrap();
+                up(d).iter().for_each(|i| writeln!(s, "    var t{d}_{i} = m{d}_{i};").unwrap());
             }
-        }
-        for k in &m.shaky {
-            let (n, d) = (k.joint, m.joints[k.joint].vadr);
-            let mut chain = vec![d];
-            chain.extend(up(d));
-            for (at, i) in chain.iter().enumerate() {
-                let sum: Vec<String> = chain[..at].iter().map(|l| format!("te{l}_{i} * y{n}_{l}")).collect();
-                writeln!(s, "    let y{n}_{i} = {};", if at == 0 { "1.0".into() } else { format!("-({})", sum.join(" + ")) }).unwrap();
-                writeln!(s, "    give{n} += y{n}_{i} * y{n}_{i} * ti{i};").unwrap();
+            for &k in dofs.iter().rev() {
+                writeln!(s, "    let ti{k} = 1.0 / t{k}_{k};").unwrap();
+                let up = up(k);
+                for (n, i) in up.iter().enumerate() {
+                    writeln!(s, "    let te{k}_{i} = t{k}_{i} * ti{k};").unwrap();
+                    up[n..].iter().for_each(|j| writeln!(s, "    t{i}_{j} -= te{k}_{i} * t{k}_{j};").unwrap());
+                }
             }
-            writeln!(s, "    if !(give{n} > 0.0 && give{n} < 1e30) {{ give{n} = 1e30; }}").unwrap();
-        }
-        s.push_str("    }\n");
-        let mut trees: Vec<usize> = m.shaky.iter().map(|k| k.tree).collect();
-        trees.dedup();
-        for t in trees {
-            let sum: Vec<String> = m.shaky.iter().filter(|k| k.tree == t).map(|k| format!("{} * give{}", f(k.pull), k.joint)).collect();
-            writeln!(s, "    let shaky{t} = {} > {};", sum.join(" + "), f(Shaky::MOST)).unwrap();
+        };
+        m.shaky.iter().for_each(|k| writeln!(s, "    var look{} = 0.0;", k.joint).unwrap());
+        if m.shaky.iter().any(|k| k.pull > 0.0) {
+            s.push_str("    {\n");
+            factor(s, &|d| {
+                let damping = m.joints.iter().find(|j| (j.vadr..j.vadr + j.nv()).contains(&d)).map_or(0.0, |j| j.damping);
+                format!(" - {}", f(0.5 * dt * damping))
+            });
+            for k in m.shaky.iter().filter(|k| k.pull > 0.0) {
+                let (n, d) = (k.joint, m.joints[k.joint].vadr);
+                let mut chain = vec![d];
+                chain.extend(up(d));
+                writeln!(s, "    var give{n} = 0.0;").unwrap();
+                for (at, i) in chain.iter().enumerate() {
+                    let sum: Vec<String> = chain[..at].iter().map(|l| format!("te{l}_{i} * y{n}_{l}")).collect();
+                    writeln!(s, "    let y{n}_{i} = {};", if at == 0 { "1.0".into() } else { format!("-({})", sum.join(" + ")) }).unwrap();
+                    writeln!(s, "    give{n} += y{n}_{i} * y{n}_{i} * ti{i};").unwrap();
+                }
+                writeln!(s, "    if !(give{n} > 0.0 && give{n} < 1e30) {{ give{n} = 1e30; }}").unwrap();
+            }
+            let mut trees: Vec<usize> = m.shaky.iter().filter(|k| k.pull > 0.0).map(|k| k.tree).collect();
+            trees.sort();
+            trees.dedup();
+            for t in trees {
+                let all = || m.shaky.iter().filter(|k| k.tree == t && k.pull > 0.0);
+                let sum: Vec<String> = all().map(|k| format!("{} * give{}", f(k.pull), k.joint)).collect();
+                writeln!(s, "    let need{t} = clamp(2.0 * ({} - {}), 0.0, 1.0);", sum.join(" + "), f(Shaky::MOST)).unwrap();
+                all().for_each(|k| writeln!(s, "    look{0} = need{t} * max(1.0 - {1} / ({2} * give{0}), 0.0);", k.joint, f(k.share), f(k.pull)).unwrap());
+            }
+            s.push_str("    }\n");
         }
         for k in &m.shaky {
             let (n, j) = (k.joint, &m.joints[k.joint]);
-            let d = j.vadr;
-            if k.pull > 0.0 {
-                writeln!(s, "    let look{n} = select(0.0, max(1.0 - {} / ({} * give{n}), 0.0), shaky{});", f(k.share), f(k.pull), k.tree).unwrap();
-            } else {
-                writeln!(s, "    let look{n} = 0.0;").unwrap();
+            writeln!(s, "    held{n} = look{n} * {};\n    x{1} -= held{n} * v[{1}];", f(dt * dt * j.stiffness), j.vadr).unwrap();
+        }
+        // Motors that act through this, with the slope of their force over the speed.
+        let mut motors = vec![];
+        for (i, a) in m.actuators.iter().enumerate().filter(|(_, a)| m.shaky.iter().any(|k| k.joint == a.joint)) {
+            let (j, ctrl) = (&m.joints[a.joint], format!("inp[{i}u * par.n + env]"));
+            let (kp, own) = match a.drive {
+                Drive::Position { kp } => (kp, format!("{} * ({ctrl} - q[{}])", f(kp), j.qadr)),
+                Drive::Force { gear } => (0.0, format!("{} * {ctrl}", f(gear))),
+            };
+            if kp <= 0.0 && a.damping == 0.0 {
+                continue;
             }
-            writeln!(s, "    held{n} = look{n} * {};\n    x{d} -= held{n} * v[{d}];", f(dt * dt * j.stiffness)).unwrap();
-            for (i, a) in m.actuators.iter().enumerate().filter(|(_, a)| a.joint == n) {
-                let ctrl = format!("inp[{i}u * par.n + env]");
-                let (kp, own) = match a.drive {
-                    Drive::Position { kp } => (kp, format!("{} * ({ctrl} - q[{}])", f(kp), j.qadr)),
-                    Drive::Force { gear } => (0.0, format!("{} * {ctrl}", f(gear))),
-                };
-                if kp == 0.0 && a.damping == 0.0 {
-                    continue;
-                }
-                let more = f(dt * a.damping);
-                let most = f(a.max_force.min(1e30));
-                writeln!(s, "    if look{n} > 0.0 || {} {{\n        let start = {own} - {} * v[{d}];", a.damping > 0.0, f(a.damping)).unwrap();
-                writeln!(s, "        let ahead = start - look{n} * {} * v[{d}];", f(dt * kp)).unwrap();
-                writeln!(s, "        let strong = abs(ahead) <= {most} * (1.0 + (look{n} * {} + {more}) * give{n});", f(dt * dt * kp)).unwrap();
-                writeln!(s, "        x{d} += DT * (select(clamp(ahead, -{most}, {most}), ahead, strong) - clamp(start, -{most}, {most}));").unwrap();
-                writeln!(s, "        held{n} += select(0.0, look{n} * {} + {more}, strong);\n    }}", f(dt * dt * kp)).unwrap();
+            let (n, d, most) = (a.joint, j.vadr, f(a.max_force.min(1e30)));
+            let start = if a.damping > 0.0 { format!("own{i} - {} * v[{d}]", f(a.damping)) } else { format!("own{i}") };
+            writeln!(s, "    let own{i} = {own};\n    x{d} -= DT * clamp({start}, -{most}, {most});").unwrap();
+            writeln!(s, "    let slows{i} = look{n} * {} + {};\n    let ahead{i} = own{i} - slows{i} * v[{d}];", f(dt * kp), f(a.damping)).unwrap();
+            writeln!(s, "    var full{i} = false;\n    var most{i} = 0.0;").unwrap();
+            motors.push((i, n, d, most));
+        }
+        let add = |s: &mut String, to: &str| {
+            for (i, n, d, _) in &motors {
+                writeln!(s, "    if full{i} {{ {to}{d} += DT * most{i}; }} else {{ {to}{d} += DT * ahead{i}; held{n} += DT * slows{i}; }}").unwrap();
             }
-            writeln!(s, "    m{d}_{d} += held{n};").unwrap();
+        };
+        if !motors.is_empty() {
+            let spring = |s: &mut String| m.shaky.iter().for_each(|k| writeln!(s, "    held{0} = look{0} * {1};", k.joint, f(dt * dt * m.joints[k.joint].stiffness)).unwrap());
+            writeln!(s, "    for (var again = 0u; again < {LIMITED}u; again++) {{").unwrap();
+            spring(s);
+            dofs.iter().for_each(|d| writeln!(s, "    var z{d} = x{d};").unwrap());
+            add(s, "z");
+            factor(s, &|d| m.shaky.iter().find(|k| m.joints[k.joint].vadr == d).map_or(String::new(), |k| format!(" + held{}", k.joint)));
+            for &k in dofs.iter().rev() {
+                up(k).iter().for_each(|i| writeln!(s, "    z{i} -= te{k}_{i} * z{k};").unwrap());
+            }
+            for &k in &dofs {
+                writeln!(s, "    z{k} *= ti{k};").unwrap();
+                up(k).iter().for_each(|i| writeln!(s, "    z{k} -= te{k}_{i} * z{i};").unwrap());
+            }
+            s.push_str("    var more = false;\n");
+            for (i, _, d, most) in &motors {
+                writeln!(s, "    let end{i} = own{i} - slows{i} * (v[{d}] + z{d});\n    let needs{i} = abs(end{i}) > {most};").unwrap();
+                writeln!(s, "    if (needs{i} && !full{i}) || (again == 1u && full{i} && (!needs{i} || end{i} * most{i} < 0.0)) {{").unwrap();
+                writeln!(s, "        full{i} = needs{i};\n        most{i} = select(-{most}, {most}, end{i} > 0.0);\n        more = true;\n    }}").unwrap();
+            }
+            s.push_str("    if !more { break; }\n    }\n");
+            spring(s);
+            add(s, "x");
+        }
+        for k in &m.shaky {
+            writeln!(s, "    m{0}_{0} += held{1};", m.joints[k.joint].vadr, k.joint).unwrap();
         }
     }
 

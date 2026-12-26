@@ -777,15 +777,17 @@ class _Loader:
                     self.problem(f"{where}: force limits that differ by direction")
                 if even and (control or damping):  # Cuts the force, as in MuJoCo; actions cover the control range.
                     strongest = min(strongest, abs(f[1] / scale * gain * gear))
-                else:
+                elif control:
+                    self.note(f"{where}: its force limits differ by direction, so actions cover them and not the control range")
+                if not (even and control):
                     limits.append(sorted(x / scale for x in f))
-            lo, hi = max((x[0] for x in limits), default=-1.0), min((x[1] for x in limits), default=1.0)
+            lo, hi = max((x[0] for x in limits), default=-max(1.0, abs(held or 0))), min((x[1] for x in limits), default=max(1.0, abs(held or 0)))
             most = max(abs(lo), abs(hi))
             if not lo < hi:
                 self.problem(f"{where}: empty control range")
                 return None
             if not limits:
-                self.note(f"{where} has no limits; actions reach a force of {abs(gain * gear):g}")
+                self.note(f"{where} has no limits; actions reach a force of {abs(gain * gear) * most:g}")
             home = min(max(held or 0.0, lo), hi) / most
             lo, hi = lo / most, hi / most
             top = gain * gear * most

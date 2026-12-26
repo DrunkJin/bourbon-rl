@@ -103,7 +103,7 @@ def _run(task, seconds, n, seed, threads, say):
                     say("error", "most episodes end on the first step; "
                                  "check terminated() against the start pose")
         runs[mode] = seen, rewards
-    for name in _arrays(env) - kept:
+    for name in _leaks(env, _arrays(env) - kept):
         say("warning", f"self.{name} keeps values from one episode to the next, because reset() sees only some of the environments; "
                        f"use memory = {{{name!r}: width}} in the class and s.{name}")
     _judge(env, commands, say)
@@ -135,7 +135,26 @@ def _run(task, seconds, n, seed, threads, say):
 def _arrays(env):
     """Names of arrays that the task keeps on `self`, one row per environment."""
     task = getattr(env, "task", None)
-    return {k for k, x in getattr(task, "__dict__", {}).items() if np.ndim(x) and len(x) == env.worlds}
+    return {k for k, x in getattr(task, "__dict__", {}).items() if isinstance(x, np.ndarray) and x.ndim and len(x) == env.worlds}
+
+
+def _leaks(env, names):
+    """Those of them that the task reads before it writes them again: spoil them and see what comes out."""
+    found = []
+    for name in sorted(names):
+        x = getattr(env.task, name)
+        if x.dtype.kind != "f":
+            continue
+        setattr(env.task, name, np.full_like(x, np.nan))
+        try:
+            _, reward, _, _, info = env.step(join(env, {k: np.zeros((t.num_envs, t.act_dim)) for k, t in parts(env).items()}))
+            results = [*split(env, reward).values(), *split(env, info["final_obs"]).values()]
+            if any(np.isnan(r).any() for r in results):
+                found.append(name)
+        except Exception:
+            pass  # Something in it takes no nan. That says nothing about where it comes from.
+        setattr(env.task, name, x)
+    return found
 
 
 def _watch(env):
@@ -164,8 +183,8 @@ def _judge(env, commands, say):
     for m, lo, hi in zip(env.sim.world.motors, *commands):
         name, far = m["joint"], max(-lo, hi)
         if m["kind"] == "force" and far > 1.05:
-            say("note", f"control() gives the motor of {name!r} up to {far:.3g}, but commands are cut to -1..1, where 1 is its "
-                        f"largest force of {abs(m['gain']):g}; divide forces by that")
+            say("note", f"control() gives the motor of {name!r} up to {far:.3g}, but commands are cut to -1..1, where 1 is a "
+                        f"force of {abs(m['gain']):g}; divide forces by that")
         elif m["kind"] == "position" and limits[name][0] < limits[name][1]:
             low, high = limits[name]
             if lo < low - (high - low) or hi > high + (high - low):
