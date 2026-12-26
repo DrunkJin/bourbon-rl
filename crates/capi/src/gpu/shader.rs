@@ -726,7 +726,7 @@ impl Writer<'_> {
                 s.push(')');
                 if self.watches(d) {
                     let push = if self.extras.wrench { format!("dot(sa[{d}], xa{b}) + dot(sl[{d}], xl{b})") } else { "0.0".into() };
-                    after.push_str(&format!("    thrust[{d}] = {push};\n"));
+                    after.push_str(&format!("    thrust[{d}] = {push};\n    weight[{d}] = dot(sa[{d}], cross(h{b}, {gravity})) + dot(sl[{d}], m{b} * {gravity});\n"));
                 }
                 if damp != 0.0 {
                     write!(s, " - {} * v[{d}]", f(damp)).unwrap();
@@ -873,23 +873,34 @@ impl Writer<'_> {
     /// Chains with stiff springs gain no energy but by the work of forces and impulses: see `Tree::limit`.
     fn watch(&self, s: &mut String) {
         let (m, trees) = (self.m, self.watched());
-        writeln!(s, "const WATCHED = {};\nvar<private> wary: bool;", !trees.is_empty()).unwrap();
+        let n = trees.len();
+        writeln!(s, "const WATCHED = {0};\nvar<private> wary: array<bool, {1}>;\nvar<private> soon: array<bool, {1}>;", n > 0, n.max(1)).unwrap();
+        if n == 0 {
+            s.push_str("fn look_out() -> bool { return false; }\nfn watch() {}\nfn unhit() {}\nfn limit() {}\n");
+            return;
+        }
+        let of = |d: usize| trees.iter().position(|&t| t == m.tree_of(d));
+        // Whether any of these trees is fast, or gets fast in this step without impulses. Comes after dynamics().
+        writeln!(s, "fn fast_now() -> array<bool, {n}> {{\n    var fast: array<bool, {n}>;").unwrap();
+        let sprung = m.shaky.iter().filter(|k| k.pull > 0.0).map(|k| m.joints[k.joint].vadr);
+        for d in m.turning.iter().copied().chain(sprung) {
+            if let Some(t) = of(d) {
+                writeln!(s, "    fast[{t}] = fast[{t}] || (abs(v[{d}]) * DT > SLOW);").unwrap();
+            }
+        }
+        writeln!(s, "    return fast;\n}}\nfn look_out() -> bool {{\n    wary = fast_now();\n    let now = v;\n    velocities();\n    soon = fast_now();\n    v = now;\n    var any_fast = false;").unwrap();
+        s.push_str("    for (var t = 0u; t < ");
+        writeln!(s, "{n}u; t++) {{ any_fast = any_fast || wary[t] || soon[t]; }}\n    return any_fast;\n}}").unwrap();
         if !self.extras.coast {
             return;
         }
-        if trees.is_empty() {
-            s.push_str("fn watch() {}\nfn unhit() {}\nfn limit() {}\n");
-            return;
-        }
-        let n = trees.len();
-        writeln!(s, "var<private> thrust: array<f32, NW>;\nvar<private> kinetic: array<f32, {n}>;\nvar<private> stored: array<f32, {n}>;").unwrap();
+        writeln!(s, "var<private> thrust: array<f32, NW>;\nvar<private> weight: array<f32, NW>;\nvar<private> kinetic: array<f32, {n}>;\nvar<private> stored: array<f32, {n}>;\nvar<private> falls: array<f32, {n}>;").unwrap();
         writeln!(s, "var<private> drawn: array<f32, NW>;\nvar<private> had: array<f32, {n}>;\nvar<private> budget: array<f32, {n}>;").unwrap();
         s.push_str("var<private> drew: array<f32, NW>;\nvar<private> q_then: array<f32, NQ>;\nvar<private> v_then: array<f32, NW>;\nvar<private> v_free: array<f32, NW>;\nvar<private> w_free: array<f32, NW>;\n");
         // Twice the kinetic and the potential energy of each tree, and the pull of springs times the time step.
         s.push_str("fn measure() {\n");
         self.kinematics(s, false);
-        (0..n).for_each(|t| writeln!(s, "    kinetic[{t}] = 0.0; stored[{t}] = 0.0;").unwrap());
-        let of = |d: usize| trees.iter().position(|&t| t == m.tree_of(d));
+        (0..n).for_each(|t| writeln!(s, "    kinetic[{t}] = 0.0; stored[{t}] = 0.0; falls[{t}] = 0.0;").unwrap());
         for b in (1..m.bodies.len()).filter(|&b| !m.spinning[b]) {
             let Some(t) = self.chains[b].first().and_then(|&d| of(d)) else { continue };
             let body = &m.bodies[b];
@@ -897,6 +908,7 @@ impl Writer<'_> {
             writeln!(s, "    let com{b} = p{b} + rot(q{b}, {});\n    let r{b} = matrix(q{b});", v3s(body.com)).unwrap();
             writeln!(s, "    let vc{b} = vl{b} + cross(va{b}, com{b});\n    let vr{b} = va{b} * r{b};").unwrap();
             writeln!(s, "    kinetic[{t}] += {} * dot(vc{b}, vc{b}) + dot(vr{b}, mat3x3f({}, {}, {}) * vr{b});", f(body.mass), v3s(i[0]), v3s(i[1]), v3s(i[2])).unwrap();
+            writeln!(s, "    falls[{t}] += {} * dot({}, vc{b});", f(body.mass), v3s(m.gravity)).unwrap();
             writeln!(s, "    stored[{t}] -= {} * dot({}, org[{b}] + com{b});", f(2.0 * body.mass), v3s(m.gravity)).unwrap();
         }
         for j in m.joints.iter().filter(|j| !m.spinning[j.body] && j.armature != 0.0) {
@@ -933,28 +945,26 @@ impl Writer<'_> {
         (0..n).for_each(|t| writeln!(s, "    budget[{t}] = kinetic[{t}] + stored[{t}];").unwrap());
         // Velocities without impulses.
         s.push_str("}\nfn unhit() {\n    let now = v;\n    velocities();\n    v_free = v;\n    v = now;\n    w_free = w;\n}\n");
-        s.push_str("fn limit() {\n    var quick = wary;\n");
-        for k in m.shaky.iter().filter(|k| k.pull > 0.0) {
-            let j = &m.joints[k.joint];
-            writeln!(s, "    quick = quick || (abs(q[{0}] - q_then[{0}] - DT * v[{1}]) > SLOW);", j.qadr, j.vadr).unwrap();
-        }
-        s.push_str("    if !quick { return; }\n    let first = draw(drew);\n");
+        s.push_str("fn limit() {\n    let first = draw(drew);\n    let fast = fast_now();\n");
+        (0..n).for_each(|t| writeln!(s, "    wary[{t}] = wary[{t}] || (soon[{t}] && fast[{t}]);").unwrap());
         for d in 0..m.nv {
             if let Some(t) = of(d) {
                 writeln!(s, "    {{ let hit = (w[{d}] - w_free[{d}]) * (w[{d}] + w_free[{d}]); had[{t}] += hit;").unwrap();
-                writeln!(s, "    budget[{t}] += hit + first[{d}] * (v[{d}] - v_free[{d}] - v_then[{d}]) + 2.0 * DT * thrust[{d}] * v[{d}]; }}").unwrap();
+                writeln!(s, "    let pulls = first[{d}] - DT * (thrust[{d}] + weight[{d}]);").unwrap();
+                writeln!(s, "    budget[{t}] += hit + pulls * (v[{d}] - v_free[{d}] - v_then[{d}]) + 2.0 * DT * thrust[{d}] * v[{d}]; }}").unwrap();
             }
         }
         writeln!(s, "    var cross_of: array<f32, {n}>;\n    var moved = false;\n    measure();\n    var pull = draw(drawn);").unwrap();
         let cross = |s: &mut String| {
-            (0..n).for_each(|t| writeln!(s, "    cross_of[{t}] = 0.0;").unwrap());
+            (0..n).for_each(|t| writeln!(s, "    cross_of[{t}] = -DT * falls[{t}];").unwrap());
+            (0..m.nv).for_each(|d| if let Some(t) = of(d) { writeln!(s, "    cross_of[{t}] -= DT * thrust[{d}] * v[{d}];").unwrap() });
             springs.iter().for_each(|(_, d, t)| writeln!(s, "    cross_of[{t}] += pull[{d}] * v[{d}];").unwrap());
         };
         cross(s);
         // Other velocities cannot take back what is in the springs by now.
         for t in 0..n {
             writeln!(s, "    let least{t} = stored[{t}] - 0.25 * pow(max(cross_of[{t}], 0.0), 2.0) / max(kinetic[{t}], 1e-30) - budget[{t}];").unwrap();
-            writeln!(s, "    if (kinetic[{t}] + stored[{t}] - cross_of[{t}] > budget[{t}]) && (least{t} > 0.0) {{\n    moved = true;").unwrap();
+            writeln!(s, "    if wary[{t}] && (kinetic[{t}] + stored[{t}] - cross_of[{t}] > budget[{t}]) && (least{t} > 0.0) {{\n    moved = true;").unwrap();
             writeln!(s, "    let some = max(had[{t}], 0.0);\n    let part = some / (some + least{t} + kinetic[{t}]);").unwrap();
             for k in m.shaky.iter().filter(|k| k.pull > 0.0 && k.tree == trees[t]) {
                 writeln!(s, "    q[{0}] = q_then[{0}] + part * (q[{0}] - q_then[{0}]);", m.joints[k.joint].qadr).unwrap();
@@ -965,7 +975,7 @@ impl Writer<'_> {
         cross(s);
         s.push_str("    }\n");
         for t in 0..n {
-            writeln!(s, "    if kinetic[{t}] + stored[{t}] - cross_of[{t}] > budget[{t}] && kinetic[{t}] > 0.0 {{\n    let half = 0.5 * cross_of[{t}];").unwrap();
+            writeln!(s, "    if wary[{t}] && kinetic[{t}] + stored[{t}] - cross_of[{t}] > budget[{t}] && kinetic[{t}] > 0.0 {{\n    let half = 0.5 * cross_of[{t}];").unwrap();
             writeln!(s, "    let share = clamp((half + sqrt(max(half * half + kinetic[{t}] * (budget[{t}] - stored[{t}]), 0.0))) / kinetic[{t}], 0.0, 1.0);").unwrap();
             (0..m.nv).filter(|&d| of(d) == Some(t)).for_each(|d| writeln!(s, "    v[{d}] *= share;").unwrap());
             s.push_str("    }\n");
@@ -989,14 +999,6 @@ impl Writer<'_> {
         s.push_str("    var most = 0.0;\n");
         for d in &m.turning {
             writeln!(s, "    most = max(most, abs(v[{d}]));").unwrap();
-        }
-        if !self.watched().is_empty() {
-            let sprung = m.shaky.iter().filter(|k| k.pull > 0.0).map(|k| m.joints[k.joint].vadr);
-            s.push_str("    var quick = 0.0;\n");
-            for d in m.turning.iter().copied().filter(|&d| self.watched().contains(&m.tree_of(d))).chain(sprung) {
-                writeln!(s, "    quick = max(quick, abs(v[{d}]));").unwrap();
-            }
-            s.push_str("    wary = quick * DT > SLOW;\n");
         }
         s.push_str("    hurried = most * DT > HURRY;\n    hasty = hurried || (most * DT > SLOW && DT * DT * work > enough);\n");
     }
@@ -1390,19 +1392,25 @@ impl Writer<'_> {
                     up(k).iter().for_each(|i| writeln!(s, "    {z}{k} -= te{k}_{i} * {z}{i};").unwrap());
                 }
             };
+            // All of them as they need; then with those at their limit that the search finds; and if some still need more, as the
+            // search left them, within their limits.
+            s.push_str("    for (var again = 0u; again < 3u; again++) {\n");
             spring(s);
-            s.push_str("    var over = false;\n    {\n");
             dofs.iter().for_each(|d| writeln!(s, "    var z{d} = x{d};").unwrap());
             add(s, "z");
+            s.push_str("    {\n");
             factor(s, &held);
             solve(s, "z");
+            s.push_str("    }\n    if again == 2u { break; }\n    var over = false;\n");
             for (i, _, d, most) in &motors {
-                writeln!(s, "    over = over || (abs(own{i} - slows{i} * (v[{d}] + z{d})) > {most});").unwrap();
+                writeln!(s, "    over = over || (!full{i} && abs(own{i} - slows{i} * (v[{d}] + z{d})) > {most} * 1.00001);").unwrap();
             }
-            s.push_str("    }\n    if over {\n");
+            s.push_str("    if !over { break; }\n    if again == 1u {\n");
+            motors.iter().for_each(|(i, ..)| writeln!(s, "    full{i} = true;").unwrap());
+            s.push_str("    continue;\n    }\n");
             // One motor after the other gives what it needs against all others, within its limit.
             spring(s);
-            dofs.iter().for_each(|d| writeln!(s, "    var z{d} = x{d};").unwrap());
+            dofs.iter().for_each(|d| writeln!(s, "    z{d} = x{d};").unwrap());
             factor(s, &held);
             solve(s, "z");
             let same = |a: usize, b: usize| m.tree_of(a) == m.tree_of(b);
@@ -1422,16 +1430,16 @@ impl Writer<'_> {
                 s.push_str("    }\n");
             }
             motors.iter().for_each(|(i, _, d, _)| writeln!(s, "    var speed{i} = v[{d}] + z{d};\n    var gives{i} = 0.0;").unwrap());
-            writeln!(s, "    var same = 0u;\n    for (var again = 0u; again < {LIMITED}u && same < 8u; again++) {{\n    var differs = false;").unwrap();
+            writeln!(s, "    var same = 0u;\n    for (var turn = 0u; turn < {LIMITED}u; turn++) {{\n    var differs = false; var change_of = 0.0; var most_of = 0.0;").unwrap();
             for (a, _, d, most) in &motors {
                 writeln!(s, "    {{\n    let need = (own{a} - slows{a} * (speed{a} - pull{a}_{a} * gives{a})) / (1.0 + slows{a} * pull{a}_{a});").unwrap();
                 writeln!(s, "    let new_force = clamp(need, -{most}, {most});\n    let now = abs(need) > {most};").unwrap();
                 writeln!(s, "    differs = differs || (now != full{a});\n    full{a} = now;\n    most{a} = new_force;").unwrap();
-                writeln!(s, "    let change = new_force - gives{a};\n    gives{a} = new_force;").unwrap();
+                writeln!(s, "    let change = new_force - gives{a};\n    gives{a} = new_force;\n    change_of = max(change_of, abs(change)); most_of = max(most_of, abs(new_force));").unwrap();
                 motors.iter().filter(|b| same(b.2, *d)).for_each(|(b, ..)| writeln!(s, "    speed{b} += pull{a}_{b} * change;").unwrap());
                 s.push_str("    }\n");
             }
-            s.push_str("    same = select(same + 1u, 0u, differs);\n    }\n    }\n");
+            s.push_str("    same = select(same + 1u, 0u, differs);\n    if same >= 8u && change_of <= 1e-4 * most_of { break; }\n    }\n    }\n");
             spring(s);
             add(s, "x");
         }

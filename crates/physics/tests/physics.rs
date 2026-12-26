@@ -262,7 +262,7 @@ fn a_ball_bounces_to_the_right_height() {
     }
 }
 
-fn sprung_arm(hit: bool) -> Sim {
+fn sprung_arm() -> Sim {
     let mut m = Model::new();
     m.dt = 0.01;
     m.gravity = V3::ZERO;
@@ -272,16 +272,13 @@ fn sprung_arm(hit: bool) -> Sim {
     let arm = m.body(root, v3(0.0, -0.15, -0.15));
     m.joint(arm, Joint::hinge(V3::Y).stiffness(1e6));
     m.geom(arm, Geom::capsule_between(V3::ZERO, v3(0.25, 0.0, 0.0), 0.03, 0.8));
-    if hit {
-        m.geom(WORLD, Geom::new(Shape::Sphere { r: 0.09 }, 0.0).at(v3(0.21, -0.19, -0.19)));
-    }
     sim(m)
 }
 
 #[test]
 fn fast_turns_do_not_load_springs_without_end() {
     // In one step the energy may change: what the method keeps is another quantity close to it. It must not add up.
-    let mut s = sprung_arm(false);
+    let mut s = sprung_arm();
     s.v.copy_from_slice(&[30.0, -20.0]);
     s.forward();
     let before = s.energy();
@@ -345,9 +342,35 @@ fn sprung_chains_take_the_energy_of_what_hits_them() {
 }
 
 #[test]
-fn separating_an_overlap_cannot_wind_up_a_stiff_spring_at_rest() {
-    let mut s = sprung_arm(true);
-    s.step();
-    assert_ne!(s.q[0], 0.0);
-    assert_eq!(s.q[1], 0.0);
+fn a_spring_does_not_keep_bodies_inside_each_other() {
+    for k in [0.0, 1.0, 100.0] {
+        let mut m = Model::new();
+        m.dt = 0.04;
+        m.gravity = V3::ZERO;
+        let b = m.body(WORLD, v3(0.0, 0.0, 0.02));
+        m.joint(b, Joint::slide(V3::Z).stiffness(k));
+        m.joint(b, Joint::hinge(V3::Z));
+        m.geom(b, Geom::new(Shape::Sphere { r: 0.2 }, 1.0));
+        m.geom(WORLD, Geom::new(Shape::Plane, 0.0));
+        let mut s = sim(m);
+        (0..100).for_each(|_| s.step());
+        assert!(s.q[0] > 0.17, "stiffness {k}: {}", s.q[0]);
+    }
 }
+
+#[test]
+fn springs_in_balance_leave_a_spin_alone() {
+    let mut m = Model::new();
+    m.dt = 0.01;
+    m.gravity = v3(0.0, 0.0, -10.0);
+    let b = m.body(WORLD, V3::ZERO);
+    m.joint(b, Joint::slide(V3::Z).stiffness(1e4));
+    m.joint(b, Joint::hinge(V3::Z));
+    m.geom(b, Geom::new(Shape::Sphere { r: 0.02 }, 1.0));
+    let mut s = sim(m);
+    s.q[0] = -0.002;
+    s.v.copy_from_slice(&[-0.1, 4.0]);
+    (0..100).for_each(|_| s.step());
+    assert!((s.v[1] - 4.0).abs() < 1e-3, "{}", s.v[1]);
+}
+

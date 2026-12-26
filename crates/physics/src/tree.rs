@@ -77,10 +77,13 @@ struct Budget<T> {
     /// Energy of each tree, and the kinetic part.
     energy: Vec<T>,
     kinetic: Vec<T>,
-    /// For each coordinate the pull of its springs, less the part that looks ahead, times the time step.
+    /// For each coordinate the pull of its springs, less the part that looks ahead, and of all else, times the time step.
     pull: Vec<T>,
-    /// The trees and lanes that moved fast.
+    /// For each coordinate the force of motors and from outside.
+    outer: Vec<T>,
+    /// The trees and lanes that moved fast, and those that forces make fast unless contacts stop them.
     fast: Vec<u32>,
+    soon: Vec<u32>,
 }
 
 /// Where a free body is at the end of a time step if nothing touches it: its center of mass, rotation, and the
@@ -583,7 +586,7 @@ impl<T: Real> Tree<T> {
                 hurried |= square.above(T::of(model.hurry));
             }
             if model.shaky.iter().any(|s| s.pull > 0.0) {
-                self.start_budget(model);
+                self.start_budget(model, &dv);
             }
             if fast != 0 {
                 self.coast(model, &mut dv, fast, hurried);
@@ -593,7 +596,8 @@ impl<T: Real> Tree<T> {
             *v += *d;
         }
         if self.budgeting {
-            self.budget.as_mut().unwrap().free.clone_from(&self.v);
+            let b = self.budget.as_mut().unwrap();
+            b.free.clone_from(&self.v);
         }
         self.bias = dv;
         self.fly(model);
@@ -745,7 +749,7 @@ impl<T: Real> Tree<T> {
         self.bias = first;
     }
 
-    /// Twice the potential energy of each tree, added to `e`, and what `Budget::pull` holds.
+    /// Twice the potential energy of each tree, added to `e`, and the pull of its springs.
     fn potential(&self, model: &Model, e: &mut [T], pull: &mut Vec<T>) {
         pull.clear();
         pull.resize(model.nv, T::of(0.0));
@@ -772,31 +776,69 @@ impl<T: Real> Tree<T> {
                 }
             }
         }
+    }
+
+    /// The part of the pull of springs that does not look ahead, times the time step.
+    fn slack(&self, model: &Model, pull: &mut [T]) {
         for s in &model.shaky {
             let p = &mut pull[model.joints[s.joint].vadr];
             *p = *p * T::of(model.dt) * (T::of(1.0) - self.looks[s.joint]);
         }
     }
 
+    /// The forces on each coordinate from outside and of motors without a spring, without gravity if `alone`.
+    fn outer(&self, model: &Model, alone: bool) -> Vec<T> {
+        let mut out = self.qfrc.clone();
+        for (b, &(f, torque)) in self.xfrc.iter().enumerate().skip(1) {
+            let com = self.pose[b].apply(model.bodies[b].com.all());
+            let f = if alone { f } else { f + model.gravity.all() * T::of(model.bodies[b].mass) };
+            let torque = torque + com.cross(f);
+            let mut at = model.body_last_dof[b];
+            while let Some(d) = at {
+                out[d] += self.s[d].a.dot(torque) + self.s[d].l.dot(f);
+                at = model.dof_parent[d];
+            }
+        }
+        for (a, &ctrl) in model.actuators.iter().zip(&self.ctrl) {
+            if let Drive::Force { gear } = a.drive {
+                out[model.joints[a.joint].vadr] += (T::of(gear) * ctrl).clamp(T::of(-a.max_force), T::of(a.max_force));
+            }
+        }
+        out
+    }
+
     /// Remember the energy at the start of the step. Expects `self.v` as it was then.
     #[inline(never)]
-    fn start_budget(&mut self, model: &Model) {
+    fn start_budget(&mut self, model: &Model, dv: &[T]) {
         let mut b = self.budget.take().unwrap_or_default();
-        b.q.clone_from(&self.q);
         b.fast.clear();
         b.fast.resize(model.trees, 0);
-        for &d in &model.turning {
-            b.fast[model.tree_of(d)] |= (self.v[d] * self.v[d]).above(T::of(model.slow));
-        }
+        b.soon.clear();
+        b.soon.resize(model.trees, 0);
         for s in model.shaky.iter().filter(|s| s.pull > 0.0) {
-            let v = self.v[model.joints[s.joint].vadr];
-            b.fast[s.tree] |= (v * v).above(T::of(model.slow));
+            let sprung = model.joints[s.joint].vadr;
+            for d in model.turning.iter().copied().filter(|&d| model.tree_of(d) == s.tree).chain([sprung]) {
+                let (v, w) = (self.v[d], self.v[d] + dv[d]);
+                b.fast[s.tree] |= (v * v).above(T::of(model.slow));
+                b.soon[s.tree] |= (w * w).above(T::of(model.slow));
+            }
         }
+        if b.fast.iter().chain(&b.soon).all(|&m| m == 0) {
+            self.budget = Some(b);
+            return;
+        }
+        b.q.clone_from(&self.q);
         b.kinetic.clear();
         b.kinetic.resize(model.trees, T::of(0.0));
         self.energy_of_trees(model, &mut b.kinetic);
         b.energy.clone_from(&b.kinetic);
         self.potential(model, &mut b.energy, &mut b.pull);
+        self.slack(model, &mut b.pull);
+        b.outer = self.outer(model, true);
+        // Gravity and forces from outside pull as springs do.
+        for (p, f) in b.pull.iter_mut().zip(&self.outer(model, false)) {
+            *p -= T::of(model.dt) * *f;
+        }
         // Steps like these do not keep the energy but that less half the work of a step: with the energy itself every swing
         // would lose some.
         for (d, p) in b.pull.iter().enumerate() {
@@ -809,7 +851,7 @@ impl<T: Real> Tree<T> {
     /// Chains with stiff springs gain no energy but by the work of forces and impulses. `hold` finds springs that are
     /// stable in the pose at the start of the step. What `coast` adds to the way of a fast chain, and what moves bodies out of
     /// each other, can wind them up without any work. `work` tells twice that of the impulses on a tree.
-    /// Only trees that were fast before the step are looked at, and those that something else than their velocities moved.
+    /// Only trees that were fast, or that forces made fast, are looked at: others may be moved out of what they overlap, against a spring.
     /// Expects `forward` of the state at the end of the step, and tells whether it changed that.
     #[inline(never)]
     pub(crate) fn limit(&mut self, model: &Model, work: impl Fn(usize) -> T) -> bool {
@@ -817,13 +859,8 @@ impl<T: Real> Tree<T> {
         self.budgeting = false;
         let mut active = b.fast.clone();
         for s in model.shaky.iter().filter(|s| s.pull > 0.0) {
-            let j = &model.joints[s.joint];
-            let more = self.q[j.qadr] - b.q[j.qadr] - T::of(model.dt) * self.v[j.vadr];
-            active[s.tree] |= (more * more).above(T::of(SLOW * SLOW));
-        }
-        for t in 0..model.trees {
-            if !model.shaky.iter().any(|s| s.tree == t && s.pull > 0.0) {
-                active[t] = 0;
+            for d in model.turning.iter().copied().filter(|&d| model.tree_of(d) == s.tree).chain([model.joints[s.joint].vadr]) {
+                active[s.tree] |= b.soon[s.tree] & (self.v[d] * self.v[d]).above(T::of(model.slow));
             }
         }
         if active.iter().all(|&m| m == 0) {
@@ -834,30 +871,25 @@ impl<T: Real> Tree<T> {
             b.energy[t] += work(t);
             b.kinetic[t] += work(t);
         }
-        let dt = T::of(2.0 * model.dt);
+        let dt = T::of(model.dt);
         for (d, p) in b.pull.iter().enumerate() {
-            b.energy[model.tree_of(d)] += *p * (self.v[d] - b.free[d]) + dt * self.qfrc[d] * self.v[d];
-        }
-        for (body, &(f, torque)) in self.xfrc.iter().enumerate().skip(1) {
-            if let Some(d) = model.body_last_dof[body] {
-                let v = self.body_v[body];
-                let com = self.pose[body].apply(model.bodies[body].com.all());
-                b.energy[model.tree_of(d)] += dt * (f.dot(v.velocity_at(com)) + torque.dot(v.a));
-            }
-        }
-        for (a, &ctrl) in model.actuators.iter().zip(&self.ctrl) {
-            if let Drive::Force { gear } = a.drive {
-                let j = &model.joints[a.joint];
-                let force = (T::of(gear) * ctrl).clamp(T::of(-a.max_force), T::of(a.max_force));
-                b.energy[model.tree_of(j.vadr)] += dt * self.v[j.vadr] * force;
-            }
+            b.energy[model.tree_of(d)] += *p * (self.v[d] - b.free[d]) + T::of(2.0) * dt * b.outer[d] * self.v[d];
         }
         let measure = |tree: &Tree<T>| {
             let zero = vec![T::of(0.0); model.trees];
             let (mut kinetic, mut potential, mut cross, mut pull) = (zero.clone(), zero.clone(), zero, vec![]);
             tree.energy_of_trees(model, &mut kinetic);
             tree.potential(model, &mut potential, &mut pull);
-            pull.iter().enumerate().for_each(|(d, p)| cross[model.tree_of(d)] += *p * tree.v[d]);
+            tree.slack(model, &mut pull);
+            for (d, f) in b.outer.iter().enumerate() {
+                cross[model.tree_of(d)] += (pull[d] - dt * *f) * tree.v[d];
+            }
+            for (body, inertia) in tree.inertia.iter().enumerate().skip(1) {
+                if let Some(d) = model.body_last_dof[body] {
+                    let v = tree.body_v[body];
+                    cross[model.tree_of(d)] -= dt * model.gravity.all().dot(v.l * inertia.m + v.a.cross(inertia.mc));
+                }
+            }
             (kinetic, potential, cross)
         };
         let (mut kinetic, mut potential, mut cross) = measure(self);
@@ -1071,7 +1103,7 @@ impl<T: Real> Tree<T> {
             }
         }
         let base = out.to_vec();
-        for pass in 0..2 {
+        for pass in 0..3 {
             self.mass.clone_from(&whole);
             out.copy_from_slice(&base);
             held.clear();
@@ -1089,18 +1121,23 @@ impl<T: Real> Tree<T> {
             (0..model.nv).for_each(|d| self.mass[model.row_at[d + 1] - 1] += held[d]);
             self.factor(model);
             self.solve(model, out);
-            let over = |&(i, slows, ..): &(usize, T, u32, T)| {
+            let over = |&(i, slows, full, _): &(usize, T, u32, T)| {
                 let a = &model.actuators[i];
                 let d = model.joints[a.joint].vadr;
                 let end = force(self, a, self.ctrl[i]).1 - slows * (self.v[d] + out[d]);
-                (0..T::N).filter(|&k| end.lane(k).abs() > a.max_force).fold(0u32, |m, k| m | 1 << k)
+                (0..T::N).filter(|&k| full >> k & 1 == 0 && end.lane(k).abs() > a.max_force * (1.0 + 1e-6)).fold(0u32, |m, k| m | 1 << k)
             };
-            if pass == 1 {
+            if pass == 2 {
                 break;
             }
             let over = motors.iter().map(over).fold(0, |m, x| m | x);
             if over == 0 {
                 break;
+            }
+            if pass == 1 {
+                // The search did not end in time. What it found for all motors is within their limits.
+                motors.iter_mut().for_each(|m| m.2 |= over);
+                continue;
             }
             // Some would need more than they have. Which ones is a convex problem: one motor after the other gives what it needs
             // against all others, within its limit. Those that end at it do so for the step.
@@ -1129,7 +1166,7 @@ impl<T: Real> Tree<T> {
                 let mut full = vec![false; n];
                 let mut same = 0;
                 for _ in 0..LIMITED {
-                    let mut differs = false;
+                    let (mut differs, mut change_of, mut most_of) = (false, 0.0f64, 0.0f64);
                     for (a, m) in motors.iter().enumerate() {
                         let (slows, most) = (m.1.lane(k), model.actuators[m.0].max_force);
                         let need = (own[a].lane(k) - slows * (v[a] - pull[a * n + a].lane(k) * f[a])) / (1.0 + slows * pull[a * n + a].lane(k));
@@ -1138,18 +1175,17 @@ impl<T: Real> Tree<T> {
                         full[a] = need.abs() > most;
                         let change = new - f[a];
                         f[a] = new;
+                        (change_of, most_of) = (change_of.max(change.abs()), most_of.max(new.abs()));
                         (0..n).for_each(|b| v[b] += pull[a * n + b].lane(k) * change);
                     }
                     same = if differs { 0 } else { same + 1 };
-                    if same == 8 {
+                    if same >= 8 && change_of <= 1e-4 * most_of {
                         break;
                     }
                 }
                 for (a, m) in motors.iter_mut().enumerate() {
-                    if full[a] {
-                        m.2 |= 1 << k;
-                        m.3.set_lane(k, f[a]);
-                    }
+                    m.2 |= (full[a] as u32) << k;
+                    m.3.set_lane(k, f[a]);
                 }
             }
         }

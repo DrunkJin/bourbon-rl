@@ -98,7 +98,7 @@ fn main_coast(@builtin(global_invocation_id) id: vec3u) {
             coast();
             dynamics(true);
         }
-        if WATCHED { unhit(); }
+        if WATCHED { let any_fast = look_out(); unhit(); }
         advance(coasting);
         if struck > 0.0 { ease(); }
         if WATCHED { limit(); }
