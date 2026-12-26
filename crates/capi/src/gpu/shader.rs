@@ -1465,7 +1465,7 @@ impl Writer<'_> {
             for t in trees {
                 let all = || m.shaky.iter().filter(|k| k.tree == t && k.pull > 0.0);
                 let sum: Vec<String> = all().map(|k| format!("{} * give{}", f(k.pull), k.joint)).collect();
-                writeln!(s, "    let need{t} = clamp(2.0 * ({} - {}), 0.0, 1.0);", sum.join(" + "), f(Shaky::MOST)).unwrap();
+                writeln!(s, "    let need{t} = clamp(2.0 * ({} - {}), 0.0, 1.0);", sum.join(" + "), f(all().next().unwrap().most)).unwrap();
                 all().for_each(|k| writeln!(s, "    look{0} = need{t} * max(1.0 - {1} / ({2} * give{0}), 0.0);", k.joint, f(k.share), f(k.pull)).unwrap());
             }
             s.push_str("    }\n");

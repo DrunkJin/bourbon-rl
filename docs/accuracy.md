@@ -196,14 +196,15 @@ friction, gravity, or contacts (median, 1 at the start):
   `World(integrator="rk4")` on the CPU: there the median stays within 4% in the same tests, at about a tenth of the speed.
 - **Springs in joints** (`stiffness`) used to act with their force at the end of the step. That is stable however stiff they are, but
   damps the motion: a mass that swings at 25 rad/s without damping kept 0.7% of its swing after 5 s with 4 ms. Now a spring acts with its
-  force at the start of the step, which damps nothing, and the mass keeps all of its swing up to about 1.7 / `dt` rad/s. Stiffer springs, and servos,
+  force at the start of the step, which damps nothing, and the mass keeps all of its swing up to about 1.7 / `dt` rad/s, and in arms, whose inertia changes with the pose, up to about 1 / `dt`. Stiffer springs, and servos,
   look ahead as far as the inertia in the present pose asks for. They come to rest instead of shaking without end, and fade.
 - **Fast chains on stiff springs** could gain energy without end where poses change much within a step: an undamped chain of three
   links with 3000 N m/rad, thrown at 20 rad/s, overflowed with 4 ms, and often with 2 ms. Now each chain gets no more energy than it had, plus
   the work of forces and contacts. Of 128 such throws at 5, 20, and 60 rad/s, none had more than 2.2 times its energy after 4 s, with steps
-  from 0.5 to 4 ms. The median at 20 rad/s is 0.97 with 2 ms and 1.06 with 1 ms, but 0.07 with 4 ms: steps too coarse for the springs lose
-  energy. A chain hit from outside takes up what it should with fine enough steps (0.670 of the energy of the ball with 1 ms, 0.673 with
-  0.1 ms), and too little with 4 ms (0.31). Chains on moving bases are not looked after.
+  from 0.5 to 4 ms, and none more than 1.3 times after 64 s with 3 and 4 ms. The median at 20 rad/s after 4 s is 0.80 with 4 ms, 0.97 with
+  2 ms, and 1.06 with 1 ms. With 4 ms it is down to 0.4 after 64 s: steps coarse for the springs lose energy. What exceeds the budget is
+  taken from the motion of the springs alone, so that hits keep their momentum and joints without springs their spin. A chain hit from outside takes up what it should with fine enough steps (0.670 of the energy of the ball with 1 ms, 0.673 with
+  0.1 ms), and too little with 4 ms (0.29). Chains on moving bases are not looked after.
 - **Several servos at their limit at once** are solved together, so that arms do not shake. None of them gives more than
   its `force`, but for rounding (one part in a million, one in 100,000 on the graphics chip).
 - **Damping of servos** (`servo(damping=...)`, `kv` in MJCF) is part of the force that `force` limits. A joint with the numbers of a Panda arm

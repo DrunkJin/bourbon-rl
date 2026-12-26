@@ -469,3 +469,39 @@ fn hits_of_sprung_chains_in_flight_keep_the_momentum() {
         assert!((p - 11.0).abs() < 1e-9, "{p}");
     }
 }
+
+/// Three links with steps that are coarse for their springs, thrown at different speeds. An implicit pull that comes and goes
+/// with the speed drove some up to 32 times their energy.
+#[test]
+fn coarse_steps_do_not_drive_sprung_chains() {
+    let mut fade = vec![];
+    for k in 0..48 {
+        let mut m = Model::new();
+        m.dt = 0.004;
+        m.gravity = V3::ZERO;
+        let mut up = WORLD;
+        for i in 0..3 {
+            up = m.body(up, v3(0.0, 0.0, if i == 0 { 0.0 } else { -0.4 }));
+            m.joint(up, Joint::hinge([V3::Y, V3::X, V3::Y][i]).stiffness(3000.0));
+            let mut g = Geom::new(Shape::Capsule { r: 0.01, half: 0.2 }, 1.0).at(v3(0.0, 0.0, -0.2));
+            g.collide = false;
+            m.geom(up, g);
+        }
+        let mut s = sim(m);
+        let speed = [3.0, 5.0, 8.0, 20.0][k % 4];
+        for d in 0..3 {
+            s.v[d] = speed * (1.7 * (3 * k + d) as f64 + 0.3).sin();
+        }
+        s.forward();
+        let energy = |s: &Sim| s.energy() + 0.5 * 3000.0 * s.q.iter().map(|q| q * q).sum::<f64>();
+        let first = energy(&s);
+        for _ in 0..1000 {
+            s.step();
+        }
+        let mean = (0..100).map(|_| { s.step(); energy(&s) }).sum::<f64>() / 100.0 / first;
+        assert!(mean < 1.1, "start {k}: {mean} times the energy");
+        fade.push(mean);
+    }
+    fade.sort_by(f64::total_cmp);
+    assert!(fade[24] > 0.5, "{fade:?}");
+}

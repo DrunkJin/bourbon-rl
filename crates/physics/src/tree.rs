@@ -1226,6 +1226,10 @@ impl<T: Real> Tree<T> {
     /// of 3 that each may have look the part a = 1 - h / z of the step ahead. Then (1 - 2 a) z is at most h, so that the
     /// sum over all (of the positive ones) is below 4 again. Between 3 and 3.5 that fades in, so that rounding changes little.
     ///
+    /// Near that limit a swing has up to 14 times the energy in one state that it has in another of the same swing. Where
+    /// the inertia changes with the pose, it goes from one swing to another, and the budget of `limit` holds little. There
+    /// joints look ahead from a third of it on, whatever their speed: what turns on and off with a swing drives it.
+    ///
     /// Motors that act through this never give more than their largest force: all are solved together, and then again with
     /// those at their limit that would have needed more. Contacts come later and are not in that.
     ///
@@ -1386,7 +1390,7 @@ impl<T: Real> Tree<T> {
         for (g, s) in gives.iter().zip(&model.shaky) {
             let sum = &sums[s.tree];
             looks[s.joint] = T::from_lanes(|i| {
-                let need = (2.0 * (sum[i] - Shaky::MOST)).clamp(0.0, 1.0);
+                let need = (2.0 * (sum[i] - s.most)).clamp(0.0, 1.0);
                 if s.pull > 0.0 && need > 0.0 { need * (1.0 - s.share / (s.pull * g.lane(i))).max(0.0) } else { 0.0 }
             });
         }

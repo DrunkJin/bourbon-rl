@@ -257,13 +257,16 @@ pub struct Shaky {
     /// Stiffness times the time step squared. 0 if it is never too stiff.
     pub pull: f64,
     pub tree: usize,
-    /// What it may have of `MOST` once that is used up: the same for all in its tree.
+    /// From where on its tree looks ahead: `MOST`, or `VARIED` of it if the inertia changes with the pose.
+    pub most: f64,
+    /// What it may have of `most` once that is used up: the same for all in its tree.
     pub share: f64,
 }
 
 impl Shaky {
     /// Steps are stable up to 4.
     pub const MOST: f64 = 3.0;
+    pub const VARIED: f64 = 1.0 / 3.0;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -842,7 +845,7 @@ impl Model {
             let pull = square * (j.stiffness.max(0.0) + self.actuators.iter().filter(|a| a.joint == joint).map(kp).sum::<f64>());
             let damped = self.actuators.iter().any(|a| a.joint == joint && a.damping > 0.0);
             if pull > 0.0 || damped {
-                all.push(Shaky { joint, pull, tree: self.dof_tree[j.vadr] as usize, share: 0.0 });
+                all.push(Shaky { joint, pull, tree: self.dof_tree[j.vadr] as usize, most: 0.0, share: 0.0 });
             }
         }
         // Armature and damping alone may be enough in every pose: the mass matrix less those is never negative.
@@ -857,10 +860,18 @@ impl Model {
         }
         // Whether a damped motor reaches its limit depends on what it moves, too.
         let damped = |s: &Shaky| self.actuators.iter().any(|a| a.joint == s.joint && a.damping > 0.0);
-        all.retain(|s| most[s.tree] > Shaky::MOST || damped(s));
+        let mut from = vec![Shaky::MOST; self.trees];
+        for b in 1..self.bodies.len() {
+            let chain = self.chain(b);
+            if chain.len() > 1 && !self.spinning[b] && chain.iter().any(|&d| self.turns(d as usize)) {
+                from[self.dof_tree[chain[0] as usize] as usize] = Shaky::VARIED * Shaky::MOST;
+            }
+        }
+        all.retain(|s| most[s.tree] > from[s.tree] || damped(s));
         for s in &mut all {
-            s.share = Shaky::MOST / count[s.tree].max(1) as f64;
-            if most[s.tree] <= Shaky::MOST {
+            s.most = from[s.tree];
+            s.share = s.most / count[s.tree].max(1) as f64;
+            if most[s.tree] <= s.most {
                 s.pull = 0.0;  // Only its motor needs a look.
             }
         }
