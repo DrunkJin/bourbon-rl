@@ -90,6 +90,7 @@ fn main_coast(@builtin(global_invocation_id) id: vec3u) {
     if struck > 0.0 { ease(); }
     for (var i = 0u; i < left; i++) {
         let before = v;
+        if WATCHED { watch(); }
         dynamics(false);
         let coasting = hasty;
         if coasting {
@@ -97,8 +98,10 @@ fn main_coast(@builtin(global_invocation_id) id: vec3u) {
             coast();
             dynamics(true);
         }
+        if WATCHED { unhit(); }
         advance(coasting);
         if struck > 0.0 { ease(); }
+        if WATCHED { limit(); }
     }
     store();
     outputs();

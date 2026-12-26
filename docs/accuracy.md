@@ -198,8 +198,14 @@ friction, gravity, or contacts (median, 1 at the start):
   damps the motion: a mass that swings at 25 rad/s without damping kept 0.7% of its swing after 5 s with 4 ms. Now a spring acts with its
   force at the start of the step, which damps nothing, and the mass keeps all of its swing up to about 1.7 / `dt` rad/s. Stiffer springs, and servos,
   look ahead as far as the inertia in the present pose asks for. They come to rest instead of shaking without end, and fade.
-- That holds for poses that change little within a step. Of 21,000 random worlds with springs up to 1e7 N m/rad, light links, and speeds up to
-  40 rad/s, speeds grew more than 50 times in 0.4%. Use a smaller `dt` for such things.
+- **Fast chains on stiff springs** could gain energy without end where poses change much within a step: an undamped chain of three
+  links with 3000 N m/rad, thrown at 20 rad/s, overflowed with 4 ms, and often with 2 ms. Now each chain gets no more energy than it had, plus
+  the work of forces and contacts. Of 128 such throws at 5, 20, and 60 rad/s, none had more than 2.2 times its energy after 4 s, with steps
+  from 0.5 to 4 ms. The median at 20 rad/s is 0.99 with 2 ms and 1.07 with 1 ms, but 0.07 with 4 ms: steps too coarse for the springs lose
+  energy. A chain hit from outside takes up what it should with fine enough steps (0.670 of the energy of the ball with 1 ms, 0.673 with
+  0.1 ms), and too little with 4 ms (0.31). Chains on moving bases are not looked after.
+- **Several servos at their limit at once** are solved together, so that arms do not shake. In hard cases, one step in 500 let a servo
+  give over 1% more than its `force`.
 - **Damping of servos** (`servo(damping=...)`, `kv` in MJCF) is part of the force that `force` limits. A joint with the numbers of a Panda arm
   follows MuJoCo to within 0.5% with 4 ms.
 - Worlds with moving bases, and `rk4`, do without this.

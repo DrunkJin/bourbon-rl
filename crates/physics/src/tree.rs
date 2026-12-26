@@ -79,7 +79,7 @@ struct Budget<T> {
     kinetic: Vec<T>,
     /// For each coordinate the pull of its springs, less the part that looks ahead, times the time step.
     pull: Vec<T>,
-    /// The trees and lanes that move fast.
+    /// The trees and lanes that moved fast.
     fast: Vec<u32>,
 }
 
@@ -788,6 +788,10 @@ impl<T: Real> Tree<T> {
         for &d in &model.turning {
             b.fast[model.tree_of(d)] |= (self.v[d] * self.v[d]).above(T::of(model.slow));
         }
+        for s in model.shaky.iter().filter(|s| s.pull > 0.0) {
+            let v = self.v[model.joints[s.joint].vadr];
+            b.fast[s.tree] |= (v * v).above(T::of(model.slow));
+        }
         b.kinetic.clear();
         b.kinetic.resize(model.trees, T::of(0.0));
         self.energy_of_trees(model, &mut b.kinetic);
@@ -805,6 +809,7 @@ impl<T: Real> Tree<T> {
     /// Chains with stiff springs gain no energy but by the work of forces and impulses. `hold` finds springs that are
     /// stable in the pose at the start of the step. What `coast` adds to the way of a fast chain, and what moves bodies out of
     /// each other, can wind them up without any work. `work` tells twice that of the impulses on a tree.
+    /// Only trees that were fast before the step are looked at, and those that something else than their velocities moved.
     /// Expects `forward` of the state at the end of the step, and tells whether it changed that.
     #[inline(never)]
     pub(crate) fn limit(&mut self, model: &Model, work: impl Fn(usize) -> T) -> bool {
@@ -813,8 +818,8 @@ impl<T: Real> Tree<T> {
         let mut active = b.fast.clone();
         for s in model.shaky.iter().filter(|s| s.pull > 0.0) {
             let j = &model.joints[s.joint];
-            let (x, v) = (self.q[j.qadr] - b.q[j.qadr], self.v[j.vadr]);
-            active[s.tree] |= (x * x).above(T::of(SLOW * SLOW)) | (v * v).above(T::of(model.slow));
+            let more = self.q[j.qadr] - b.q[j.qadr] - T::of(model.dt) * self.v[j.vadr];
+            active[s.tree] |= (more * more).above(T::of(SLOW * SLOW));
         }
         for t in 0..model.trees {
             if !model.shaky.iter().any(|s| s.tree == t && s.pull > 0.0) {

@@ -867,3 +867,27 @@ def test_arms_at_the_limit_of_their_servos_stay_calm(device):
             s.step(np.full((1, 6), .3), substeps=10)
             top = max(top, np.abs(s.read("v")).max())
         assert top < 60 and np.abs(s.read("v")).max() < .01, (kp, force, top)
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_fast_chains_on_springs_do_not_run_away(device):
+    def swing(speed, dt):
+        w = bb.World(dt=dt, gravity=(0, 0, 0), ground=False)
+        b = w
+        for i in range(3):
+            b = b.body(f"b{i}", at=(0, 0, 0) if i == 0 else (0, 0, -.4)).hinge(f"j{i}", axis="yxy"[i], stiffness=3e3)
+            b.capsule((0, 0, 0), (0, 0, -.4), radius=.05, mass=1, collide=False)
+        s = bb.Sim(w, 32, device=device)
+        v = np.random.default_rng(1).normal(0, speed, (32, 3))
+        s.write(np.ones(32, bool), np.zeros((32, 3)), v)
+        s.step(substeps=round(2 / dt))
+        late = 0
+        for _ in range(100):
+            s.step(substeps=round(.004 / dt))
+            late = np.maximum(late, np.abs(s.read("v")).max(1))
+        return late / np.abs(v).max(1)
+
+    # They had 1e20 times the speed.
+    assert swing(20, .004).max() < 10 and swing(60, .002).max() < 10
+    # Nor do they stop.
+    assert .8 < np.median(swing(20, .001)) < 1.3
