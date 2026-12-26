@@ -148,7 +148,12 @@ class GymEnv(Env):
         last, reward = np.empty((n, self.obs_dim), np.float32), np.empty(n, np.float32)
         term, trunc, new = np.empty(n, bool), np.empty(n, bool), {}
         for i, e in enumerate(self.envs):
-            o, r, term[i], trunc[i], _ = e.step(a[i])
+            result = e.step(a[i])
+            if not isinstance(result, tuple) or len(result) != 5:
+                got = f"{len(result)} values" if isinstance(result, tuple) else type(result).__name__
+                raise ValueError(f"{self.name}: step() must return (obs, reward, terminated, truncated, info), got {got}. Environments for "
+                                 "the old gym package return 4: give `done` as terminated, and True for truncated where only time ran out")
+            o, r, term[i], trunc[i], _ = result
             if np.size(r) != 1:
                 raise ValueError(f"{self.name}: step() must return one number as the reward, got shape {np.shape(r)}")
             reward[i] = np.ravel(r)[0]

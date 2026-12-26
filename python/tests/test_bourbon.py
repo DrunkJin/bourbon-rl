@@ -489,6 +489,11 @@ def test_likely_mistakes_are_named():
         def terminated(self, s):
             return np.zeros(len(s.q), int)
 
+    for x, stuck in ((.16, False), (.14, True), (0, True)):
+        w = cart()
+        w.fixed.box((.1, 1, 1), at=(5, 0, .5))
+        w.body("ball", at=(5 + x, 0, .1), free=True).sphere(.1, mass=1)
+        assert stuck == any("'ball' overlaps" in text for _, text in bb.check(bb.task(w)(Turn), verbose=False)), x
     found = " ".join(text for _, text in bb.check(bb.task(cart(limits=(-90, 90)))(Turn), verbose=False))
     assert "np.radians" in found and "@bb.task(world, seconds=3)" in found
     with pytest.raises(TypeError, match="give the class itself, Turn"):
@@ -519,6 +524,10 @@ def test_a_zero_is_no_missing_value(tmp_path):
     for name in ("horizon", "minibatches", "epochs", "clip", "learning_rate", "target_kl"):
         with pytest.raises(ValueError, match=f"{name} must be more than 0"):
             bb.Learner(3, 1, **{name: 0})
+    for name, value in (("learning_rate", "1e-3"), ("learning_rate", None), ("epochs", 2.5), ("epochs", "3")):
+        with pytest.raises(TypeError, match=f"{name} must be a .*number, not"):
+            bb.Learner(3, 1, **{name: value})
+    bb.Learner(3, 1, learning_rate=np.float32(1e-3), epochs=np.int64(2))
     with pytest.raises(ValueError, match="built in are cartpole"):
         bb.train("cartpol", 1)
     with pytest.raises(ValueError, match="nan or inf"):

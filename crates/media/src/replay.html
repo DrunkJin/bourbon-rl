@@ -100,7 +100,7 @@ const V=view(eye,t,w/h),S=sun(t,Math.min(Math.max(1.6*cam.dist,2),10)),list=[];
 for(const g of D.geoms){const o=at+6+7*g.b,P=[...poses.subarray(o,o+3)],Q=[...poses.subarray(o+3,o+7)],p=rot(Q,g.p).map((x,i)=>x+P[i]),q=mul(Q,g.q);
 if(g.k=='capsule'){list.push([tube,p,q,g.s,g.c]);for(const s of[-1,1])list.push([ball,rot(q,[0,0,s*g.s[2]]).map((x,i)=>x+p[i]),q,[g.s[0],g.s[0],g.s[0]],g.c]);}
 else list.push([g.m||(g.k=='box'?cube:ball),p,q,g.s,g.c]);}
-if(goal[2]>-100)list.push([ball,goal,I,[.03,.03,.03],[.2,.9,.35]]);
+if(goal[2]>-100){const r=Math.max(.03,.01*Math.hypot(...goal.map((x,i)=>x-eye[i])));list.push([ball,goal,I,[r,r,r],[.2,.9,.35]]);}
 const put=(P,m,p,q,z)=>{gl.uniformMatrix4fv(P.u.M,false,model(p,q));gl.uniform3fv(P.u.z,z);gl.bindVertexArray(m.a);gl.drawElements(gl.TRIANGLES,m.n,gl.UNSIGNED_INT,0);};
 gl.enable(gl.DEPTH_TEST);gl.bindTexture(gl.TEXTURE_2D,null);gl.bindFramebuffer(gl.FRAMEBUFFER,fb);gl.viewport(0,0,2048,2048);gl.clear(gl.DEPTH_BUFFER_BIT);
 gl.useProgram(depthP.p);gl.uniformMatrix4fv(depthP.u.V,false,S);for(const[m,p,q,z]of list)put(depthP,m,p,q,z);

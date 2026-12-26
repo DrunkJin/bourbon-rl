@@ -48,7 +48,7 @@ def _run(task, seconds, n, seed, threads, say):
                 and getattr(task, name) != task._bourbon[name]:
             say("warning", f"`{name}` inside the class has no effect; write "
                            f"@bb.task(world, {name}={getattr(task, name)!r})")
-    if isinstance(task, type):
+    if isinstance(task, type) and not is_gym(task):
         for name, meant in misspelled(task):
             say("warning", f"nothing uses {task.__name__}.{name}; did you mean `{meant}`?")
     env = make(task, n, seed, threads)
@@ -231,14 +231,17 @@ def _start_pose(env, say):
                 if (x < j["lo"] - 0.02).any() or (x > j["hi"] + 0.02).any():
                     say("error", f"joint {j['name']!r} starts outside its limits "
                                  f"{(j['lo'], j['hi'])}")
-    weight = sum(s[4] for b in world.bodies for s in b.shapes) + sum(
-        b.mass_properties[0] for b in world.bodies if b.mass_properties)
+    before = sim.read("position").copy()
     sim.step(np.tile(env._home, (sim.count, 1)), 1)
-    force = np.linalg.norm(sim.read("contact"), axis=2).max()
-    # Pushing out a deep overlap at 1 m/s needs far more force than standing does.
-    if force > 20 * max(weight, 1e-3) * 9.81:
-        say("warning", "parts overlap at the start (large contact force); "
-                       "move the bodies apart")
+    # What overlaps is moved apart without any speed.
+    way = np.linalg.norm(sim.read("linear"), axis=2) * world.dt
+    shift = np.linalg.norm(sim.read("position") - before - sim.read("linear") * world.dt, axis=2) - .2 * way
+    if shift.max() > 1e-3:
+        body = world.bodies[int(np.unravel_index(shift.argmax(), shift.shape)[1])]
+        some = int((shift.max(1) > 1e-3).sum())
+        say("warning" if 2 * some > sim.count else "note",
+            f"body {body.name!r} overlaps something at the start in {some} of {sim.count} copies, and is moved out of it over the first "
+            "steps; start it in free space, or let shapes that belong inside each other pass with collide=False")
     fast = np.abs(sim.read("v")).max()
     if fast > 50:
         say("warning", f"speeds reach {fast:.3g} after one step; the start pose may be invalid")

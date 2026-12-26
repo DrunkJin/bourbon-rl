@@ -41,6 +41,13 @@ def _config(num_envs, threads, seed, settings):
     for k, v in settings.items():
         if k not in names:
             raise TypeError(f"unknown setting {k!r}; available: {', '.join(sorted(names))}, hidden")
+        whole = isinstance(getattr(c, k, None), int)
+        try:
+            v = operator.index(v) if whole else float(v) if not isinstance(v, (str, bytes)) else None
+        except (TypeError, ValueError):
+            v = None
+        if v is None:
+            raise TypeError(f"{k} must be a {'whole ' if whole else ''}number, not {settings[k]!r}")
         if v == 0:
             # The library takes 0 as "not given". Where 0 means something, the least there is does the same.
             if k not in ("gamma", "lam", "entropy"):
