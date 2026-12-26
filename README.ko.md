@@ -91,10 +91,11 @@ run = bb.train(Balance, live=True)
 - **성공률 보기**: `metrics(self, s)`가 `{"hit": ...}`를 돌려주면 학습 중과 `bb.evaluate`에 표시됩니다. `bb.evaluate(task, "random")`으로 무작위 동작과 비교하세요.
 - **성공과 실패 구분**: `succeeded(self, s)`는 성공으로, `terminated(self, s)`는 실패로 에피소드를 끝냅니다. 평가에 `success_rate`가 나옵니다.
 - **충돌 속도**: `s.impact("ship", "pad")`는 부딪히기 직전 속도(m/s)입니다.
-- **이어서 학습**: `bb.train(Balance, resume=run)` 또는 `resume="runs/Balance"`. 두 번째 학습부터는 `runs/Balance-2`처럼 새 폴더에 저장되고, 폴더는 `run.path`로 알 수 있습니다. `dir="runs/이름"`으로 정할 수도 있으며, 그 폴더에 있던 결과는 이름을 바꿔 남겨 둡니다.
+- **이어서 학습**: `bb.train(Balance, resume=run)` 또는 `resume="runs/Balance"`. 두 번째 학습부터는 `runs/Balance-2`처럼 새 폴더에 저장되고, 폴더는 `run.path`로 알 수 있습니다. `dir="runs/이름"`으로 정할 수도 있으며, 그 폴더에 있던 결과는 이름을 바꿔 남겨 둡니다. 정책은 첫 반복 뒤, 30초마다, 그리고 끝날 때 저장하며 Ctrl-C나 `kill`로 끝내도 저장합니다.
 - **시간을 정해 학습**: `bb.train(Balance, minutes=5)`. 반복 수로 정하려면 `iterations=300`.
 - **저장한 결과 불러오기**: 다른 프로그램에서도 `bb.evaluate(Balance, "runs/Balance")`처럼 폴더 이름을 줍니다. 신경망만 쓰려면 `bb.Policy("runs/Balance")(obs)`입니다.
-- **URDF 로봇**: 모터는 직접 붙입니다. `robot.efforts.items()`마다 `robot.motor(joint, force=effort)`를 부르세요.
+- **URDF 로봇**: 모터는 직접 붙입니다. `robot.efforts.items()`마다 `robot.motor(joint, force=effort)`를 부르세요. 마찰은 `load_urdf(..., friction=1.2)`이나 링크 이름별 dict로 정합니다. `robot.speeds`의 속도 한계는 적용되지 않습니다.
+- **녹화 화면**: `run.record("a.mp4", width=1280, height=720, yaw=0, pitch=.5, distance=4)`. 2D로만 움직이는 세계는 옆에서 보여 줍니다.
 - **목표를 피한다면**: 매 스텝 보상을 주면서 목표 도달 때 에피소드를 끝내면 버티는 쪽이 이득입니다. 마지막 보상을 남은 스텝의 보상보다 크게 하세요.
 - **이미 만든 Gymnasium 환경**: `run = bb.train(gym.make("CartPole-v1"))`처럼 바로 학습합니다. `bb.evaluate`, `bb.check`,
   환경의 창을 여는 `bb.show(run)`에도 그대로 넣습니다. 복사할 수 없는 환경이면 환경을 만드는 함수를 넣고, 같은 스텝에서 다시 시작하는

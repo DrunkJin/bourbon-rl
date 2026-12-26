@@ -117,9 +117,11 @@ class Learner:
         return {n: getattr(s, n) for n, _ in s._fields_}
 
     def save(self, path):
+        """Write everything that resume() needs. bourbon.Policy() reads the same file."""
         lib.rl_learner_save(self._h, encode(path))
 
     def resume(self, path):
+        """Go on from what save() wrote, with networks of the same sizes."""
         lib.rl_learner_resume(self._h, encode(path))
 
     def policy(self):

@@ -176,6 +176,7 @@ class Body:
 
     def sphere(self, radius, mass=0.0, at=(0, 0, 0), friction=0.8, color=None, collide=True,
                bounce=0.0):
+        """Ball. With `bounce` 1 it comes back as fast as it hit, with 0 it stays."""
         self._sizes("the radius", radius)
         return self._shape(SPHERE, (radius, 0, 0), at, None, mass, friction, color, collide,
                            bounce)

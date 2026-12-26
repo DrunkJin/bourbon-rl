@@ -33,9 +33,11 @@ class Env:
     roles = {}  # Role per name. With roles, step() takes and returns dicts keyed by name.
 
     def reset(self, seed=None):
+        """Restart all environments; returns the observations (num_envs, obs_dim)."""
         raise NotImplementedError
 
     def step(self, actions):
+        """One control step with actions (num_envs, act_dim); see the class for what it returns."""
         raise NotImplementedError
 
     def recorder(self, title=None):
@@ -101,6 +103,7 @@ class Recorder:
         self._h, self._push, self.frames, self._angles = handle, push, 0, (-1.0, .3)
 
     def push(self):
+        """Add a frame: how things are now."""
         self._push()
         self.frames += 1
 
@@ -131,7 +134,8 @@ FIELDS = ("q", "v", "position", "quaternion", "linear", "angular", "contact")
 
 
 class Sim:
-    """`count` independent copies of a world, without any task.
+    """`count` independent copies of a world, without any task. It takes the world as it is now: what you change
+    in it later shows in the next Sim.
 
     device="gpu" runs them on the graphics chip, in single precision. It pays off
     with several thousand copies; with fewer the processor is faster.
