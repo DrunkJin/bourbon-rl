@@ -1172,8 +1172,11 @@ def test_check_finds_newtons_and_values_kept_on_self():
 
 @pytest.mark.parametrize("device", ["cpu", "gpu"])
 def test_the_damping_of_a_servo_stays_within_its_force(device):
-    if device == "gpu" and not bb.gpu_name():
-        pytest.skip("no graphics chip")
+    if device == "gpu":
+        try:
+            bb.gpu_name()
+        except bb.Error as e:
+            pytest.skip(f"no usable GPU: {e}")
     # 87 N m turn an inertia of 2 for .1 s: that is 4.35 rad/s, whatever the damping would like. Then it settles.
     w = bb.World(dt=.002, gravity=(0, 0, 0), ground=False)
     w.body("arm").hinge("j", axis="z", armature=2).sphere(.01, mass=1e-6)
