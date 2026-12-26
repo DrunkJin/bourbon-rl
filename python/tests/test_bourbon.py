@@ -1443,3 +1443,86 @@ def test_the_command_line_takes_the_task_after_live(monkeypatch):
     for line in ("train --live cartpole", "train cartpole --live", "train --live 8080 cartpole", "train cartpole --live 0.0.0.0:1", "train cartpole"):
         assert main(line.split()) == 0
     assert seen == [("cartpole", x) for x in (True, True, "8080", "0.0.0.0:1", None)]
+
+
+def test_going_on_from_a_kept_policy_does_not_write_over_the_current_one(tmp_path):
+    options = dict(dir=tmp_path, num_envs=8, threads=1, verbose=False)
+    bb.train("cartpole", 1, seed=1, **options)
+    bb.train("cartpole", 2, seed=2, **options)
+    current = (tmp_path / "latest.policy").read_bytes()
+    bb.train("cartpole", 1, resume=tmp_path / "latest-1.policy", **options)
+    assert any(f.read_bytes() == current for f in tmp_path.glob("*.policy"))
+    assert len((tmp_path / "log.csv").read_text().splitlines()) == 2
+
+
+def test_a_run_that_nobody_else_holds_can_be_gone_on_from(tmp_path):
+    options = dict(num_envs=8, threads=1, verbose=False)
+    runs = [bb.train("cartpole", 1, dir=tmp_path, **options)]
+    bb.train("cartpole", 2, dir=tmp_path, **options)
+    result = bb.train("cartpole", 1, dir=tmp_path / "next", resume=runs.pop(), **options)
+    assert result.history[-1]["iteration"] == 2
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGINT"])
+def test_all_roles_are_saved_after_the_same_iteration(tmp_path, monkeypatch, name):
+    import importlib
+    train = importlib.import_module("bourbon.train")
+    if name == "SIGTERM" and signal.getsignal(signal.SIGTERM) != signal.SIG_DFL:
+        pytest.skip("this process has a handler of its own")
+
+    class Two(bb.Env):
+        roles = {r: bb.Role(8, 1, 1) for r in "ab"}
+
+        def reset(self):
+            return {r: np.zeros((8, 1)) for r in self.roles}
+
+        def step(self, actions):
+            x = {r: np.zeros(8) for r in self.roles}
+            return self.reset(), x, x, x, {"final_obs": self.reset()}
+
+    update, killed = train.Learner.update, []
+
+    def interrupted(learner, obs):
+        s = update(learner, obs)
+        signal.raise_signal(getattr(signal, name))
+        return s
+
+    monkeypatch.setattr(train.Learner, "update", interrupted)
+    monkeypatch.setattr(train.os, "kill", lambda *a: killed.append(a))
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)  # A shell that starts this in the background ignores it.
+    try:
+        bb.train(Two(), 3, dir=tmp_path, horizon=8, threads=1, verbose=False)
+    finally:
+        signal.signal(signal.SIGINT, before)
+    monkeypatch.setattr(train.Learner, "update", update)
+    r = bb.train(Two(), 1, dir=tmp_path, resume=tmp_path, horizon=8, threads=1, verbose=False)
+    assert r.history[-1]["iteration"] == 2 and bool(killed) == (name == "SIGTERM")
+    # Both files are of the same iteration, not only the first.
+    ends = []
+    for role in "ab":
+        l = train.Learner(1, 1, 8, 1, 1, horizon=8)
+        l.resume(tmp_path / f"{role}.policy")
+        for _ in range(8):
+            l.act(np.zeros((8, 1)))
+            l.record(np.zeros(8), np.zeros(8), np.zeros(8), np.zeros((8, 1)))
+        ends.append(update(l, np.zeros((8, 1)))["iteration"])
+    assert ends == [3, 3]
+
+
+def test_the_c_interface_checks_before_it_changes_a_model():
+    import ctypes as C
+    from bourbon._lib import lib
+    p, i = C.c_void_p(), C.c_size_t()
+    lib.rl_model_create(C.byref(p))
+    with pytest.raises(bb.Error, match="id is NULL"):
+        lib.rl_model_body(p, 0, None, None, None)
+    lib.rl_model_body(p, 0, None, None, C.byref(i))
+    assert i.value == 1
+    lib.rl_model_free(p)
+    for scale in (1., 1e-7, 1e-200, 1e200):
+        q, v = np.array([0., 0., 0., scale]), np.array([1., 0., 0.])
+        lib.rl_rotate(q.ctypes.data, 4, v.ctypes.data, 3, 0)
+        assert np.allclose(v, [-1, 0, 0])
+    for cell, x in ((1, np.nan), (np.inf, 0)):
+        with pytest.raises((bb.Error, ValueError)):
+            bb.Sim(bb.World().terrain([[1, 1], [1, 1]], cell, (x, 0)))

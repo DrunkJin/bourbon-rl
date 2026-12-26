@@ -99,7 +99,8 @@ pub fn train(
     let dir = o.dir.clone().unwrap_or_else(|| fresh_dir(task));
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let same = |a: &Path| a.canonicalize().ok() == dir.canonicalize().ok();
-    if !o.resume.as_ref().is_some_and(|p| same(p) || p.parent().is_some_and(|p| same(if p == Path::new("") { Path::new(".") } else { p }))) {
+    let own = dir.join("latest.policy").canonicalize().ok();
+    if !o.resume.as_ref().is_some_and(|p| same(p) || own.is_some() && p.canonicalize().ok() == own) {
         // An earlier run in this folder stays, under other names.
         for (name, end) in [("latest", "policy"), ("log", "csv")] {
             let file = dir.join(format!("{name}.{end}"));

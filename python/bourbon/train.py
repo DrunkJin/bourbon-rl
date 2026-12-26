@@ -1,4 +1,5 @@
 """Training, playing, recording, and checking tasks."""
+import contextlib
 import ctypes as C
 import csv
 import operator
@@ -282,6 +283,23 @@ class _Ending:
             if not self.saving:
                 self._act()
 
+    @contextlib.contextmanager
+    def later(self):
+        """Within it, SIGTERM and Ctrl-C wait: all roles learn from an iteration, or none."""
+        here = threading.current_thread() is threading.main_thread() and signal.getsignal(signal.SIGINT) == signal.default_int_handler
+        before, noted = self._hit, []
+        self.saving = True
+        if here:
+            signal.signal(signal.SIGINT, lambda *_: noted.append(1))
+        try:
+            yield
+        finally:
+            self.saving = False
+            if here:
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+        if noted or self._hit != before:
+            self._act()
+
     def __enter__(self):
         # A handler of the program itself stays in charge.
         self._mine = threading.current_thread() is threading.main_thread() and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
@@ -420,6 +438,7 @@ def train(task, iterations=None, num_envs=None, preset="normal", dir=None, resum
         page = f"http://127.0.0.1:{live}"
     elif live is False:
         live = None
+    source = resume  # A run may hold the files: it has to stay until they are read.
     if resume is not None:
         resume = Path(resume._resume() if isinstance(resume, Run) else resume)
     if _lib.check_device(device) == "gpu" and isinstance(task, str):
@@ -575,7 +594,8 @@ def _train_env(task, iterations, num_envs, dir, resume, live, record, record_eve
                         done = _finished(env, term, trunc)
                         for name, x in info["metrics"].items():
                             ended.setdefault(name, []).extend(x[done])
-                s = _merge({role: l.update(split(env, obs)[role]) for role, l in learners.items()})
+                with ending.later():
+                    s = _merge({role: l.update(split(env, obs)[role]) for role, l in learners.items()})
                 s.update({k: float(np.mean(x)) if x else float("nan") for k, x in ended.items()})
                 (last, say), i = pace.step(), int(s["iteration"])
                 if zero_sum:

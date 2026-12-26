@@ -116,9 +116,14 @@ unsafe fn quat(p: *const f64) -> Result<Quat, String> {
     if p.is_null() {
         return Ok(Quat::IDENTITY);
     }
-    let q = Quat { w: *p, v: v3(*p.add(1), *p.add(2), *p.add(3)) };
-    let n = q.w * q.w + q.v.dot(q.v);
-    if n.is_finite() && n > 1e-12 { Ok(q.normalized()) } else { Err("the quaternion is zero".into()) }
+    let x = [*p, *p.add(1), *p.add(2), *p.add(3)];
+    finite("each value of a quaternion", &x)?;
+    // Squares of very large or small values would leave the range of numbers.
+    let most = x.iter().fold(0.0, |m: f64, x| m.max(x.abs()));
+    if most == 0.0 {
+        return Err("the quaternion is zero".into());
+    }
+    Ok(Quat { w: x[0] / most, v: v3(x[1] / most, x[2] / most, x[3] / most) }.normalized())
 }
 
 #[no_mangle]
@@ -319,11 +324,11 @@ pub unsafe extern "C" fn rl_model_body(
     id: *mut usize,
 ) -> c_int {
     guard(|| {
-        let m = handle_mut(model)?;
+        let (m, id) = (handle_mut(model)?, number(id)?);
         let q = quat(quaternion)?;
         let b = m.body(parent, vec3(position, V3::ZERO)?);
         m.bodies[b].local.q = q;
-        *number(id)? = b;
+        *id = b;
         Ok(())
     })
 }
@@ -393,7 +398,8 @@ pub unsafe extern "C" fn rl_model_joint(
         if lower < upper {
             j = j.limit(lower, upper);
         }
-        *number(id)? = handle_mut(model)?.joint(body, j);
+        let id = number(id)?; // Before anything is made.
+        *id = handle_mut(model)?.joint(body, j);
         Ok(())
     })
 }
@@ -483,7 +489,8 @@ pub unsafe extern "C" fn rl_model_geom(
             g = g.color([*color, *color.add(1), *color.add(2)]);
         }
         g.collide = collide != 0;
-        *number(id)? = handle_mut(model)?.geom(body, g);
+        let id = number(id)?;
+        *id = handle_mut(model)?.geom(body, g);
         Ok(())
     })
 }
@@ -525,7 +532,8 @@ pub unsafe extern "C" fn rl_model_hull(
             g = g.color([*color, *color.add(1), *color.add(2)]);
         }
         g.collide = collide != 0;
-        *number(id)? = handle_mut(model)?.geom(body, g);
+        let id = number(id)?;
+        *id = handle_mut(model)?.geom(body, g);
         Ok(())
     })
 }
@@ -548,6 +556,7 @@ pub unsafe extern "C" fn rl_model_terrain(
         if h.iter().any(|h| !h.is_finite()) {
             return Err("terrain heights must be finite".into());
         }
+        finite("the cell size and the place of the terrain each", &[cell, x, y])?;
         handle_mut(model)?.add_terrain(Arc::new(Terrain::new(nx, ny, cell, (x, y), h)));
         Ok(())
     })
@@ -573,7 +582,8 @@ pub unsafe extern "C" fn rl_model_actuator(
             return Err("max_force must not be negative".into());
         }
         finite("the gain", &[gain])?;
-        *number(id)? = handle_mut(model)?.actuator(joint, drive, max_force);
+        let id = number(id)?;
+        *id = handle_mut(model)?.actuator(joint, drive, max_force);
         Ok(())
     })
 }
