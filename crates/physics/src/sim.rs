@@ -978,7 +978,7 @@ impl Sim {
                 f[j.vadr] -= j.stiffness * (self.tree.q[j.qadr] - j.rest);
             }
         }
-        self.tree.add_drives(model, &mut f, 1.0);
+        self.tree.add_drives(model, &mut f, 1.0, false);
         self.tree.factor(model);
         self.tree.solve(model, &mut f);
         f
@@ -1421,6 +1421,9 @@ impl Sim {
                 // The solver counts damping as mass.
                 let drag = j.drag(model.dt);
                 (j.vadr..j.vadr + j.nv()).for_each(|d| self.struck[model.dof_tree[d] as usize] -= drag * self.tree.v[d] * self.tree.v[d]);
+            }
+            for (d, held) in self.tree.held.iter().enumerate().filter(|(d, _)| !model.spinning[model.dof_body[*d]]) {
+                self.struck[model.dof_tree[d] as usize] -= held * self.tree.v[d] * self.tree.v[d];
             }
             let mut w = std::mem::take(&mut self.search_w);
             w.clone_from(&self.tree.v);

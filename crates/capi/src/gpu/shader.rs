@@ -359,6 +359,9 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         m.nq.max(1), nonzero.max(1), geoms.len().max(1), geoms.len().max(1), touches.len().max(1), if bouncy(m) { nv.max(1) } else { 1 }, (m.spins.len() + links.len()).max(1),
         (13 * still.len()).max(1),
     ).unwrap();
+    for i in (0..m.actuators.len()).filter(|&i| m.actuators[i].look > 0.0) {
+        writeln!(s, "var<private> held{i}: f32;").unwrap();
+    }
     let mut at = parts_at;
     for (name, kind) in PARTS {
         let size = if name == "y" { y_size } else { most };
@@ -735,8 +738,21 @@ impl Writer<'_> {
                 Drive::Force { gear } => format!("{} * {ctrl}", f(gear)),
                 Drive::Position { kp } => format!("{} * ({ctrl} - q[{}])", f(kp), j.qadr),
             };
-            let most = f(a.max_force.min(1e30));
-            writeln!(s, "    x{} += DT * clamp({force}, -{most}, {most});", j.vadr).unwrap();
+            let (most, d) = (f(a.max_force.min(1e30)), j.vadr);
+            let Drive::Position { kp } = a.drive else {
+                writeln!(s, "    x{d} += DT * clamp({force}, -{most}, {most});").unwrap();
+                continue;
+            };
+            if a.look == 0.0 {
+                writeln!(s, "    x{d} += DT * clamp({force}, -{most}, {most});").unwrap();
+                continue;
+            }
+            // Very stiff: see `Tree::add_stiff_servos` of the physics crate.
+            let ahead = a.look * dt * kp;
+            writeln!(s, "    let want{i} = {force} - {} * v[{d}];", f(ahead)).unwrap();
+            writeln!(s, "    let strong{i} = abs(want{i}) * {} <= {most};", f(1.0 / (1.0 + ahead * dt * a.gives.min(1e30)))).unwrap();
+            writeln!(s, "    x{d} += DT * select(clamp(want{i}, -{most}, {most}), want{i}, strong{i});").unwrap();
+            writeln!(s, "    let hold{i} = select(0.0, {}, strong{i});\n    m{d}_{d} += hold{i};\n    held{i} = hold{i};", f(ahead * dt)).unwrap();
         }
         // M = L' D L, and x = L^-T tau on the way.
         (0..m.nv).for_each(|k| self.remember(s, k));
@@ -1178,6 +1194,10 @@ impl Writer<'_> {
                 if drag != 0.0 {
                     (j.vadr..j.vadr + j.nv()).for_each(|d| writeln!(s, "    struck -= {} * v[{d}] * v[{d}];", f(drag)).unwrap());
                 }
+            }
+            for (i, a) in m.actuators.iter().enumerate().filter(|(_, a)| a.look > 0.0 && !m.spinning[m.joints[a.joint].body]) {
+                let d = m.joints[a.joint].vadr;
+                writeln!(s, "    struck -= held{i} * v[{d}] * v[{d}];").unwrap();
             }
             if self.extras.coast {
                 // Less than nothing left: then no more than without impulses.

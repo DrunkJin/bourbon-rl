@@ -825,3 +825,27 @@ def test_springs_swing_on_without_damping(device):
     s.write([True], np.full((1, 6), .01), np.zeros((1, 6)))
     s.step(substeps=5000)
     assert np.abs(s.read("q")).max() < .5
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_stiff_servos_hold_still(device):
+    # The force was the one at the start of the step: above angular frequency times dt = 2 joints shook without end.
+    for turn in (1.9, 3, 30, 300):
+        for most in (.05, 1e-3):  # A motor that is strong enough for all of the way, and one that is not.
+            w = bb.World(dt=.004, ground=False, gravity=(0, 0, 0))
+            w.body("a").slide("x", axis="x", damping=.1 * turn / .004).sphere(.1, mass=1)
+            w.servo("x", stiffness=(turn / .004)**2, force=most * (turn / .004)**2)
+            s = bb.Sim(w, 1, device=device)
+            s.write([True], [[.02]], [[0.]])
+            s.step([[.01]], substeps=2000)
+            assert abs(s.read("q")[0, 0] - .01) < 1e-5 and abs(s.read("v")[0, 0]) < 1e-3, (turn, most)
+    # An arm with stiff servos in all joints, held against gravity.
+    w = bb.World(dt=.004, ground=False)
+    b = w
+    for i in range(6):
+        b = b.body(f"b{i}", at=(0, 0, 2) if i == 0 else (.2, 0, 0)).hinge(f"j{i}", axis="yz"[i % 2], damping=2)
+        b.capsule((0, 0, 0), (.2, 0, 0), radius=.03, mass=.5, collide=False)
+        w.servo(f"j{i}", stiffness=1e5, force=500)
+    s = bb.Sim(w, 1, device=device)
+    s.step(np.full((1, 6), .3), substeps=2000)
+    assert np.abs(s.read("q") - .3).max() < 2e-3 and np.abs(s.read("v")).max() < 1e-3

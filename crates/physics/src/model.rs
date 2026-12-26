@@ -262,6 +262,10 @@ pub struct Actuator {
     pub joint: usize,
     pub drive: Drive,
     pub max_force: f64,
+    /// How far into the step a servo looks, as a share of it: see `Tree::spring_looks`. 0 for all but very stiff ones.
+    pub look: f64,
+    /// Then the largest entry of its joint in the inverse mass matrix.
+    pub gives: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -507,7 +511,7 @@ impl Model {
     pub fn actuator(&mut self, joint: usize, drive: Drive, max_force: f64) -> usize {
         assert!(joint < self.joints.len(), "joint {joint} does not exist");
         assert!(self.joints[joint].kind != JointKind::Free, "free joints cannot be actuated");
-        self.actuators.push(Actuator { joint, drive, max_force });
+        self.actuators.push(Actuator { joint, drive, max_force, look: 0.0, gives: 0.0 });
         self.actuators.len() - 1
     }
 
@@ -667,9 +671,9 @@ impl Model {
             let ok = subtree[j.body] > 0.0 || (j.armature > 0.0 && j.kind != JointKind::Free);
             assert!(ok, "body {} moves but has no mass; give a geom mass or call set_mass", j.body);
         }
-        for (j, look) in Tree::<f64>::spring_looks(&self).into_iter().enumerate() {
-            self.joints[j].look = look;
-        }
+        let (springs, servos) = Tree::<f64>::spring_looks(&self);
+        self.joints.iter_mut().zip(springs).for_each(|(j, look)| j.look = look);
+        self.actuators.iter_mut().zip(servos).for_each(|(a, (look, gives))| (a.look, a.gives) = (look, gives));
         if let Some(d) = Tree::<f64>::idle_coordinate(&self) {
             panic!(
                 "body {} has a joint that moves nothing on its own; remove a joint that repeats another, or give the \
