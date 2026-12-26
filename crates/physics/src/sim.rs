@@ -2699,9 +2699,8 @@ impl Sim {
                 JointKind::Hinge => *most = most.max(self.shift[j.vadr].abs() * model.dt / PUSH_TURN),
                 JointKind::Slide => *most = most.max(self.shift[j.vadr].abs() / (PUSH_SLIDE * largest)),
                 JointKind::Free => {
-                    for d in j.vadr + 3..j.vadr + 6 {
-                        *most = most.max(self.shift[d].abs() * model.dt / PUSH_TURN);
-                    }
+                    let turn = v3(self.shift[j.vadr + 3], self.shift[j.vadr + 4], self.shift[j.vadr + 5]);
+                    *most = most.max(turn.norm() * model.dt / PUSH_TURN);
                 }
             }
         }
@@ -3705,7 +3704,6 @@ impl Team {
             for (i, s) in sims.iter_mut().enumerate().filter(|(_, s)| s.shifted || !s.cut.is_empty() || !s.struck.is_empty()) {
                 scatter(&mut s.tree.q, &t.q, |x| x.lane(i));
                 scatter(&mut s.tree.v, &t.v, |x| x.lane(i));
-                s.tree.hasty = t.hasty >> i & 1;
                 s.tree.flight.resize(t.flight.len(), V3::ZERO);
                 scatter(&mut s.tree.flight, &t.flight, |x| v3(x.x.lane(i), x.y.lane(i), x.z.lane(i)));
                 s.cut_flights();

@@ -108,6 +108,42 @@ def test_floating_chains_keep_their_momentum(stiffness):
             assert np.abs(sim.read("q") - q).max(1).min() > .01
 
 
+@pytest.mark.parametrize("prop", ['armature="1"', 'damping="10"'])
+def test_what_joints_add_to_a_free_body_is_no_momentum(prop):
+    w = bb.load_mjcf(f"""<mujoco><option gravity="0 0 0" timestep=".01"/><worldbody><body name="a" pos="0 1 0">
+        <joint type="free" {prop}/><geom size=".1" mass="1"/>
+        <body name="c" pos=".4 0 0"><joint/><geom size=".1" mass="1"/></body></body></worldbody></mujoco>""")
+    for device in ("cpu", "gpu"):
+        s = bb.Sim(w, 2, device=device)
+        s.write([1, 1], [s.q0] * 2, [[1, 0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0, 5]])  # The child spins about its own center.
+        s.step(substeps=20)
+        still, spins = s.read("v")[:, 0]
+        assert abs(still - spins) < 1e-5 and abs(still - (1 if "armature" in prop else (1 / 1.05) ** 20)) < 1e-5, (device, still, spins)
+
+
+def test_a_torque_that_stops_a_chain_gives_it_no_momentum():
+    # It acted in the pose at the start of the step, where the body still turned.
+    w = bb.World(dt=1 / 128, gravity=(0, 0, 0), ground=False)
+    a = w.body("a", free=True).inertial(1, (1, 0, 0), (1, 1, 1, 0, 0, 0))
+    a.body("c", at=(1, 0, 0)).hinge("h", axis="x").inertial(1, (0, 0, 0), (1, 1, 1, 0, 0, 0))
+    for sim in both(w, 1):
+        sim.write([1], [sim.q0], [[0, -1, 0, 0, 0, 1, 0]])
+        push = np.zeros((1, 3, 6))
+        push[0, 1, 5] = -256
+        sim.push(push)
+        sim.step()
+        assert np.abs(sim.read("v")).max() < 1e-6
+
+
+def test_moving_apart_turns_no_chain_far():
+    w = bb.World(dt=.005, gravity=(0, 0, 0))
+    a = w.body("a", free=True).sphere(.01, 1, collide=False).sphere(.05, 0, at=(.005, .005, 0))
+    a.body("c").hinge("h", armature=1)
+    for sim in both(w, 1):
+        sim.step()
+        assert .09 < 2 * np.arccos(sim.read("q")[0, 3]) < .1001
+
+
 def test_copies_with_fast_chains_finish_their_step():
     # Such copies stop in the middle of a step and another program goes on with them. Forces, sums, and contacts must not notice.
     w = bb.World(dt=.004)

@@ -231,11 +231,13 @@ def _start_pose(env, say):
                 if (x < j["lo"] - 0.02).any() or (x > j["hi"] + 0.02).any():
                     say("error", f"joint {j['name']!r} starts outside its limits "
                                  f"{(j['lo'], j['hi'])}")
-    before = sim.read("position").copy()
+    before, first = sim.read("position").copy(), sim.read("linear").copy()
     sim.step(np.tile(env._home, (sim.count, 1)), 1)
     # What overlaps is moved apart without any speed.
-    way = np.linalg.norm(sim.read("linear"), axis=2) * world.dt
-    shift = np.linalg.norm(sim.read("position") - before - sim.read("linear") * world.dt, axis=2) - .2 * way
+    moved, last = sim.read("position") - before, sim.read("linear")
+    way = np.linalg.norm(last, axis=2) * world.dt
+    # Bodies go with the velocity at the end of a step, or with its mean.
+    shift = np.minimum(*(np.linalg.norm(moved - v * world.dt, axis=2) for v in (last, (first + last) / 2))) - .2 * way
     if shift.max() > 1e-3:
         body = world.bodies[int(np.unravel_index(shift.argmax(), shift.shape)[1])]
         some = int((shift.max(1) > 1e-3).sum())

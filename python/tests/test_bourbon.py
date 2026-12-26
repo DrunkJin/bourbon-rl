@@ -494,6 +494,12 @@ def test_likely_mistakes_are_named():
         w.fixed.box((.1, 1, 1), at=(5, 0, .5))
         w.body("ball", at=(5 + x, 0, .1), free=True).sphere(.1, mass=1)
         assert stuck == any("'ball' overlaps" in text for _, text in bb.check(bb.task(w)(Turn), verbose=False)), x
+    # With RK4 what falls goes with the mean of its velocities.
+    w = bb.World(dt=.025, integrator="rk4", ground=False)
+    w.body("ball").hinge("j").sphere(.1, 1)
+    w.body("falls", free=True, at=(1, 0, 0)).sphere(.1, 1)
+    w.motor("j", 1)
+    assert not any("overlaps" in text for _, text in bb.check(bb.task(w, control_hz=40)(Turn), verbose=False))
     found = " ".join(text for _, text in bb.check(bb.task(cart(limits=(-90, 90)))(Turn), verbose=False))
     assert "np.radians" in found and "@bb.task(world, seconds=3)" in found
     with pytest.raises(TypeError, match="give the class itself, Turn"):

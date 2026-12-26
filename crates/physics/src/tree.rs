@@ -68,7 +68,6 @@ pub struct Tree<T = f64> {
     pub(crate) budgeting: bool,
     /// Velocity of the center of mass of trees that are free, where some joint turns: see `remember_flight`.
     pub(crate) flight: Vec<V3<T>>,
-    pub(crate) hasty: u32,
     /// Momentum that the motion by itself seems to take from these trees in a step, as the pose changes, and which `coast` moved.
     lag: Vec<V3<T>>,
     coasted: u32,
@@ -341,7 +340,6 @@ impl<T: Real> Tree<T> {
             budget: None,
             budgeting: false,
             flight: vec![],
-            hasty: 0,
             lag: vec![],
             coasted: 0,
             arc: vec![zero; nv],
@@ -1124,19 +1122,9 @@ impl<T: Real> Tree<T> {
     /// Joints keep the momentum of a chain that flies, but the same velocities of joints have another momentum in another
     /// pose. So remember it in the one where all forces and impulses acted. Expects that pose, and the new velocities.
     fn remember_flight(&mut self, model: &Model) {
-        self.hasty = 0;
-        if model.floaters.is_empty() {
-            return;
-        }
-        for &d in &model.turning {
-            self.hasty |= (self.v[d] * self.v[d]).above(T::of(0.0));
-        }
-        if self.hasty == 0 {
-            return;
-        }
         self.flight.clear();
         for (f, lag) in model.floaters.iter().zip(&self.lag) {
-            // The mass matrix M = L' D L times v is the momentum in the rows of a free body, also with what joints add to its diagonal.
+            // The mass matrix M = L' D L times v is the momentum in the rows of a free body, also with what other joints add to its diagonal.
             let mut sum = [T::of(0.0); 3];
             for &(d, up) in &f.dofs {
                 let mut y = self.v[d];
@@ -1159,6 +1147,9 @@ impl<T: Real> Tree<T> {
                     sum[up] += y;
                 }
             }
+            for (k, sum) in sum.iter_mut().enumerate() {
+                *sum -= self.v[f.root + k] * T::of(f.drag);
+            }
             let lag = [lag.x, lag.y, lag.z].map(|x| T::from_lanes(|i| if self.coasted >> i & 1 == 1 { 0.0 } else { x.lane(i) }));
             self.flight.push(v3(sum[0] + lag[0], sum[1] + lag[1], sum[2] + lag[2]) * T::of(f.per_mass));
         }
@@ -1167,8 +1158,7 @@ impl<T: Real> Tree<T> {
     /// Give it back to `lanes` in the pose at the end of the step. Expects `forward`, and keeps it. Twice is not the same as
     /// once to the last bit, so what happens to one lane must not reach the others.
     pub(crate) fn restore_flight(&mut self, model: &Model, lanes: u32) {
-        let lanes = lanes & self.hasty;
-        if lanes == 0 {
+        if model.floaters.is_empty() {
             return;
         }
         for (f, flight) in model.floaters.iter().zip(&self.flight) {
@@ -1209,18 +1199,12 @@ impl<T: Real> Tree<T> {
     /// the center holds the rest. Expects `forward`, and twice the kinetic energy of each tree.
     pub(crate) fn part_about_center(&self, model: &Model, kinetic: &[T]) -> (Vec<T>, Vec<T>) {
         let (mut part, mut own) = (self.v.clone(), kinetic.to_vec());
-        for j in model.joints.iter().filter(|j| j.kind == JointKind::Free && !model.spinning[j.body]) {
-            let t = model.tree_of(j.vadr);
-            let (mut mass, mut momentum) = (0.0, V3::<T>::default());
-            for (b, inertia) in self.inertia.iter().enumerate().skip(1) {
-                if model.body_last_dof[b].is_some_and(|d| model.tree_of(d) == t) {
-                    mass += model.bodies[b].mass;
-                    momentum = momentum + inertia.apply(self.body_v[b]).l;
-                }
-            }
-            let flight = momentum * T::of(1.0 / mass);
+        for f in &model.floaters {
+            let t = model.tree_of(f.root);
+            let momentum = f.bodies.iter().fold(V3::<T>::default(), |sum, &b| sum + self.inertia[b].apply(self.body_v[b]).l);
+            let flight = momentum * T::of(f.per_mass);
             for (k, x) in [flight.x, flight.y, flight.z].into_iter().enumerate() {
-                part[j.vadr + k] -= x;
+                part[f.root + k] -= x;
             }
             own[t] -= momentum.dot(flight);
         }

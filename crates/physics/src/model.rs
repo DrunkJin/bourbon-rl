@@ -317,12 +317,15 @@ pub struct Spin {
     pub rates: V3,
 }
 
-/// A free body with others on joints, which fly together.
+/// A free body with others on joints, which fly together. With an armature on it they have more inertia than mass, and no
+/// center that flies by itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Floater {
     /// Its first coordinate.
     pub root: usize,
     pub per_mass: f64,
+    /// What damping adds to its rows of the mass matrix.
+    pub drag: f64,
     pub bodies: Vec<usize>,
     /// Coordinates, and how many of the first three of the free body are above each.
     pub dofs: Vec<(usize, usize)>,
@@ -826,11 +829,12 @@ impl Model {
 
     /// See `Tree::coast`.
     fn find_turning(&mut self) {
-        self.floaters = self.joints.iter().filter(|j| j.kind == JointKind::Free && !self.spinning[j.body]).map(|j| {
+        self.floaters = self.joints.iter().filter(|j| j.kind == JointKind::Free && !self.spinning[j.body] && j.armature == 0.0).map(|j| {
             let own = |d: usize| self.tree_of(d) == self.tree_of(j.vadr);
             let bodies: Vec<usize> = (1..self.bodies.len()).filter(|&b| self.body_last_dof[b].is_some_and(own)).collect();
             Floater {
                 root: j.vadr,
+                drag: self.dt * j.damping,
                 per_mass: 1.0 / bodies.iter().map(|&b| self.bodies[b].mass).sum::<f64>(),
                 dofs: (0..self.nv).filter(|&d| own(d)).map(|d| (d, (d - j.vadr).min(3))).collect(),
                 bodies,

@@ -454,7 +454,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
 
 /// Trees of several bodies on a free one: the tree, the first coordinate of that body, and the mass.
 fn floating(m: &Model) -> Vec<(usize, usize, f64)> {
-    m.joints.iter().filter(|j| j.kind == JointKind::Free && !m.spinning[j.body]).map(|j| {
+    m.joints.iter().filter(|j| j.kind == JointKind::Free && !m.spinning[j.body] && j.armature == 0.0).map(|j| {
         let t = m.tree_of(j.vadr);
         let mass = (1..m.bodies.len()).filter(|&b| m.body_last_dof[b].is_some_and(|d| m.tree_of(d) == t)).map(|b| m.bodies[b].mass).sum();
         (t, j.vadr, mass)
@@ -1072,7 +1072,7 @@ impl Writer<'_> {
                     match j.kind {
                         JointKind::Hinge => writeln!(s, "        most = max(most, abs(v[{}]) * (DT / PUSH_TURN));", j.vadr).unwrap(),
                         JointKind::Slide => writeln!(s, "        most = max(most, abs(v[{}]) / (PUSH_SLIDE * largest));", j.vadr).unwrap(),
-                        JointKind::Free => (j.vadr + 3..j.vadr + 6).for_each(|d| writeln!(s, "        most = max(most, abs(v[{d}]) * (DT / PUSH_TURN));").unwrap()),
+                        JointKind::Free => writeln!(s, "        most = max(most, length(vec3f(v[{}], v[{}], v[{}])) * (DT / PUSH_TURN));", j.vadr + 3, j.vadr + 4, j.vadr + 5).unwrap(),
                     }
                 }
                 s.push_str("        if most > 1.0 {\n");
@@ -1727,6 +1727,11 @@ impl Writer<'_> {
                         writeln!(s, "        sum.{axis} += low[{}] * y{d};", low(n)).unwrap();
                     }
                 }
+            }
+            // What damping of the free body adds to its rows is no momentum.
+            let drag = m.dt * m.joints.iter().find(|j| j.vadr == root).unwrap().damping;
+            if drag != 0.0 {
+                writeln!(s, "        sum -= {} * vec3f(v[{root}], v[{}], v[{}]);", f(drag), root + 1, root + 2).unwrap();
             }
             writeln!(s, "        flight[{n}] = {} * (sum - {} * lag[{n}]);\n    }}", f(1.0 / mass), if self.extras.coast { "select(DT, 0.0, coasting)" } else { "DT" }).unwrap();
         }
