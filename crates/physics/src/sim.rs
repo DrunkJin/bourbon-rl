@@ -3625,6 +3625,8 @@ impl Team {
                         scatter(&mut s.tree.s, &t.s, |x| Sv { a: x.a.lane(i), l: x.l.lane(i) });
                         model.links.iter().for_each(|&(g, _)| s.tree.geom_pose[g] = t.geom_pose[g].lane(i));
                     }
+                    s.tree.held.resize(t.held.len(), 0.0);
+                    scatter(&mut s.tree.held, &t.held, |x| x.lane(i));
                     s.tree.coasting = t.coasting;
                     if t.coasting {
                         scatter(&mut s.tree.own, &t.own, |x| x.lane(i));

@@ -821,6 +821,7 @@ impl<T: Real> Tree<T> {
                 Drive::Force { gear } => T::of(gear) * ctrl,
                 Drive::Position { kp } => T::of(kp) * (ctrl - self.q[j.qadr]),
             };
+            let f = if a.damping > 0.0 { f - T::of(a.damping) * self.v[j.vadr] } else { f };
             out[j.vadr] += T::of(scale) * f.clamp(T::of(-a.max_force), T::of(a.max_force));
         }
     }
@@ -869,27 +870,35 @@ impl<T: Real> Tree<T> {
         self.whole = whole;
         for (g, s) in gives.iter().zip(&model.shaky) {
             let sum = &sums[s.tree];
-            if (0..T::N).all(|i| sum[i] <= Shaky::MOST) {
+            let damped = model.actuators.iter().any(|a| a.joint == s.joint && a.damping > 0.0);
+            if !damped && (0..T::N).all(|i| sum[i] <= Shaky::MOST) {
                 continue;
             }
-            let look = T::from_lanes(|i| if sum[i] > Shaky::MOST { (1.0 - s.share / (s.pull * g.lane(i))).max(0.0) } else { 0.0 });
+            let look = T::from_lanes(|i| if s.pull > 0.0 && sum[i] > Shaky::MOST { (1.0 - s.share / (s.pull * g.lane(i))).max(0.0) } else { 0.0 });
             let j = &model.joints[s.joint];
             let (d, dt) = (j.vadr, model.dt);
             let mut drag = look * T::of(dt * dt * j.stiffness);
             out[d] -= drag * self.v[d];
             for (a, &ctrl) in model.actuators.iter().zip(&self.ctrl).filter(|(a, _)| a.joint == s.joint) {
-                let Drive::Position { kp } = a.drive else { continue };
+                let (kp, own) = match a.drive {
+                    Drive::Position { kp } => (kp, T::of(kp) * (ctrl - self.q[j.qadr])),
+                    Drive::Force { gear } => (0.0, T::of(gear) * ctrl),
+                };
+                if kp == 0.0 && a.damping == 0.0 {
+                    continue;
+                }
                 // As long as the motor is strong enough for about the force that it ends up with.
-                let start = T::of(kp) * (ctrl - self.q[j.qadr]);
+                let start = if a.damping > 0.0 { own - T::of(a.damping) * self.v[d] } else { own };
                 let ahead = start - look * T::of(dt * kp) * self.v[d];
-                let end = ahead * (T::of(1.0) + look * T::of(dt * dt * kp) * *g).recip();
+                let end = ahead * (T::of(1.0) + (look * T::of(dt * dt * kp) + T::of(dt * a.damping)) * *g).recip();
                 let most = a.max_force;
                 let before = start.clamp(T::of(-most), T::of(most));
-                let strong = |i: usize| look.lane(i) > 0.0 && end.lane(i).abs() <= most;
+                let acts = |i: usize| look.lane(i) > 0.0 || a.damping > 0.0;
+                let strong = |i: usize| acts(i) && end.lane(i).abs() <= most;
                 let full = ahead.clamp(T::of(-most), T::of(most));
-                let force = T::from_lanes(|i| if strong(i) { ahead.lane(i) } else if look.lane(i) > 0.0 { full.lane(i) } else { before.lane(i) });
+                let force = T::from_lanes(|i| if strong(i) { ahead.lane(i) } else if acts(i) { full.lane(i) } else { before.lane(i) });
                 out[d] += T::of(dt) * (force - before);
-                drag += T::from_lanes(|i| if strong(i) { look.lane(i) * dt * dt * kp } else { 0.0 });
+                drag += T::from_lanes(|i| if strong(i) { look.lane(i) * dt * dt * kp + dt * a.damping } else { 0.0 });
             }
             self.mass[model.row_at[d + 1] - 1] += drag;
             self.held[d] = drag;

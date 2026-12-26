@@ -84,6 +84,7 @@ _SIGNATURES = {
     "rl_model_hull": [_P, _S, _P, _S, _S, _P, _P, _D, _D, _D, _P, _I, _P],
     "rl_model_terrain": [_P, _S, _S, _D, _D, _D, _P, _S],
     "rl_model_actuator": [_P, _S, _I, _D, _D, _P],
+    "rl_model_actuator_damping": [_P, _S, _D],
     "rl_sim_create": [_P, _S, _S, _P],
     "rl_sim_create_gpu": [_P, _S, _P, _P],
     "rl_sim_step": [_P, _P, _S, _S],

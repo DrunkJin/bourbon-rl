@@ -247,6 +247,11 @@ class Part:
     position = property(lambda self: self._s._field("position")[:, self._i])
     quaternion = property(lambda self: self._s._field("quaternion")[:, self._i])
     velocity = property(lambda self: self._s._field("linear")[:, self._i])
+
+    def __getattr__(self, name):  # Only called for names that do not exist.
+        near = {"pos": "position", "xpos": "position", "vel": "velocity", "quat": "quaternion", "rotation": "quaternion",
+                "omega": "angular_velocity"}.get(name)
+        raise AttributeError(f"a body has no `{name}`" + (f"; did you mean `{near}`?" if near else ""))
     angular_velocity = property(lambda self: self._s._field("angular")[:, self._i])
 
     @property
@@ -393,7 +398,23 @@ class State:
         self._moved = True
 
 
-def _no_memory(name, memory, value=None):
+# What people who know MuJoCo or Gymnasium look for, and what it is here.
+OTHER_NAMES = {"qpos": "s.q", "qvel": "s.v", "data": "s.q, s.v, and s.body(name)", "ctrl": "s.action",
+               "sensor": "s.q, s.v, and s.body(name)", "sensordata": "s.q, s.v, and s.body(name)", "xpos": "s.body(name).position",
+               "obs": "what observe() returns", "t": "s.time", "num_envs": "s.n"}
+OTHER_METHODS = {"step": "control", "_get_obs": "observe", "get_obs": "observe", "observation": "observe", "done": "terminated",
+                 "is_done": "terminated", "is_terminated": "terminated", "get_reward": "reward", "compute_reward": "reward",
+                 "reset_model": "reset", "is_success": "succeeded", "info": "metrics", "truncated": "seconds= in @bb.task", "get_info": "metrics", "_get_info": "metrics"}
+
+
+def _no_memory(name, memory, value=None, start=False):
+    if name in OTHER_NAMES and (value is None or name in ("qpos", "qvel")):
+        return f"there is no s.{name}; here it is {OTHER_NAMES[name]}"
+    if start and hasattr(State, name):
+        return (f"s.{name} is not there in reset(), where the new episode is only being made: change s.q and s.v, or use s.set() and "
+                "s.place()")
+    if not start and hasattr(Start, name):
+        return f"s.{name}() is only there in reset()"
     known = f" Declared: {', '.join(memory)}." if memory else ""
     width = 3 if value is None else 1 if np.ndim(value) < 2 else np.shape(value)[-1]
     return (f"there is no s.{name}. To keep a value through the episode, declare it in the class with its "
@@ -446,11 +467,11 @@ class Start:
 
     def __setattr__(self, name, value):
         if name[0] != "_" and name not in ("n", "q", "v") and name not in self._memory:
-            raise AttributeError(_no_memory(name, self._memory, value))
+            raise AttributeError(_no_memory(name, self._memory, value, True))
         object.__setattr__(self, name, value)
 
     def __getattr__(self, name):  # Only called for names that do not exist.
-        raise AttributeError(_no_memory(name, self.__dict__.get("_memory", ())))
+        raise AttributeError(_no_memory(name, self.__dict__.get("_memory", ()), start=True))
 
     def set(self, joint, position, velocity=0.0):
         """Position (rad or m) and velocity of a joint: one number for all, or one per environment."""
@@ -526,6 +547,9 @@ def misspelled(cls):
     """Names in a task class that nothing uses and that look like one that is missing: [(name, meant)]."""
     out = []
     for name in vars(cls):
+        if name in OTHER_METHODS and callable(getattr(cls, name)) and not hasattr(cls, OTHER_METHODS[name]):
+            out.append((name, OTHER_METHODS[name]))
+            continue
         near = [] if name[0] == "_" or name in KNOWN else difflib.get_close_matches(name, KNOWN, 1, .8)
         if near and not hasattr(cls, near[0]):
             out.append((name, near[0]))
@@ -600,6 +624,11 @@ def task(world, control_hz=50, seconds=10, agents=1, roles=None):
                     want += ["role", "me"] if roles else ["me"] if agents > 1 else []
                 if len(inspect.signature(f).parameters) != len(want):
                     raise TypeError(f"{cls.__name__}.{name} must take ({', '.join(want)})")
+        if isinstance(world, World):
+            real = 1 / (max(1, round(1 / (control_hz * world.dt))) * world.dt)
+            if abs(control_hz / real - 1) > .05:
+                warnings.warn(f"control_hz={control_hz:g} becomes {real:.4g}: a control step is a whole number of steps of "
+                              f"dt={world.dt:g} s", stacklevel=2)
         cls._bourbon = dict(world=world, control_hz=control_hz, seconds=seconds, agents=agents,
                           roles=dict(roles or {}))
         return cls
@@ -773,6 +802,8 @@ class TaskEnv(Env):
     def _join(self, parts, who):
         if parts is None:
             raise ValueError(f"{self.name}.observe returned nothing; is a `return` missing?")
+        if isinstance(parts, dict):
+            raise TypeError(f"{self.name}.observe must return a list of arrays, not a dict; for example [s.q, s.v]")
         parts = [parts] if isinstance(parts, np.ndarray) else list(parts)
         columns = []
         for i, p in enumerate(parts):

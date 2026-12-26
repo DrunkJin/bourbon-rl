@@ -85,6 +85,8 @@ int rl_model_terrain(rl_model *, size_t nx, size_t ny, double cell, double x, do
  * position of the joint. Neither gives more than max_force. */
 int rl_model_actuator(rl_model *, size_t joint, int drive, double gain, double max_force,
                       size_t *id);
+/* Let an actuator also pull with -damping times the speed of its joint. All of it together stays within max_force. */
+int rl_model_actuator_damping(rl_model *, size_t id, double damping);
 void rl_model_free(rl_model *);
 
 enum {

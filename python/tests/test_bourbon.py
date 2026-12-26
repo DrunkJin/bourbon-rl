@@ -1093,3 +1093,83 @@ def test_the_command_line_shows_the_lines_of_a_broken_task(tmp_path, monkeypatch
         said = capsys.readouterr().err
         assert says in said and "a.py" in said and "importlib" not in said
     assert main(["new", "game"]) == 0 and Path("game.py").exists()
+
+
+def cart(control=None, **more):
+    w = bb.World(dt=.01)
+    w.body("cart", at=(0, 0, 1)).slide("x", axis="x", limits=(-5, 5)).box((.2, .2, .2), mass=1)
+    w.motor("x", force=20)
+    body = dict(observe=lambda self, s: [s.q, s.v], reward=lambda self, s: -abs(s.q[:, 0]), **more)
+    if control:
+        body["control"] = control
+    return bb.task(w, control_hz=50, seconds=1)(type("Cart", (), body))
+
+
+def test_names_from_mujoco_and_gymnasium():
+    with pytest.raises(AttributeError, match="s.qpos; here it is s.q"):
+        bb.make(cart(terminated=lambda self, s: s.qpos[:, 0] > 1), 2).step(np.zeros((2, 1)))
+    with pytest.raises(AttributeError, match="s.body is not there in reset"):
+        bb.make(cart(reset=lambda self, s, rng: s.body("cart")), 2)
+    with pytest.raises(AttributeError, match="only there in reset"):
+        bb.make(cart(terminated=lambda self, s: s.place("cart", (0, 0, 0))), 2).step(np.zeros((2, 1)))
+    with pytest.raises(AttributeError, match="mean `position`"):
+        bb.make(cart(terminated=lambda self, s: s.body("cart").pos[:, 0] > 1), 2).step(np.zeros((2, 1)))
+    with pytest.warns(UserWarning, match="Cart.step; did you mean `control`"):
+        cart(step=lambda self, s: None)
+    with pytest.raises(TypeError, match="a list of arrays, not a dict"):
+        t = cart()
+        t.observe = lambda self, s: {"q": s.q}
+        bb.make(t, 2)
+    with pytest.warns(UserWarning, match="control_hz=60 becomes 50"):
+        w = bb.World(dt=.01)
+        bb.task(w, control_hz=60)(type("Task", (), dict(observe=lambda self, s: [s.q], reward=lambda self, s: 0)))
+
+
+def test_check_finds_newtons_and_values_kept_on_self():
+    say = lambda t: " ".join(m for _, m in bb.check(t, verbose=False))
+    assert "commands are cut to -1..1, where 1 is its largest force of 20" in say(cart(lambda self, s: 5 * s.action))
+
+    def reward(self, s):
+        last, self.prev = getattr(self, "prev", 0), s.q[:, 0].copy()
+        return s.q[:, 0] - last
+    t = cart()
+    assert "self." not in say(t) and "commands" not in say(t)
+    t.reward = reward
+    assert "self.prev keeps values from one episode to the next" in say(t)
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_the_damping_of_a_servo_stays_within_its_force(device):
+    if device == "gpu" and not bb.gpu_name():
+        pytest.skip("no graphics chip")
+    # 87 N m turn an inertia of 2 for .1 s: that is 4.35 rad/s, whatever the damping would like. Then it settles.
+    w = bb.World(dt=.002, gravity=(0, 0, 0), ground=False)
+    w.body("arm").hinge("j", axis="z", armature=2).sphere(.01, mass=1e-6)
+    w.servo("j", stiffness=4500, damping=450, force=87)
+    s = bb.Sim(w, 1, device=device)
+    s.step([[3.]], substeps=50)
+    assert abs(s.read("v")[0, 0] - 4.35) < .01
+    s.step([[3.]], substeps=2000)
+    assert abs(s.read("q")[0, 0] - 3) < 1e-3
+    # A push that the motor cannot hold moves it with what is left.
+    s.push([[[0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 187.]]])
+    before = s.read("v")[0, 0]
+    s.step([[3.]], substeps=100)
+    assert 5 < s.read("v")[0, 0] - before < 10.1
+
+
+def test_copies_with_stiff_springs_are_the_same_alone():
+    w = bb.World(dt=.004)
+    b = w
+    for i in range(3):
+        b = b.body(f"l{i}", at=(0, 0, 1) if i == 0 else (.3, 0, 0)).hinge(f"j{i}", axis="y", stiffness=10.**(5 - i))
+        b.capsule((0, 0, 0), (.3, 0, 0), radius=.03, mass=.3, bounce=.5)
+        w.servo(f"j{i}", stiffness=2e4, damping=3, force=30)
+    w.body("floor").box((4, 4, .1), at=(0, 0, .8))
+    s, one = bb.Sim(w, 5), bb.Sim(w, 1)
+    v = np.random.default_rng(0).normal(0, 150, (5, 3))
+    s.write(np.ones(5, bool), np.zeros((5, 3)), v)
+    one.write([True], np.zeros((1, 3)), v[:1])
+    s.step(np.zeros((5, 3)), 200)
+    one.step(np.zeros((1, 3)), 200)
+    assert (s.read("q")[0] == one.read("q")[0]).all()

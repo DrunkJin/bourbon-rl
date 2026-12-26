@@ -128,7 +128,7 @@ def test_everything_is_the_same_in_mujoco():
         d.qvel[3:6] = r.T @ v[3:6]  # MuJoCo turns free bodies in their own frame.
         lo, hi = m.actuator_ctrlrange.T
         d.ctrl[:] = c = rng.uniform(lo, hi)
-        ours = [(40 * c[0]) / (40 * 2), c[1], c[2] - .01, c[3] / 2, np.clip(c[4], -.5, .5) / .5]
+        ours = [(40 * c[0]) / (40 * 2), c[1], c[2] - .01, c[3] / 2, c[4]]
         s.write([1], [q], [v])
         mujoco.mj_forward(m, d)
         assert s.read("position")[0] == pytest.approx(d.xpos, abs=1e-9)
@@ -185,7 +185,7 @@ def test_keyframes_and_actions():
     assert s.q0[:7] == pytest.approx([0, 0, 1, 1, 0, 0, 0])
     assert s.q0[7:] == pytest.approx([.3, -1 + np.radians(30), .01, .1, .2])
     assert w.start["knee"] == s.q0[8] and s.read("q")[0] == pytest.approx(s.q0)
-    assert s.home[0] == pytest.approx([.1, .1, -.01, .5, -1])
+    assert s.home[0] == pytest.approx([.1, .1, -.01, .5, -.9])
     by = {m["joint"]: m for m in w.motors}
     assert by["knee"]["gain"] == -30 and by["knee"]["range"] == pytest.approx((-1, .5))
     # Beyond the range of a motor nothing more happens.
@@ -290,3 +290,32 @@ def test_urdf_joints_have_dry_friction():
                      'iyy="1" izz="1"/></inertial></link><joint name="j" type="continuous"><parent link="a"/>'
                      '<child link="b"/><dynamics friction=".7" damping=".1"/></joint></robot>', floating=False)
     assert w.bodies[2].joints[0]["friction"] == .7
+
+
+@pytest.mark.parametrize("motor, command", [
+    ('<position joint="j" kp="4500" kv="450" forcerange="-87 87"/>', 1),
+    ('<velocity joint="j" kv="50" ctrlrange="-3 3" forcerange="-30 30"/>', 2),
+    ('<motor joint="j" gear="5" ctrlrange="-2 2" forcerange="-.2 .2"/>', 1.2)])
+def test_limits_cut_the_whole_force_of_a_motor(motor, command):
+    mujoco = pytest.importorskip("mujoco")
+    text = (f'<mujoco><option timestep="1e-3" integrator="implicitfast"/><worldbody><body pos="0 0 2">'
+            f'<joint name="j" axis="0 1 0" armature=".1"/><geom type="capsule" fromto="0 0 0 .4 0 0" size=".04" mass="3"/>'
+            f"</body></worldbody><actuator>{motor}</actuator></mujoco>")
+    m = mujoco.MjModel.from_xml_string(text.replace("1e-3", "1e-4"))
+    d = mujoco.MjData(m)
+    d.ctrl[:] = command
+    w = load(text)
+    s = bb.Sim(w)
+    scale = 1 if w.motors[0]["kind"] == "position" else m.actuator_ctrlrange[0, 1]
+    for _ in range(5):
+        mujoco.mj_step(m, d, 1000)
+        s.step([[command / scale]], 100)
+        assert s.read("q")[0] == pytest.approx(d.qpos, abs=.01 * (1 + abs(d.qpos[0])))
+
+
+def test_what_is_left_out_of_a_file_is_said():
+    body = '<worldbody><body><joint name="j" actuatorfrcrange="-3 3"/><geom size=".1"/></body></worldbody>'
+    with pytest.raises(ValueError, match="actuatorfrcrange over several actuators"):
+        bb.load_mjcf(f'<mujoco>{body}<actuator><motor joint="j" gear="5"/><motor joint="j" gear="5"/></actuator></mujoco>')
+    with pytest.warns(UserWarning, match="speeds are not taken over"):
+        bb.load_mjcf(f'<mujoco>{body}<keyframe><key qpos="1" qvel="3"/></keyframe></mujoco>', keyframe=0)

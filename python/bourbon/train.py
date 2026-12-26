@@ -348,6 +348,8 @@ def train(task, iterations=None, num_envs=None, preset="normal", dir=None, resum
     usual = round(200 * PRESETS[preset])
     record_every = record_every or -(-(iterations or usual) // 10)
     iterations = iterations or (FOREVER if minutes else usual)
+    if num_envs and getattr(task, "num_envs", num_envs) != num_envs and is_gym(task):
+        raise ValueError(f"this VectorEnv has {task.num_envs} environments, not num_envs={num_envs}; leave num_envs out")
     return _train_env(task, iterations, num_envs or (64 if is_gym(task) else 256), dir, resume, live, record,
                       record_every, clip_seconds, keep, seed, threads,
                       device, verbose, callback, settings, page, minutes)

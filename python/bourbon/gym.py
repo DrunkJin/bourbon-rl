@@ -146,7 +146,10 @@ class GymEnv(Env):
         last, reward = np.empty((n, self.obs_dim), np.float32), np.empty(n, np.float32)
         term, trunc, new = np.empty(n, bool), np.empty(n, bool), {}
         for i, e in enumerate(self.envs):
-            o, reward[i], term[i], trunc[i], _ = e.step(a[i])
+            o, r, term[i], trunc[i], _ = e.step(a[i])
+            if np.size(r) != 1:
+                raise ValueError(f"{self.name}: step() must return one number as the reward, got shape {np.shape(r)}")
+            reward[i] = np.ravel(r)[0]
             last[i] = self._row(o)
             if term[i] or trunc[i]:
                 new[i] = self._row(e.reset()[0])
@@ -219,7 +222,12 @@ def to_gym(task, num_envs=None, seed=1, threads=0, device="cpu"):
 
             def step(self, action):
                 _, reward, term, trunc, info = env.step(rows(action))
-                return (info["final_obs"][0], float(reward[0]), bool(term[0]), bool(trunc[0]), {})
+                extra = {}
+                if term[0] or trunc[0]:
+                    extra = {k: float(x[0]) for k, x in info.get("metrics", {}).items()}
+                    if "success_rate" in extra:  # The name that Stable-Baselines3 counts.
+                        extra["is_success"] = bool(extra.pop("success_rate"))
+                return info["final_obs"][0], float(reward[0]), bool(term[0]), bool(trunc[0]), extra
 
             def render(self):
                 raise NotImplementedError("to_gym() draws no pictures; use bourbon.show(task) or bourbon.record(task)")
@@ -245,5 +253,8 @@ def to_gym(task, num_envs=None, seed=1, threads=0, device="cpu"):
                 for i in np.flatnonzero(done):
                     final[i] = info["final_obs"][i]
                 extra = {"final_obs": final, "_final_obs": done}
+                for k, x in info.get("metrics", {}).items():
+                    k = "is_success" if k == "success_rate" else k
+                    extra[k], extra["_" + k] = x.astype(bool) if k == "is_success" else x, done
             return obs, reward, term, trunc, extra
     return Many()

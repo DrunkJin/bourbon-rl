@@ -739,6 +739,7 @@ impl Writer<'_> {
                 Drive::Position { kp } => format!("{} * ({ctrl} - q[{}])", f(kp), j.qadr),
             };
             let (most, d) = (f(a.max_force.min(1e30)), j.vadr);
+            let force = if a.damping > 0.0 { format!("{force} - {} * v[{d}]", f(a.damping)) } else { force };
             writeln!(s, "    x{d} += DT * clamp({force}, -{most}, {most});").unwrap();
         }
         self.hold(s);
@@ -1206,16 +1207,28 @@ impl Writer<'_> {
         for k in &m.shaky {
             let (n, j) = (k.joint, &m.joints[k.joint]);
             let d = j.vadr;
-            writeln!(s, "    let look{n} = select(0.0, max(1.0 - {} / ({} * give{n}), 0.0), shaky{});", f(k.share), f(k.pull), k.tree).unwrap();
+            if k.pull > 0.0 {
+                writeln!(s, "    let look{n} = select(0.0, max(1.0 - {} / ({} * give{n}), 0.0), shaky{});", f(k.share), f(k.pull), k.tree).unwrap();
+            } else {
+                writeln!(s, "    let look{n} = 0.0;").unwrap();
+            }
             writeln!(s, "    held{n} = look{n} * {};\n    x{d} -= held{n} * v[{d}];", f(dt * dt * j.stiffness)).unwrap();
             for (i, a) in m.actuators.iter().enumerate().filter(|(_, a)| a.joint == n) {
-                let Drive::Position { kp } = a.drive else { continue };
+                let ctrl = format!("inp[{i}u * par.n + env]");
+                let (kp, own) = match a.drive {
+                    Drive::Position { kp } => (kp, format!("{} * ({ctrl} - q[{}])", f(kp), j.qadr)),
+                    Drive::Force { gear } => (0.0, format!("{} * {ctrl}", f(gear))),
+                };
+                if kp == 0.0 && a.damping == 0.0 {
+                    continue;
+                }
+                let more = f(dt * a.damping);
                 let most = f(a.max_force.min(1e30));
-                writeln!(s, "    if look{n} > 0.0 {{\n        let start = {} * (inp[{i}u * par.n + env] - q[{}]);", f(kp), j.qadr).unwrap();
+                writeln!(s, "    if look{n} > 0.0 || {} {{\n        let start = {own} - {} * v[{d}];", a.damping > 0.0, f(a.damping)).unwrap();
                 writeln!(s, "        let ahead = start - look{n} * {} * v[{d}];", f(dt * kp)).unwrap();
-                writeln!(s, "        let strong = abs(ahead) <= {most} * (1.0 + look{n} * {} * give{n});", f(dt * dt * kp)).unwrap();
+                writeln!(s, "        let strong = abs(ahead) <= {most} * (1.0 + (look{n} * {} + {more}) * give{n});", f(dt * dt * kp)).unwrap();
                 writeln!(s, "        x{d} += DT * (select(clamp(ahead, -{most}, {most}), ahead, strong) - clamp(start, -{most}, {most}));").unwrap();
-                writeln!(s, "        held{n} += select(0.0, look{n} * {}, strong);\n    }}", f(dt * dt * kp)).unwrap();
+                writeln!(s, "        held{n} += select(0.0, look{n} * {} + {more}, strong);\n    }}", f(dt * dt * kp)).unwrap();
             }
             writeln!(s, "    m{d}_{d} += held{n};").unwrap();
         }

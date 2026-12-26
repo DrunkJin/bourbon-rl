@@ -52,6 +52,8 @@ def _run(task, seconds, n, seed, threads, say):
         for name, meant in misspelled(task):
             say("warning", f"nothing uses {task.__name__}.{name}; did you mean `{meant}`?")
     env = make(task, n, seed, threads)
+    commands = _watch(env)
+    kept = _arrays(env)
     if text := rounded(env):
         say("note", text)
     n = getattr(env, "worlds", env.num_envs)
@@ -68,7 +70,7 @@ def _run(task, seconds, n, seed, threads, say):
         _start_pose(env, say)
 
     rng = np.random.default_rng(seed)
-    runs, ended = {}, set()
+    runs, ended, cut = {}, set(), False
     for mode in ("still", "random"):
         obs = split(env, env.reset(seed))
         seen, rewards = {k: [obs[k]] for k in teams}, {k: [] for k in teams}
@@ -78,7 +80,8 @@ def _run(task, seconds, n, seed, threads, say):
                 shape = (t.num_envs, t.act_dim)
                 act[k] = np.zeros(shape) if mode == "still" else rng.integers(
                     0, t.choices, shape) if t.choices else rng.uniform(-1, 1, shape)
-            _, reward, term, _, info = env.step(join(env, act))
+            _, reward, term, trunc, info = env.step(join(env, act))
+            cut |= any(x.any() for x in split(env, trunc).values())
             reward, term = split(env, reward), split(env, term)
             last = split(env, info["final_obs"])
             for k in teams:
@@ -100,6 +103,13 @@ def _run(task, seconds, n, seed, threads, say):
                     say("error", "most episodes end on the first step; "
                                  "check terminated() against the start pose")
         runs[mode] = seen, rewards
+    for name in _arrays(env) - kept:
+        say("warning", f"self.{name} keeps values from one episode to the next, because reset() sees only some of the environments; "
+                       f"use memory = {{{name!r}: width}} in the class and s.{name}")
+    _judge(env, commands, say)
+    if is_gym(task) and not ended and not cut and not getattr(env.spec, "max_episode_steps", None):
+        say("note", "no episode ended in this short trial, and nothing limits its length; if it may go on for ever, use "
+                    "gymnasium.wrappers.TimeLimit")
     for k, t in teams.items():
         of = f" of {k!r}" if k else ""
         (s_obs, s_rew), (r_obs, r_rew) = (
@@ -120,6 +130,47 @@ def _run(task, seconds, n, seed, threads, say):
             say("note", f"observation columns {flat[:12].tolist()}{of} never change")
         if (big := np.abs(both).max()) > 100:
             say("warning", f"rewards{of} reach {big:.3g}; keep them around 1 per step")
+
+
+def _arrays(env):
+    """Names of arrays that the task keeps on `self`, one row per environment."""
+    task = getattr(env, "task", None)
+    return {k for k, x in getattr(task, "__dict__", {}).items() if np.ndim(x) and len(x) == env.worlds}
+
+
+def _watch(env):
+    """Keep the largest and smallest commands that control() gives."""
+    seen = []
+    if not hasattr(getattr(env, "task", None), "control"):
+        return seen
+    control = env._control
+
+    def watched():
+        ctrl = control()
+        if ctrl is not None and np.shape(ctrl) == (env.worlds, env.sim.nu):
+            now = np.min(ctrl, 0), np.max(ctrl, 0)
+            seen[:] = [np.minimum(seen[0], now[0]), np.maximum(seen[1], now[1])] if seen else now
+        return ctrl
+
+    env._control = watched
+    return seen
+
+
+def _judge(env, commands, say):
+    """Commands that motors cut off are often newtons or degrees."""
+    if not commands:
+        return
+    limits = {j["name"]: (j["lo"], j["hi"]) for b in env.sim.world.bodies for j in b.joints}
+    for m, lo, hi in zip(env.sim.world.motors, *commands):
+        name, far = m["joint"], max(-lo, hi)
+        if m["kind"] == "force" and far > 1.05:
+            say("note", f"control() gives the motor of {name!r} up to {far:.3g}, but commands are cut to -1..1, where 1 is its "
+                        f"largest force of {abs(m['gain']):g}; divide forces by that")
+        elif m["kind"] == "position" and limits[name][0] < limits[name][1]:
+            low, high = limits[name]
+            if lo < low - (high - low) or hi > high + (high - low):
+                say("note", f"control() sends the servo of {name!r} to {lo if low - lo > hi - high else hi:.3g}, far outside the "
+                            f"limits {low:.3g}..{high:.3g} of the joint; targets are in radians or meters")
 
 
 def _start_pose(env, say):

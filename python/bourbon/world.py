@@ -273,10 +273,13 @@ class World:
         """Action in [-1, 1] becomes a force (N) or torque (N m) up to `force`."""
         return self._motor(joint, dict(kind="force", gain=force, limit=force, home=0.0, span=1.0))
 
-    def servo(self, joint, stiffness, force, home=0.0, span=0.5):
-        """Action in [-1, 1] becomes a target position home +- span, held by a spring."""
-        return self._motor(
-            joint, dict(kind="position", gain=stiffness, limit=force, home=home, span=span))
+    def servo(self, joint, stiffness, force, home=0.0, span=0.5, damping=0.0):
+        """Action in [-1, 1] becomes a target position home +- span, held by a spring.
+
+        `damping` slows the joint down: stiffness * (target - position) - damping * speed, and never more than `force`.
+        """
+        return self._motor(joint, dict(kind="position", gain=stiffness, limit=force, home=home, span=span,
+                                       damping=damping))
 
     def _motor(self, joint, m):
         kinds = {j["name"]: j["kind"] for b in self.bodies for j in b.joints}
@@ -302,7 +305,8 @@ class World:
             mass[b.parent.index] += mass[b.index]
         for b in self.bodies[1:]:
             if mass[b.index] == 0 and any(j["kind"] == FREE or not j["armature"] for j in b.joints):
-                raise Error(f"body {b.name!r} moves but has no mass; give it one, as in .sphere(.1, mass=1)")
+                raise Error(f"body {b.name!r} moves but has no mass; give it a shape with one, as in .sphere(.1, mass=1), or in a file a geom that "
+                            "has a mass, or an <inertial>")
 
     def build(self):
         """Create the native model."""
@@ -354,6 +358,8 @@ class World:
         for m in self.motors:
             lib.rl_model_actuator(model, ids[m["joint"]], int(m["kind"] == "position"),
                                   m["gain"], m["limit"], C.byref(i))
+            if m.get("damping"):
+                lib.rl_model_actuator_damping(model, i.value, m["damping"])
         return model
 
 

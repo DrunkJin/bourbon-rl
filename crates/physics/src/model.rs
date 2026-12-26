@@ -271,6 +271,8 @@ pub struct Actuator {
     pub joint: usize,
     pub drive: Drive,
     pub max_force: f64,
+    /// Force against the speed of the joint, per unit of speed. Together with the rest it stays within `max_force`.
+    pub damping: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -519,7 +521,7 @@ impl Model {
     pub fn actuator(&mut self, joint: usize, drive: Drive, max_force: f64) -> usize {
         assert!(joint < self.joints.len(), "joint {joint} does not exist");
         assert!(self.joints[joint].kind != JointKind::Free, "free joints cannot be actuated");
-        self.actuators.push(Actuator { joint, drive, max_force });
+        self.actuators.push(Actuator { joint, drive, max_force, damping: 0.0 });
         self.actuators.len() - 1
     }
 
@@ -838,7 +840,8 @@ impl Model {
         let mut all: Vec<Shaky> = vec![];
         for (joint, j) in self.joints.iter().enumerate().filter(|(_, j)| j.kind != JointKind::Free) {
             let pull = square * (j.stiffness.max(0.0) + self.actuators.iter().filter(|a| a.joint == joint).map(kp).sum::<f64>());
-            if pull > 0.0 {
+            let damped = self.actuators.iter().any(|a| a.joint == joint && a.damping > 0.0);
+            if pull > 0.0 || damped {
                 all.push(Shaky { joint, pull, tree: self.dof_tree[j.vadr] as usize, share: 0.0 });
             }
         }
@@ -847,11 +850,15 @@ impl Model {
         let mut count = vec![0; self.trees];
         for s in &all {
             let j = &self.joints[s.joint];
-            most[s.tree] += s.pull / (j.armature + 0.5 * self.dt * j.damping);
-            count[s.tree] += 1;
+            if s.pull > 0.0 {
+                most[s.tree] += s.pull / (j.armature + 0.5 * self.dt * j.damping);
+                count[s.tree] += 1;
+            }
         }
-        all.retain(|s| most[s.tree] > Shaky::MOST);
-        all.iter_mut().for_each(|s| s.share = Shaky::MOST / count[s.tree] as f64);
+        // Whether a damped motor reaches its limit depends on what it moves, too.
+        let damped = |s: &Shaky| self.actuators.iter().any(|a| a.joint == s.joint && a.damping > 0.0);
+        all.retain(|s| most[s.tree] > Shaky::MOST || damped(s));
+        all.iter_mut().for_each(|s| s.share = Shaky::MOST / count[s.tree].max(1) as f64);
         self.shaky = all;
     }
 

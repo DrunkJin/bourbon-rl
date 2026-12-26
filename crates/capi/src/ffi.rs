@@ -547,6 +547,19 @@ pub unsafe extern "C" fn rl_model_actuator(
     })
 }
 
+/// Let an actuator also pull with -damping times the speed of its joint. All of it together stays within max_force.
+#[no_mangle]
+pub unsafe extern "C" fn rl_model_actuator_damping(model: *mut Model, id: usize, damping: f64) -> c_int {
+    guard(|| {
+        if !(damping >= 0.0 && damping.is_finite()) {
+            return Err("the damping of a motor must not be negative".into());
+        }
+        let m = handle_mut(model)?;
+        m.actuators.get_mut(id).ok_or_else(|| format!("no actuator {id}"))?.damping = damping;
+        Ok(())
+    })
+}
+
 // ---------------------------------------------------------------- batched simulation
 
 /// Create `count` copies of a model. The model handle stays usable and must still be freed.

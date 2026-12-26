@@ -59,7 +59,7 @@ def load_mjcf(source, keyframe=None, strict=True, self_collision=True, **options
     that are outside their limits in the file start at the nearest limit.
 
     Actions from -1 to 1 cover the control range of each motor, and 0 holds the start pose (servos)
-    or the control of the keyframe. In control(), motors take a fraction of their largest force, and
+    or the control of the keyframe. In control(), motors take a fraction of their largest control, and
     servos a joint position.
 
     Anything that would change the physics and cannot be loaded, such as ball joints, tendons, and
@@ -692,6 +692,8 @@ class _Loader:
                     at += 1
         else:
             w.start.update({j["name"]: 0.0 for j, _ in order if j["kind"] != FREE})
+        if any(_numbers(key.get("qvel", "0"))):
+            self.note(f"keyframe {keyframe!r}: speeds are not taken over; set s.v in reset()")
         if key.get("ctrl"):
             self.key_ctrl = _numbers(key.get("ctrl"))
 
@@ -717,6 +719,8 @@ class _Loader:
             if joint["kind"] == FREE:
                 self.problem(f"{where}: pushes a free body")
                 continue
+            if joint_force and joint["name"] in [m["joint"] for m in self.world.motors]:
+                self.problem(f"{where}: actuatorfrcrange over several actuators")
             motor = self._motor(e.tag, a, where, joint, ref, joint_force, None if ctrl is None else ctrl[i])
             if motor:
                 self.world._motor(joint["name"], motor)
@@ -756,15 +760,24 @@ class _Loader:
             mid, half = (joint["lo"] + joint["hi"]) / 2 + ref, (joint["hi"] - joint["lo"]) / 2
             half *= float(a["inheritrange"])
             control = mid - half, mid + half
+        damping = 0.0
         if b2:
             if force or joint_force:
-                self.note(f"{where}: its force limit does not cover its damping")
-            joint["damping"] -= b2 * gear * gear
+                damping = -b2 * gear * gear  # Within the limit.
+            else:
+                joint["damping"] -= b2 * gear * gear
 
         if b1 == 0:  # The command is a fraction of the largest force.
-            limits = [control] if control else []
+            limits, strongest = [control] if control else [], math.inf
             for f, scale in ((force, gain), (joint_force, gain * gear)):
-                if f:
+                if not f:
+                    continue
+                even = abs(f[0] + f[1]) <= 1e-6 * abs(f[1])
+                if damping and not even:
+                    self.problem(f"{where}: force limits that differ by direction")
+                if even and (control or damping):  # Cuts the force, as in MuJoCo; actions cover the control range.
+                    strongest = min(strongest, abs(f[1] / scale * gain * gear))
+                else:
                     limits.append(sorted(x / scale for x in f))
             lo, hi = max((x[0] for x in limits), default=-1.0), min((x[1] for x in limits), default=1.0)
             most = max(abs(lo), abs(hi))
@@ -776,8 +789,8 @@ class _Loader:
             home = min(max(held or 0.0, lo), hi) / most
             lo, hi = lo / most, hi / most
             top = gain * gear * most
-            return dict(kind="force", gain=top, limit=abs(top), home=home, span=max(hi - home, home - lo),
-                        range=(lo, hi))
+            return dict(kind="force", gain=top, limit=strongest if damping else min(abs(top), strongest), home=home,
+                        span=max(hi - home, home - lo), range=(lo, hi), damping=damping)
 
         # A servo: the command is a joint position.
         target = lambda c: (gain * c + b0) / (-b1 * gear) - ref
@@ -799,4 +812,4 @@ class _Loader:
             lo, hi = (home - math.pi, home + math.pi) if joint["kind"] == HINGE else (home - 1, home + 1)
             self.note(f"{where} has no limits; actions reach {'half a turn' if joint['kind'] == HINGE else '1 m'}")
         return dict(kind="position", gain=-b1 * gear * gear, limit=strongest, home=home,
-                    span=max(hi - home, home - lo), range=limits)
+                    span=max(hi - home, home - lo), range=limits, damping=damping)
