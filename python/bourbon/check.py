@@ -140,13 +140,15 @@ def _arrays(env):
     return {k for k, x in getattr(task, "__dict__", {}).items() if isinstance(x, np.ndarray) and x.ndim and len(x) == env.worlds}
 
 
-def _kept(x):
-    """A copy of something on `self`, as far as arrays go."""
+def _kept(x, depth=4):
+    """A copy of something on `self`, as far as arrays go, also within some lists and dicts."""
+    if not depth:
+        return x
     if isinstance(x, np.ndarray):
         return x.copy()
     if type(x) in (list, tuple):
-        return type(x)(map(_kept, x))
-    return {k: _kept(v) for k, v in x.items()} if type(x) is dict else x
+        return type(x)(_kept(v, depth - 1) for v in x)
+    return {k: _kept(v, depth - 1) for k, v in x.items()} if type(x) is dict else x
 
 
 def _leaks(env, names):

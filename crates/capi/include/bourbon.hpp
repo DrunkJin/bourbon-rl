@@ -3,6 +3,7 @@
 
 #include "bourbon.h"
 
+#include <exception>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -39,6 +40,7 @@ class Env {
         truncated.resize(count_);
         reset();
     }
+    rl_env *get() const { return env_.get(); } // For functions of bourbon.h, such as rl_recorder_create_env.
     size_t size() const { return count_; }
     size_t obs_dim() const { return obs_dim_; }
     size_t act_dim() const { return act_dim_; }
@@ -62,14 +64,20 @@ class Env {
 
 class Policy {
   public:
+    // A policy file or a run folder.
     explicit Policy(const std::string &path) {
         rl_policy *p = nullptr;
         check(rl_policy_load(path.c_str(), &p));
         policy_.reset(p);
         check(rl_policy_size(p, &obs_dim_, &act_dim_));
     }
-    std::vector<float> act(const std::vector<float> &obs) const {
-        const size_t n = obs.size() / obs_dim_;
+    const rl_policy *get() const { return policy_.get(); }
+    size_t obs_dim() const { return obs_dim_; }
+    size_t act_dim() const { return act_dim_; }
+    // One row of actions per row of observations. Give `count`, the number of rows, to have it checked: without it, the
+    // observations of another task pass if their number happens to fit.
+    std::vector<float> act(const std::vector<float> &obs, size_t count = 0) const {
+        const size_t n = count ? count : obs.size() / obs_dim_;
         std::vector<float> out(n * act_dim_);
         check(rl_policy_act(policy_.get(), n, obs.data(), obs.size(), out.data(), out.size()));
         return out;

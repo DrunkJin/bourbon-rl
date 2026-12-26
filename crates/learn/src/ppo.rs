@@ -224,7 +224,7 @@ impl Learner {
             return Err("call record before the next act".into());
         }
         if self.recorded() == self.config.horizon {
-            return Err("the rollout is full: call learn".into());
+            return Err("the rollout is full: call update (rl_learner_update)".into());
         }
         self.buffer.since.get_or_insert_with(Instant::now);
         let (mean, values, x) = self.forward(obs);

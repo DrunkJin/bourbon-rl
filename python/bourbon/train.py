@@ -6,6 +6,7 @@ import os
 import signal
 import socket
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -206,22 +207,22 @@ class Run:
     def __init__(self, task, path, history, stopped):
         self.task, self.path, self.history, self.stopped = task, Path(path), history, stopped
         self._policy = _policy(self.path, _role_names(task))
-        self._files = {p: _stamp(p) for p in (self.path / _file(r) for r in _role_names(task) or (None,))}
+        self._files = {p: p.read_bytes() for p in (self.path / _file(r) for r in _role_names(task) or (None,))}
+        self._copy = None
 
     @property
     def policy(self):
         return Policies(self._policy) if isinstance(self._policy, Policies) else self._policy
 
     def _resume(self):
-        """What to go on training from: the folder, or the file that another training into it moved aside."""
-        for p, stamp in self._files.items():
-            moved = [f for f in p.parent.glob(f"{p.stem}-*.policy") if stamp and _stamp(f) == stamp]
-            if moved and len(self._files) > 1:
-                raise ValueError(f"another training wrote to {self.path} since; the policies of this run are now {moved[0].name} "
-                                 "and so on. Move them to a folder of their own to go on from them")
-            if moved:
-                return moved[0]
-        return self.path
+        """A folder to go on training from: its own, or a copy if another training wrote there since."""
+        if all(p.exists() and p.read_bytes() == x for p, x in self._files.items()):
+            return self.path
+        if self._copy is None:
+            self._copy = tempfile.TemporaryDirectory(prefix="bourbon-")
+            for p, x in self._files.items():
+                (Path(self._copy.name) / p.name).write_bytes(x)
+        return Path(self._copy.name)
 
     def record(self, out=None, seconds=10, seed=1, **video):
         """Save a clip of the trained policy; .html (default) or .mp4. The options are those of bourbon.record()."""
@@ -273,17 +274,20 @@ class _Ending:
 
     def __init__(self, act, verbose):
         self._act, self._say, self._hit, self._mine = act, verbose, False, False
+        self.saving = False  # From then on it is only noted.
 
     def _handle(self, *_):
         if not self._hit:
             self._hit = True
-            self._act()
+            if not self.saving:
+                self._act()
 
     def __enter__(self):
         # A handler of the program itself stays in charge.
         self._mine = threading.current_thread() is threading.main_thread() and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
         if self._mine:
             signal.signal(signal.SIGTERM, self._handle)
+        return self
 
     def __exit__(self, *_):
         if self._mine:
@@ -297,14 +301,6 @@ class _Ending:
 
 def _interrupt():
     raise KeyboardInterrupt
-
-
-def _stamp(path):
-    try:
-        x = path.stat()
-        return x.st_mtime_ns, x.st_size, x.st_ino
-    except OSError:
-        return None
 
 
 def _saved_roles(folder):
@@ -526,7 +522,8 @@ def _train_env(task, iterations, num_envs, dir, resume, live, record, record_eve
     if verbose and not dir and path.name != env.name:
         print(f"runs/{env.name} holds an earlier run; this one goes to {path}")
     if not resume or resume.resolve() not in (path.resolve(), *(path.resolve() / _file(r) for r in learners)):
-        old = [n for n in map(_keep, (path / f for f in (*map(_file, learners), "log.csv"))) if n]
+        # Also those of other roles, or of a training without roles.
+        old = [n for n in map(_keep, (*sorted(p for p in path.glob("*.policy") if p.stem.isidentifier()), path / "log.csv")) if n]
         if old and verbose:
             print(f"{path} holds an earlier run; kept its files as {', '.join(old)}")
     view = Live(live, env.name, env.roles) if live is not None else None
@@ -558,7 +555,7 @@ def _train_env(task, iterations, num_envs, dir, resume, live, record, record_eve
             saving.start()
 
     log = _Log(path / "log.csv", resume)
-    with _Ending(_interrupt, verbose):
+    with _Ending(_interrupt, verbose) as ending:
         try:
             obs, saved = env.reset(), time.monotonic()
             pace = _Pace(iterations, minutes)
@@ -605,8 +602,9 @@ def _train_env(task, iterations, num_envs, dir, resume, live, record, record_eve
         except KeyboardInterrupt:
             stopped = True
         finally:
-            log.close()
+            ending.saving = True
             save()
+            log.close()
             if saving:
                 saving.join()
             if view:

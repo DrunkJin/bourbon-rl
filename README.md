@@ -208,6 +208,7 @@ newest. Any saved policy can be recorded later: `bourbon record biped runs/biped
 
 ```sh
 cargo build --release
+cc examples/pendulum.c -Icrates/capi/include -Ltarget/release -lbourbon_core -Wl,-rpath,$PWD/target/release -lm -o pendulum
 clang++ -std=c++17 examples/train.cpp -Icrates/capi/include \
     -Ltarget/release -lbourbon_core -Wl,-rpath,$PWD/target/release -o train
 ```

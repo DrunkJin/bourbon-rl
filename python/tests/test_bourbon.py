@@ -555,8 +555,12 @@ def test_a_resumed_run_keeps_its_log_and_a_wrong_network_is_explained(tmp_path):
     run = bb.train(plain, 2, dir=tmp_path, **o)
     bb.train(plain, 1, dir=tmp_path, resume=run, **o)
     assert rows() == ["iteration", "1.0", "2.0", "3.0"]
-    bb.train(measured, 1, dir=tmp_path, resume=run, **o)  # Has one column more.
-    assert rows() == ["iteration", "4.0"] and len(rows("log-1.csv")) == 4
+    more = bb.train(plain, 1, dir=tmp_path, resume=tmp_path, **o)
+    assert rows() == ["iteration", "1.0", "2.0", "3.0", "4.0"]
+    bb.train(measured, 1, dir=tmp_path, resume=more, **o)  # Has one column more.
+    assert rows() == ["iteration", "5.0"] and len(rows("log-1.csv")) == 5
+    bb.train(plain, 1, dir=tmp_path, resume=run, **o)  # Not from what the others wrote there.
+    assert rows() == ["iteration", "3.0"] and (tmp_path / "latest-1.policy").exists()
     with pytest.raises(bb.Error, match=r"hidden=\(64, 64\), not \(32,\)"):
         bb.train(plain, 1, dir=tmp_path / "b", resume=run, hidden=(32,), **o)
     with pytest.raises(bb.Error, match="takes 2 observations and gives 1 outputs, but this task has 5 and 1"):
@@ -1286,6 +1290,50 @@ print("goes on")
     assert bb.Policy(tmp_path / "run").act_dim == 1
 
 
+def test_a_request_to_end_while_saving_waits_for_it(tmp_path, monkeypatch):
+    train = sys.modules["bourbon.train"]
+    saved, killed, close = [], [], train._Log.close
+
+    def closing(log):
+        signal.raise_signal(signal.SIGTERM)
+        close(log)
+        saved.append((tmp_path / "latest.policy").stat().st_size)
+    monkeypatch.setattr(train._Log, "close", closing)
+    monkeypatch.setattr(train.os, "kill", lambda *a: killed.append(a))
+    run = bb.train(cart(), 2, dir=tmp_path, num_envs=8, horizon=8, verbose=False)
+    assert saved and killed and bb.train(cart(), 1, dir=tmp_path / "b", resume=run, num_envs=8, horizon=8,
+                                         verbose=False).history[-1]["iteration"] == 3
+
+
+def test_a_wrong_camera_angle_leaves_the_last_one(tmp_path):
+    w = bb.World()
+    w.body("a", at=(0, 0, 1), free=True).sphere(.1, mass=1)
+    r = bb.Sim(w).recorder()
+    r.push()
+    with pytest.raises(bb.Error, match="pitch between"):
+        r.look(pitch=2)
+    r.look(distance=5)
+    assert '"dist":5,"yaw":-1,"pitch":0.3' in open(r.save(tmp_path / "a.html")).read()
+
+
+def test_native_functions_take_no_nan():
+    w = bb.World(gravity=(0, 0, np.nan))
+    w.body("a", at=(0, 0, 1), free=True).sphere(.1, mass=1)
+    with pytest.raises(bb.Error, match="must be a finite number, got NaN"):
+        bb.Sim(w)
+    with pytest.raises(ValueError, match="a role cannot be named 'latest'"):
+        bb.task(bb.World(), roles={"latest": 1, "b": 1})
+
+
+def test_built_in_tasks_keep_an_earlier_run_in_the_same_folder(tmp_path):
+    o = dict(num_envs=16, verbose=False, dir=tmp_path)
+    run = bb.train("cartpole", 1, **o)
+    bb.train("cartpole", 2, resume=run, **o)
+    assert not (tmp_path / "latest-1.policy").exists() and len((tmp_path / "log.csv").read_text().splitlines()) == 4
+    bb.train("cartpole", 1, **o)
+    assert (tmp_path / "latest-1.policy").exists() and len((tmp_path / "log.csv").read_text().splitlines()) == 2
+
+
 def test_an_open_page_hears_that_the_training_is_done():
     from bourbon.train import Live
     live, heard = Live("0", "x"), []
@@ -1327,6 +1375,8 @@ def test_urdf_says_what_it_leaves_out():
     assert bb.load_urdf(robot(kind="fixed")).efforts == {}
     with pytest.raises(ValueError, match="xacro file; expand it first"):
         bb.load_urdf(robot(link='<inertial><mass value="${m}"/></inertial>'))
+    with pytest.raises(ValueError, match="link 'b': <inertial> needs a <mass> and an <inertia>"):
+        bb.load_urdf(robot(link='<inertial><mass value="1"/></inertial>'))
     with pytest.raises(ValueError, match="2 links named 'a'"):
         bb.load_urdf(robot(name="a"))
     with pytest.raises(ValueError, match="link 'b': expected a number, not 'x'"):
@@ -1376,6 +1426,8 @@ def test_check_follows_values_through_each_other():
     assert "self.a keeps" in found and "self.z keeps" in found
 
     def reward(self, s):  # Only one of the two is read before it is written.
+        self.log = []
+        self.log.append(self.log)
         last, self.prev = getattr(self, "prev", 0), s.q[:, 0].copy()
         self.zone = np.abs(last) + s.q[:, 0]
         return self.zone

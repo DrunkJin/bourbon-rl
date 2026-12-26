@@ -111,8 +111,9 @@ class Recorder:
         """Place the camera: angle around z, angle above the ground (radians), and distance (m). None keeps one."""
         if distance is not None and not distance > 0:
             raise ValueError(f"the distance of the camera must be more than 0, not {distance!r}")
-        self._angles = tuple(old if x is None else float(x) for x, old in zip((yaw, pitch), self._angles))
-        lib.rl_recorder_look(self._h, *self._angles, distance or 0.0)
+        angles = tuple(old if x is None else float(x) for x, old in zip((yaw, pitch), self._angles))
+        lib.rl_recorder_look(self._h, *angles, distance or 0.0)
+        self._angles = angles
 
     def save(self, path, width=640, height=360, distance=None, threads=0):
         """Write .html (interactive 3D replay) or .mp4, chosen by the file name. Width and height are for .mp4."""
@@ -640,6 +641,8 @@ def task(world, control_hz=50, seconds=10, agents=1, roles=None):
             raise ValueError("use either `agents` or `roles`, not both")
         if not isinstance(roles, dict) or not roles or any(not isinstance(k, str) or not k.isidentifier() for k in roles):
             raise ValueError(f"roles must map simple names to player counts, as in {{\"tagger\": 1, \"runner\": 2}}, not {roles!r}")
+        if "latest" in roles:
+            raise ValueError("a role cannot be named 'latest': tasks without roles save their policy under that name")
         if any(int(n) != n or n < 1 for n in roles.values()):
             raise ValueError("every role needs at least one player")
 

@@ -92,11 +92,23 @@ pub fn train(
     make(task)?;
     let mut trainer = Trainer::new(|| envs::make(task).unwrap(), o.config.clone());
     if let Some(p) = &o.resume {
+        let p = if p.is_dir() { &p.join("latest.policy") } else { p };
         trainer.resume(p).map_err(|e| format!("cannot resume from {}: {e}", p.display()))?;
     }
     // Only now: a run that cannot start leaves no empty folder.
     let dir = o.dir.clone().unwrap_or_else(|| fresh_dir(task));
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let same = |a: &Path| a.canonicalize().ok() == dir.canonicalize().ok();
+    if !o.resume.as_ref().is_some_and(|p| same(p) || p.parent().is_some_and(|p| same(if p == Path::new("") { Path::new(".") } else { p }))) {
+        // An earlier run in this folder stays, under other names.
+        for (name, end) in [("latest", "policy"), ("log", "csv")] {
+            let file = dir.join(format!("{name}.{end}"));
+            if file.exists() {
+                let free = (1..).map(|k| dir.join(format!("{name}-{k}.{end}"))).find(|p| !p.exists()).unwrap();
+                std::fs::rename(&file, &free).map_err(|e| format!("cannot rename {}: {e}", file.display()))?;
+            }
+        }
+    }
     let mut log = Log::open(&dir)?;
     let live = o.live.as_deref().map(|at| Live::start(at, task, &[])).transpose()?;
     if let Some(l) = &live {
@@ -117,7 +129,7 @@ pub fn train(
         log.write(&stats)?;
         let last = i == o.iterations;
         let stopped = !report(&stats);
-        if i % 25 == 0 || last || stopped {
+        if i == 1 || i % 25 == 0 || last || stopped {
             save(&trainer)?;
         }
         if let Some(c) = &clips {

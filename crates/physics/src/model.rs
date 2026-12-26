@@ -679,7 +679,7 @@ impl Model {
         }
         for j in &self.joints {
             let ok = subtree[j.body] > 0.0 || (j.armature > 0.0 && j.kind != JointKind::Free);
-            assert!(ok, "body {} moves but has no mass; give a geom mass or call set_mass", j.body);
+            assert!(ok, "body {} moves but has no mass; give a geom mass or set that of the body", j.body);
         }
         self.find_shaky();
         if let Some(d) = Tree::<f64>::idle_coordinate(&self) {

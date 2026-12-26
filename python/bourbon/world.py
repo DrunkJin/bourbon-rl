@@ -552,6 +552,8 @@ def load_urdf(source, floating=True, at=(0, 0, 0), skip_meshes=False, cylinders=
         if i is not None:
             com, q = origin(i)
             t = i.find("inertia")
+            if t is None or i.find("mass") is None:
+                raise ValueError(f"{now[0]}: <inertial> needs a <mass> and an <inertia>")
             xx, yy, zz, xy, xz, yz = (number(t, k, 0.0) for k in
                                       ("ixx", "iyy", "izz", "ixy", "ixz", "iyz"))
             rot = _matrix(q)
