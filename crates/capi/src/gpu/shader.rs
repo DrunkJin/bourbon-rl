@@ -302,7 +302,9 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     let move_at = nu + if extras.wrench { 6 * nb } else { 0 };
     let inputs = move_at + if extras.bases { 6 * still.len() } else { 0 };
     let struck_at = 13 * nb + 4 * touches.len() + 2 + m.nq + nv;
-    let left_at = struck_at + 1;
+    let flight_at = struck_at + 1;
+    let afloat = floating(m).len();
+    let left_at = flight_at + 3 * afloat;
     let outputs = left_at + 1;
 
     let two = m.pairs.iter().any(|p| [p.0, p.1].iter().all(|g| !chains[m.geoms[*g].body].is_empty()));
@@ -328,7 +330,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     let looks = if (0..m.pairs.len()).any(|i| ints[pairs + 8 * i + 7] != 0) { LOOKS } else { 1 };
     for (name, x) in [
         ("DT", m.dt), ("ERP", 0.2), ("SLOP", 5e-4), ("MAX_PUSH", 1.0), ("BOUNCE_SPEED", 0.2), ("ROUND", 100.0), ("MARGIN", 0.01),
-        ("TOUCH", 1e-3), ("SPAN", span), ("SLOW", physics::SLOW), ("HURRY", physics::HURRY), ("COAST", m.coast), ("CLOSE", physics::CLOSE), ("MUCH", physics::MUCH), ("PUSH_ERROR", physics::PUSH_ERROR), ("PUSH_LEAST", physics::PUSH_LEAST),
+        ("TOUCH", 1e-3), ("SPAN", span), ("SLOW", physics::SLOW), ("HURRY", physics::HURRY), ("COAST", m.coast), ("CLOSE", physics::CLOSE), ("MUCH", physics::MUCH), ("PUSH_ERROR", physics::PUSH_ERROR), ("PUSH_LEAST", physics::PUSH_LEAST), ("PUSH_TURN", physics::PUSH_TURN), ("PUSH_SLIDE", physics::PUSH_SLIDE),
         ("TOLERANCE", TOLERANCE * (g * m.dt).max(1e-3)),
     ] {
         writeln!(s, "const {name} = {};", f(x)).unwrap();
@@ -337,7 +339,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         ("NQ", m.nq), ("NV", nv), ("NW", nv.max(1)), ("NPAIRS", m.pairs.len()), ("MAXC", most), ("WIDTH", width),
         ("DEPTH", deepest), ("NBASE", 13 * still.len()), ("NTOUCH", touches.len()), ("CHAIN", 0),
         ("LROW", lrow), ("PAIRS", pairs), ("PAIRF", 0), ("GEOMS", geom_at), ("COUNT", count_at),
-        ("KEYS", key_at), ("BASES", bases_at), ("LEFT", left_at), ("STRUCK", struck_at), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb), ("STACKED", STACKED),
+        ("KEYS", key_at), ("BASES", bases_at), ("LEFT", left_at), ("STRUCK", struck_at), ("FLIGHTS", flight_at), ("NFLOAT", afloat), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb), ("STACKED", STACKED),
         ("PUSH_ITERATIONS", m.solver_iterations.div_ceil(4 * PASSES).max(1)),
         ("NLIMIT", limited.len()), ("NDRY", dry.len()), ("LIMITS", limit_at), ("LIMITF", limit_f), ("LWIDTH", limit_width),
         ("TREE", tree_at), ("LOOKS", looks), ("CIRCLES", 1), ("NSPIN", m.spins.len()), ("NFLIGHT", m.spins.len() + links.len()), ("NTREE", trees.iter().max().map_or(1, |t| t + 1)),
@@ -359,6 +361,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         m.nq.max(1), nonzero.max(1), geoms.len().max(1), geoms.len().max(1), touches.len().max(1), if bouncy(m) { nv.max(1) } else { 1 }, (m.spins.len() + links.len()).max(1),
         (13 * still.len()).max(1),
     ).unwrap();
+    writeln!(s, "var<private> flies: bool;\nvar<private> flight: array<vec3f, {0}>;\nvar<private> drift: array<vec3f, {0}>;\nvar<private> lag: array<vec3f, {0}>;", afloat.max(1)).unwrap();
     for i in m.shaky.iter().map(|s| s.joint) {
         writeln!(s, "var<private> held{i}: f32;\nvar<private> look{i}: f32;").unwrap();
     }
@@ -447,6 +450,15 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     ints.push(0);
     floats.push(0.0);
     Ok(Shader { source: s, ints, floats, state, outputs, inputs, contacts: most, possible: possible.max(1), touches, still, coasts })
+}
+
+/// Trees of several bodies on a free one: the tree, the first coordinate of that body, and the mass.
+fn floating(m: &Model) -> Vec<(usize, usize, f64)> {
+    m.joints.iter().filter(|j| j.kind == JointKind::Free && !m.spinning[j.body]).map(|j| {
+        let t = m.tree_of(j.vadr);
+        let mass = (1..m.bodies.len()).filter(|&b| m.body_last_dof[b].is_some_and(|d| m.tree_of(d) == t)).map(|b| m.bodies[b].mass).sum();
+        (t, j.vadr, mass)
+    }).collect()
 }
 
 /// Can anything bounce?
@@ -738,6 +750,11 @@ impl Writer<'_> {
             }
         }
         s.push_str(&after);
+        if self.coasts() {
+            for (n, (_, d, _)) in floating(m).iter().enumerate() {
+                writeln!(s, "    lag[{n}] = vec3f(o{d}, o{}, o{});", d + 1, d + 2).unwrap();
+            }
+        }
         for (i, a) in m.actuators.iter().enumerate() {
             let j = &m.joints[a.joint];
             let ctrl = format!("inp[{i}u * par.n + env]");
@@ -932,7 +949,8 @@ impl Writer<'_> {
         let ahead = |d: usize| springs.iter().find(|x| x.1 == d).map_or(String::new(), |x| format!(" + DT * look{} * lean[{d}]", x.0));
         // What a tree has, what `part` has of it, and half of what the latter changes in a step.
         writeln!(s, "var<private> cross_of: array<f32, {n}>;\nvar<private> over_of: array<f32, {n}>;\nvar<private> left_of: array<f32, {n}>;\nvar<private> half_of: array<f32, {n}>;").unwrap();
-        s.push_str("fn weigh(all: bool) {\n    let e = measure(all);\n    let pull = draw(drawn);\n    rods();\n");
+        s.push_str("fn weigh(level: u32) {\n    let e = measure(level > 0u);\n    let pull = draw(drawn);\n    rods();\n");
+        self.about_centers(s, &trees);
         for t in 0..n {
             writeln!(s, "    cross_of[{t}] = -DT * e.falls[{t}]; half_of[{t}] = 0.0;").unwrap();
         }
@@ -974,7 +992,7 @@ impl Writer<'_> {
             }
         }
         let each = |s: &mut String, of: &str| (0..n).for_each(|t| s.push_str(&of.replace("[t]", &format!("[{t}]"))));
-        s.push_str("    weigh(false);\n    var over = false;\n");
+        s.push_str("    weigh(0u);\n    var over = false;\n");
         each(s, "    wary[t] = wary[t] && over_of[t] > 0.0;\n    over = over || wary[t];\n");
         s.push_str("    if !over { return; }\n");
         // Other velocities cannot take back what is in the springs by now. Along the way from the old pose their energy is convex.
@@ -993,9 +1011,9 @@ impl Writer<'_> {
                             back[t] = x * (1.0 + (1.0 - x) * own_of[t] / (gain + own_of[t]));\n            moved = true;\n        }\n    }\n");
         s.push_str("    if !moved { break; }\n");
         to_then(s, &|t| format!("back[{t}]"));
-        s.push_str("    weigh(false);\n    }\n");
+        s.push_str("    if NFLOAT > 0u { settle_flight(); }\n    weigh(0u);\n    }\n");
         // The largest share that keeps to the energy. Where even none of it is not enough, all joints give.
-        writeln!(s, "    for (var all = 0u; all < 2u; all++) {{\n    var share: array<f32, {n}>;\n    var short = false;").unwrap();
+        writeln!(s, "    for (var level = 0u; level < 3u; level++) {{\n    var share: array<f32, {n}>;\n    var short = false;").unwrap();
         each(s, "    share[t] = 1.0;\n    if wary[t] {\n        let k = own_of[t]; let c = half_of[t];\n        if k > 0.0 && k - 2.0 * c > left_of[t] {\n\
                             share[t] = clamp((c + sqrt(max(c * c + k * left_of[t], 0.0))) / k, -1.0, 1.0);\n        }\n\
                         wary[t] = left_of[t] + c * c / max(k, 1e-30) < -1e-5 * abs(budget[t]);\n        short = short || wary[t];\n    }\n");
@@ -1004,7 +1022,64 @@ impl Writer<'_> {
                 writeln!(s, "    v[{d}] -= (1.0 - share[{t}]) * part[{d}];").unwrap();
             }
         }
-        s.push_str("    if !short || all == 1u { break; }\n    weigh(true);\n    }\n");
+        s.push_str("    if !short || level == 2u { break; }\n    weigh(level + 1u);\n    }\n");
+        s.push_str("}\n");
+    }
+
+    /// The last level of weigh(): `part` is what trees do about their center of mass. See `Tree::part_about_center`.
+    fn about_centers(&self, s: &mut String, trees: &[usize]) {
+        let (m, floats) = (self.m, floating(self.m));
+        s.push_str("    if level == 2u {\n");
+        for (n, t) in trees.iter().enumerate() {
+            let dofs: Vec<usize> = (0..m.nv).filter(|&d| m.tree_of(d) == *t).collect();
+            dofs.iter().for_each(|d| writeln!(s, "        part[{d}] = v[{d}];").unwrap());
+            writeln!(s, "        own_of[{n}] = e.kinetic[{n}];").unwrap();
+            if let Some((_, root, mass)) = floats.iter().find(|x| x.0 == *t) {
+                for d in *root..root + 3 {
+                    write!(s, "        let p{d} = heavy[{d}] * v[{d}]").unwrap();
+                    let mut at = 0;
+                    for k in (0..m.nv).filter(|&k| trees.contains(&m.tree_of(k))) {
+                        for i in std::iter::successors(m.dof_parent[k], |i| m.dof_parent[*i]) {
+                            if k == d {
+                                write!(s, " + both[{at}] * v[{i}]").unwrap();
+                            } else if i == d {
+                                write!(s, " + both[{at}] * v[{k}]").unwrap();
+                            }
+                            at += 1;
+                        }
+                    }
+                    writeln!(s, ";\n        part[{d}] -= {0} * p{d}; own_of[{n}] -= {0} * p{d} * p{d};", f(1.0 / mass)).unwrap();
+                }
+            }
+        }
+        s.push_str("    }\n");
+    }
+
+    /// Bodies on joints move apart by no more than what holds for their joints: see `Sim::bound_shift` of the physics crate.
+    fn rein(&self, s: &mut String) {
+        let m = self.m;
+        let joints: Vec<_> = m.joints.iter().filter(|j| !m.spinning[j.body]).collect();
+        writeln!(s, "const CHAINED = {};\nfn rein(largest: f32) {{", !joints.is_empty()).unwrap();
+        if !joints.is_empty() {
+            s.push_str("    velocities();\n");
+            for t in 0..joints.iter().map(|j| m.tree_of(j.vadr) + 1).max().unwrap() {
+                let own: Vec<_> = joints.iter().filter(|j| m.tree_of(j.vadr) == t).collect();
+                if own.is_empty() {
+                    continue;
+                }
+                s.push_str("    {\n        var most = 1.0;\n");
+                for j in own {
+                    match j.kind {
+                        JointKind::Hinge => writeln!(s, "        most = max(most, abs(v[{}]) * (DT / PUSH_TURN));", j.vadr).unwrap(),
+                        JointKind::Slide => writeln!(s, "        most = max(most, abs(v[{}]) / (PUSH_SLIDE * largest));", j.vadr).unwrap(),
+                        JointKind::Free => (j.vadr + 3..j.vadr + 6).for_each(|d| writeln!(s, "        most = max(most, abs(v[{d}]) * (DT / PUSH_TURN));").unwrap()),
+                    }
+                }
+                s.push_str("        if most > 1.0 {\n");
+                (0..m.nv).filter(|&d| m.tree_of(d) == t).for_each(|d| writeln!(s, "            w[{d}] /= most;").unwrap());
+                s.push_str("        }\n    }\n");
+            }
+        }
         s.push_str("}\n");
     }
 
@@ -1135,6 +1210,8 @@ impl Writer<'_> {
         }
         s.push_str("fn own_motion() {\n    energy = 0.0; work = 0.0;\n");
         self.kinematics(s, true);
+        let floats = floating(m);
+        (0..floats.len()).for_each(|n| writeln!(s, "    drift[{n}] = vec3f();").unwrap());
         let bodies: Vec<usize> = (1..m.bodies.len()).filter(|&b| !self.chains[b].is_empty() && !m.spinning[b]).collect();
         for &b in &bodies {
             let body = &m.bodies[b];
@@ -1144,6 +1221,9 @@ impl Writer<'_> {
             writeln!(s, "    var i{b} = offset(m{b}, com{b}) + r{b} * mat3x3f({}, {}, {}) * transpose(r{b});", v3s(i[0]), v3s(i[1]), v3s(i[2])).unwrap();
             writeln!(s, "    let na{b} = i{b} * va{b} + cross(h{b}, vl{b});\n    let nl{b} = m{b} * vl{b} + cross(va{b}, h{b});").unwrap();
             writeln!(s, "    energy += dot(va{b}, na{b}) + dot(vl{b}, nl{b});").unwrap();
+            if let Some(n) = floats.iter().position(|x| x.0 == m.tree_of(self.chains[b][0])) {
+                writeln!(s, "    drift[{n}] += {} * nl{b};", f(1.0 / floats[n].2)).unwrap();
+            }
             writeln!(s, "    var fa{b} = i{b} * aa{b} + cross(h{b}, al{b}) + cross(va{b}, na{b}) + cross(vl{b}, nl{b});").unwrap();
             writeln!(s, "    var fl{b} = m{b} * al{b} + cross(aa{b}, h{b}) + cross(va{b}, nl{b});").unwrap();
         }
@@ -1570,13 +1650,23 @@ impl Writer<'_> {
     /// must not have more of it in the pose at the end of the step: see `Sim::keep_struck` of the physics crate.
     fn strike(&self, s: &mut String) {
         let m = self.m;
-        s.push_str("fn strike() {\n    struck = 0.0;\n");
+        s.push_str("fn strike(coasting: bool) {\n    struck = 0.0; flies = false;\n");
         if self.coasts() {
-            s.push_str("    if nc == 0u && !limited { return; }\n    var most = 0.0;\n");
+            let floats = floating(m);
+            if floats.is_empty() {
+                s.push_str("    if nc == 0u && !limited { return; }\n");
+            }
+            s.push_str("    var most = 0.0;\n");
             for d in &m.turning {
                 writeln!(s, "    most = max(most, abs(v[{d}]));").unwrap();
             }
+            if !floats.is_empty() {
+                self.remember_flight(s, &floats);
+            }
             s.push_str("    if !(most * DT > HURRY) { return; }\n");
+            if !floats.is_empty() {
+                s.push_str("    flies = true;\n    if nc == 0u && !limited { return; }\n");
+            }
             let own: Vec<usize> = (0..m.nv).filter(|&d| !m.spinning[m.dof_body[d]]).collect();
             s.push_str("    struck = credit;\n");
             own.iter().for_each(|d| writeln!(s, "    struck += w[{d}] * w[{d}];").unwrap());
@@ -1593,8 +1683,68 @@ impl Writer<'_> {
             if self.extras.coast {
                 // Less than nothing left: then no more than without impulses.
                 s.push_str("    if struck <= 0.0 { struck = unspent; }\n");
-                s.push_str("}\nfn ease() {\n    own_motion();\n    if !(energy > struck) { return; }\n    let less = sqrt(max(struck, 0.0) / energy);\n");
-                own.iter().for_each(|d| writeln!(s, "    v[{d}] *= less;").unwrap());
+                s.push_str("}\nfn ease() {\n    own_motion();\n");
+                // What the flight of the centers of mass holds stays.
+                s.push_str("    var flown = 0.0;\n");
+                for (n, (_, root, mass)) in floats.iter().enumerate() {
+                    writeln!(s, "    {{ let lacks = flight[{n}] - drift[{n}];\n    v[{root}] += lacks.x; v[{}] += lacks.y; v[{}] += lacks.z;", root + 1, root + 2).unwrap();
+                    writeln!(s, "    energy += {0} * dot(lacks, flight[{n}] + drift[{n}]);\n    flown += {0} * dot(flight[{n}], flight[{n}]); }}", f(*mass)).unwrap();
+                }
+                s.push_str("    if !(struck > 0.0 && energy > struck) { return; }\n    let less = 1.0 - sqrt(max(struck - flown, 0.0) / max(energy - flown, 1e-30));\n");
+                for d in &own {
+                    let center = floats.iter().enumerate().find(|(_, x)| (x.1..x.1 + 3).contains(d));
+                    let center = center.map_or(String::new(), |(n, x)| format!(" - flight[{n}].{}", ["x", "y", "z"][d - x.1]));
+                    writeln!(s, "    v[{d}] -= less * (v[{d}]{center});").unwrap();
+                }
+            }
+        }
+        s.push_str("}\n");
+    }
+
+    /// Velocity of the center of mass of trees that float, in the pose where all forces acted: see `Tree::remember_flight`.
+    fn remember_flight(&self, s: &mut String, floats: &[(usize, usize, f64)]) {
+        let m = self.m;
+        for (n, &(t, root, mass)) in floats.iter().enumerate() {
+            s.push_str("    {\n        var sum = vec3f();\n");
+            let dofs: Vec<usize> = (0..m.nv).filter(|&d| m.tree_of(d) == t).collect();
+            for d in &dofs {
+                if self.extras.coast {
+                    writeln!(s, "        let u{d} = v[{d}] - select(0.0, gone[{d}], coasting);").unwrap();
+                } else {
+                    writeln!(s, "        let u{d} = v[{d}];").unwrap();
+                }
+            }
+            for &d in &dofs {
+                let up: Vec<usize> = std::iter::successors(m.dof_parent[d], |i| m.dof_parent[*i]).collect();
+                let low = |n: usize| self.rows[d] + up.len() - 1 - n;
+                let more: String = up.iter().enumerate().map(|(n, i)| format!(" + low[{}] * u{i}", low(n))).collect();
+                writeln!(s, "        let y{d} = (u{d}{more}) / (dinv[{d}] * dinv[{d}]);").unwrap();
+                for k in 0..3 {
+                    let axis = ["x", "y", "z"][k];
+                    if d == root + k {
+                        writeln!(s, "        sum.{axis} += y{d};").unwrap();
+                    } else if let Some(n) = up.iter().position(|&i| i == root + k) {
+                        writeln!(s, "        sum.{axis} += low[{}] * y{d};", low(n)).unwrap();
+                    }
+                }
+            }
+            writeln!(s, "        flight[{n}] = {} * (sum - {} * lag[{n}]);\n    }}", f(1.0 / mass), if self.extras.coast { "select(DT, 0.0, coasting)" } else { "DT" }).unwrap();
+        }
+    }
+
+    /// Gives it back in the pose at the end of the step. Where ease() follows, that does it.
+    fn settle_flight(&self, s: &mut String) {
+        let (m, floats) = (self.m, floating(self.m));
+        s.push_str("fn settle_flight() {\n");
+        if self.coasts() && !floats.is_empty() {
+            self.kinematics(s, false);
+            for (n, (t, root, mass)) in floats.iter().enumerate() {
+                writeln!(s, "    var lacks{n} = flight[{n}];").unwrap();
+                for b in (1..m.bodies.len()).filter(|&b| self.chains[b].first().is_some_and(|&d| m.tree_of(d) == *t)) {
+                    let body = &m.bodies[b];
+                    writeln!(s, "    lacks{n} -= {} * (vl{b} + cross(va{b}, p{b} + rot(q{b}, {})));", f(body.mass / mass), v3s(body.com)).unwrap();
+                }
+                writeln!(s, "    v[{root}] += lacks{n}.x; v[{}] += lacks{n}.y; v[{}] += lacks{n}.z;", root + 1, root + 2).unwrap();
             }
         }
         s.push_str("}\n");
@@ -1603,6 +1753,8 @@ impl Writer<'_> {
     /// Velocities from `w`, then positions.
     fn finish(&self, s: &mut String) {
         self.strike(s);
+        self.settle_flight(s);
+        self.rein(s);
         let m = self.m;
         s.push_str("fn velocities() {\n");
         (0..m.nv).for_each(|k| self.velocity(s, k));
@@ -1630,7 +1782,7 @@ impl Writer<'_> {
             }
         }
         s.push_str("}\nfn finish(coasting: bool) {\n    if pushed { velocities(); aside = v; w = true_w; }\n");
-        s.push_str("    velocities();\n    if COASTS { strike(); }\n    move_joints(true, coasting);\n    if pushed {\n");
+        s.push_str("    velocities();\n    if COASTS { strike(coasting); }\n    move_joints(true, coasting);\n    if pushed {\n");
         // A loose body keeps the velocity of its center of mass while it is moved out of another, and its
         // spin turns with it: then neither its momentum nor its energy changes.
         for (&i, com) in m.loose.iter().zip(&m.loose_com) {

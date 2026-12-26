@@ -742,6 +742,7 @@ fn move_apart() {
         jump_limits(beta, keep, 0.0);
         leap(beta, keep, 0.0);
     }
+    if CHAINED { rein(largest); }
 }
 
 /// How a geom goes on in this step if nothing touches it: the center of mass of its body, and how far turning takes any of
@@ -977,12 +978,14 @@ fn main_step(@builtin(global_invocation_id) id: vec3u) {
             if WATCHED { if look_out() { v = before; break; } }
         } else { dynamics(false); }
         advance(false);
-        if COASTS && struck > 0.0 { left -= 1u; break; }
+        if COASTS && (struck > 0.0 || flies) { left -= 1u; break; }
+        if COASTS && NFLOAT > 0u { settle_flight(); }
     }
     store();
     outputs();
-    // Half a step more stands for chains that were struck.
-    let hit = COASTS && struck > 0.0;
+    // Half a step more stands for chains that were struck, or fly with fast joints.
+    let hit = COASTS && (struck > 0.0 || flies);
+    if hit { for (var k = 0u; k < 3u * NFLOAT; k++) { outp[(FLIGHTS + k) * par.n + env] = flight[k / 3u][k % 3u]; } }
     outp[STRUCK * par.n + env] = select(0.0, struck, hit);
     outp[LEFT * par.n + env] = f32(left) + select(0.0, 0.5, hit);
 }

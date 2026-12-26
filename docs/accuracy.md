@@ -205,6 +205,16 @@ friction, gravity, or contacts (median, 1 at the start):
   2 ms, and 1.06 with 1 ms. With 4 ms it is down to 0.4 after 64 s: steps coarse for the springs lose energy. What exceeds the budget is
   taken from the motion of the springs alone, so that hits keep their momentum and joints without springs their spin. A chain hit from outside takes up what it should with fine enough steps (0.670 of the energy of the ball with 1 ms, 0.673 with
   0.1 ms), and too little with 4 ms (0.29). Chains on moving bases are not looked after.
+- **Chains that float** keep the momentum that forces and contacts leave them. The same speeds of joints have another momentum in the pose at
+  the end of a step, so the velocity of the center of mass is remembered and given back there. Chains of four balls without gravity, with joints at
+  30 rad/s, had a momentum off by 4% after 2 s (median, 4 ms), and now by 1e-12 on the CPU and 1e-5 on the graphics chip. A robot with four legs in flight, with joints at 8 rad/s, is
+  2.7 mm from where steps of 0.1 ms with `rk4` bring it after 0.4 s, instead of 4.5 mm. This costs a robot
+  2% more instructions on the CPU, and 3% of the speed on the graphics chip.
+- **Springs and contacts together**: chains that tumbled over the ground on springs up to 1000 N m/rad could end with thousands of times their energy. In
+  3,500 random worlds, 17 with more than 100 J gained more than they had at the start, the worst 145,000 times. Now 3 do, the worst 2.9 times.
+- Bodies that overlap are moved apart by no more than 0.1 rad in each joint per step. Before, a joint that hardly opened the overlap could turn by many turns.
+- Known: a stiff arm that starts inside a wall winds up its springs as it is moved out. With springs up to 1e9 N m/rad, 12 of the same 3,500 worlds gained more
+  than they had, the worst 1,170 times. Let arms start free of walls.
 - **Several servos at their limit at once** are solved together, so that arms do not shake. None of them gives more than
   its `force`, but for rounding (one part in a million, one in 100,000 on the graphics chip).
 - **Damping of servos** (`servo(damping=...)`, `kv` in MJCF) is part of the force that `force` limits. A joint with the numbers of a Panda arm

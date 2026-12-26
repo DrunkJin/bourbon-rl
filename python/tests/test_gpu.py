@@ -86,6 +86,28 @@ def test_fast_chains_keep_their_energy(floating):
     assert np.median(np.abs(a - b).max(1)) < .02
 
 
+@pytest.mark.parametrize("stiffness", [0, 1000])
+def test_floating_chains_keep_their_momentum(stiffness):
+    # The same speeds of joints have another momentum in another pose.
+    mass = np.array([0, 1, .3, .6, .2])
+    w = bb.World(dt=.004, gravity=(0, 0, 0), ground=False)
+    b = w.body("a", at=(0, 0, 0), free=True).sphere(.05, mass=1)
+    for i, axis in enumerate("yzx"):
+        b = b.body(f"a{i}", at=(.3, 0, .05)).hinge(f"j{i}", axis, stiffness=stiffness).sphere(.05, mass=mass[i + 2])
+    sims = both(w)
+    for speed in (5, 30, 100):
+        v = np.random.default_rng(1).normal(0, speed, (COPIES, sims[0].nv))
+        v[:, :3] /= 20
+        for sim, near in zip(sims, (1e-9, 1e-4)):
+            sim.write(np.ones(COPIES, bool), np.tile(sim.q0, (COPIES, 1)), v)
+            q, before = sim.read("q"), np.einsum("b,nbx->nx", mass, sim.read("linear"))
+            size = np.linalg.norm(sim.read("linear"), axis=2) @ mass
+            sim.step(substeps=250)
+            off = np.linalg.norm(np.einsum("b,nbx->nx", mass, sim.read("linear")) - before, axis=1) / size
+            assert off.max() < near, (speed, off.max())
+            assert np.abs(sim.read("q") - q).max(1).min() > .01
+
+
 def test_copies_with_fast_chains_finish_their_step():
     # Such copies stop in the middle of a step and another program goes on with them. Forces, sums, and contacts must not notice.
     w = bb.World(dt=.004)

@@ -66,6 +66,12 @@ pub struct Tree<T = f64> {
     looks: Vec<T>,
     budget: Option<Box<Budget<T>>>,
     pub(crate) budgeting: bool,
+    /// Velocity of the center of mass of trees that are free, where some joint turns: see `remember_flight`.
+    pub(crate) flight: Vec<V3<T>>,
+    pub(crate) hasty: u32,
+    /// Momentum that the motion by itself seems to take from these trees in a step, as the pose changes, and which `coast` moved.
+    lag: Vec<V3<T>>,
+    coasted: u32,
     arc: Vec<T>,
     scratch: Option<Box<Tree<T>>>,
 }
@@ -334,6 +340,10 @@ impl<T: Real> Tree<T> {
             looks: vec![],
             budget: None,
             budgeting: false,
+            flight: vec![],
+            hasty: 0,
+            lag: vec![],
+            coasted: 0,
             arc: vec![zero; nv],
             scratch: None,
             flights: {
@@ -562,6 +572,13 @@ impl<T: Real> Tree<T> {
     pub(crate) fn predict(&mut self, model: &Model, coasts: bool) {
         self.compute_bias(model, true, true);
         self.compute_mass(model);
+        self.lag.clear();
+        for f in &model.floaters {
+            let mut sum = v3(self.bias[f.root], self.bias[f.root + 1], self.bias[f.root + 2]) + model.gravity.all() * T::of(1.0 / f.per_mass);
+            f.bodies.iter().for_each(|&b| sum = sum + self.xfrc[b].0);
+            self.lag.push(sum * T::of(model.dt));
+        }
+        self.coasted = 0;
         // Applied forces. Damping is implicit; springs and servos are where they have to be: see `hold`.
         let dt = model.dt;
         let mut dv = std::mem::take(&mut self.bias);
@@ -663,6 +680,7 @@ impl<T: Real> Tree<T> {
         self.arc.fill(T::of(0.0));
         self.own.fill(T::of(0.0));
         self.coasting = true;
+        self.coasted = fast;
         // The energy at its end tells whether a step that changes much was followed closely enough.
         let close = |t: &Tree<T>| {
             let (off, most) = (t.moving_energy(model) - energy, energy * T::of(CLOSE * dt));
@@ -982,7 +1000,7 @@ impl<T: Real> Tree<T> {
         for again in 0..3 {
             let now = loaded(self, &self.q);
             let mut back = vec![T::of(0.0); model.trees];
-            let mut moved = false;
+            let mut moved = 0;
             for t in 0..model.trees {
                 for i in (0..T::N).filter(|i| active[t] >> i & 1 != 0) {
                     let (left, k, c) = split(t, i, &part, &own, (&kinetic, &potential, &cross, &pull));
@@ -992,11 +1010,11 @@ impl<T: Real> Tree<T> {
                         // A little more than that, so that some speed is left.
                         let x = if again == 2 { 1.0 } else { (over / gain).min(1.0) };
                         back[t].set_lane(i, x * (1.0 + (1.0 - x) * k / (gain + k)));
-                        moved = true;
+                        moved |= 1 << i;
                     }
                 }
             }
-            if !moved {
+            if moved == 0 {
                 break;
             }
             for s in model.shaky.iter().filter(|s| s.pull > 0.0) {
@@ -1004,11 +1022,14 @@ impl<T: Real> Tree<T> {
                 self.q[q] = self.q[q] + back[s.tree] * (then[q] - self.q[q]);
             }
             self.forward(model, None);
+            self.restore_flight(model, moved);
             (kinetic, potential, cross, pull) = measure(self);
             (part, own) = self.part_of_joints(model, false);
         }
         // The largest share of that part that keeps to the energy. Where even none of it is not enough, all joints give.
-        for all in [false, true] {
+        // In steps so coarse that the whole chain turns far, forces of springs leave another energy in the pose at the end than
+        // in the one where they act. No joint can take that back, so then all but the flight of the center of mass gives.
+        for level in 0..3 {
             let mut short = vec![0; model.trees];
             for t in 0..model.trees {
                 for i in (0..T::N).filter(|i| active[t] >> i & 1 != 0) {
@@ -1024,13 +1045,13 @@ impl<T: Real> Tree<T> {
                     short[t] |= (lacks as u32) << i;
                 }
             }
-            if all || short.iter().all(|&m| m == 0) {
+            if level == 2 || short.iter().all(|&m| m == 0) {
                 break;
             }
             active = short;
             self.forward(model, None);
             (kinetic, potential, cross, pull) = measure(self);
-            (part, own) = self.part_of_joints(model, true);
+            (part, own) = if level == 0 { self.part_of_joints(model, true) } else { self.part_about_center(model, &kinetic) };
         }
         self.budget = Some(b);
         true
@@ -1096,6 +1117,112 @@ impl<T: Real> Tree<T> {
             let e = &mut own[model.tree_of(d)];
             *e += mass[model.row_at[d + 1] - 1] * part[d] * part[d];
             row(&mass, model, d).for_each(|(m, i)| *e += T::of(2.0) * m * part[d] * part[i]);
+        }
+        (part, own)
+    }
+
+    /// Joints keep the momentum of a chain that flies, but the same velocities of joints have another momentum in another
+    /// pose. So remember it in the one where all forces and impulses acted. Expects that pose, and the new velocities.
+    fn remember_flight(&mut self, model: &Model) {
+        self.hasty = 0;
+        if model.floaters.is_empty() {
+            return;
+        }
+        for &d in &model.turning {
+            self.hasty |= (self.v[d] * self.v[d]).above(T::of(0.0));
+        }
+        if self.hasty == 0 {
+            return;
+        }
+        self.flight.clear();
+        for (f, lag) in model.floaters.iter().zip(&self.lag) {
+            // The mass matrix M = L' D L times v is the momentum in the rows of a free body, also with what joints add to its diagonal.
+            let mut sum = [T::of(0.0); 3];
+            for &(d, up) in &f.dofs {
+                let mut y = self.v[d];
+                for (l, i) in row(&self.mass, model, d) {
+                    y = l.madd(self.v[i], y);
+                }
+                if self.coasting {
+                    // What the motion does by itself changes no momentum either.
+                    y -= self.own[d];
+                    for (l, i) in row(&self.mass, model, d) {
+                        y -= l * self.own[i];
+                    }
+                }
+                y = y * self.mass[model.row_at[d + 1] - 1];
+                // Rows start with the coordinates of the free body.
+                for (sum, l) in sum.iter_mut().zip(&self.mass[model.row_at[d]..][..up]) {
+                    *sum += *l * y;
+                }
+                if up < 3 {
+                    sum[up] += y;
+                }
+            }
+            let lag = [lag.x, lag.y, lag.z].map(|x| T::from_lanes(|i| if self.coasted >> i & 1 == 1 { 0.0 } else { x.lane(i) }));
+            self.flight.push(v3(sum[0] + lag[0], sum[1] + lag[1], sum[2] + lag[2]) * T::of(f.per_mass));
+        }
+    }
+
+    /// Give it back to `lanes` in the pose at the end of the step. Expects `forward`, and keeps it. Twice is not the same as
+    /// once to the last bit, so what happens to one lane must not reach the others.
+    pub(crate) fn restore_flight(&mut self, model: &Model, lanes: u32) {
+        let lanes = lanes & self.hasty;
+        if lanes == 0 {
+            return;
+        }
+        for (f, flight) in model.floaters.iter().zip(&self.flight) {
+            let mut sum = V3::<T>::default();
+            for &b in &f.bodies {
+                // As in `SpatialInertia::apply`.
+                let (i, v) = (&self.inertia[b], &self.body_v[b]);
+                sum = sum + v.l * i.m + v.a.cross(i.mc);
+            }
+            let lacks = *flight - sum * T::of(f.per_mass);
+            let only = |x: T| T::from_lanes(|i| if lanes >> i & 1 == 1 { x.lane(i) } else { 0.0 });
+            let lacks = v3(only(lacks.x), only(lacks.y), only(lacks.z));
+            for (k, x) in [lacks.x, lacks.y, lacks.z].into_iter().enumerate() {
+                self.v[f.root + k] += x;
+            }
+        }
+        // The same sums as in `forward`, to the last bit: whoever calls that again finds the same motion.
+        for &b in model.floaters.iter().flat_map(|f| &f.bodies) {
+            let parent = model.bodies[b].parent;
+            let (mut vel, mut acc) = (self.body_v[parent], self.body_a[parent]);
+            for j in &model.joints[model.body_joints[b].clone()] {
+                if j.kind == JointKind::Free {
+                    let v = &self.v[j.vadr..j.vadr + 6];
+                    let (lin, ang) = (v3(v[0], v[1], v[2]), v3(v[3], v[4], v[5]));
+                    vel = Sv { a: ang, l: lin + self.pose[b].p.cross(ang) };
+                    acc = acc + Sv { a: V3::ZERO.all(), l: lin.cross(ang) };
+                } else {
+                    let sv = self.s[j.vadr] * self.v[j.vadr];
+                    acc = acc + vel.cross_motion(sv);
+                    vel = vel + sv;
+                }
+            }
+            (self.body_v[b], self.body_a[b]) = (vel, acc);
+        }
+    }
+
+    /// The part of the velocities about the center of mass of each tree, if it is free, and twice its energy. The flight of
+    /// the center holds the rest. Expects `forward`, and twice the kinetic energy of each tree.
+    pub(crate) fn part_about_center(&self, model: &Model, kinetic: &[T]) -> (Vec<T>, Vec<T>) {
+        let (mut part, mut own) = (self.v.clone(), kinetic.to_vec());
+        for j in model.joints.iter().filter(|j| j.kind == JointKind::Free && !model.spinning[j.body]) {
+            let t = model.tree_of(j.vadr);
+            let (mut mass, mut momentum) = (0.0, V3::<T>::default());
+            for (b, inertia) in self.inertia.iter().enumerate().skip(1) {
+                if model.body_last_dof[b].is_some_and(|d| model.tree_of(d) == t) {
+                    mass += model.bodies[b].mass;
+                    momentum = momentum + inertia.apply(self.body_v[b]).l;
+                }
+            }
+            let flight = momentum * T::of(1.0 / mass);
+            for (k, x) in [flight.x, flight.y, flight.z].into_iter().enumerate() {
+                part[j.vadr + k] -= x;
+            }
+            own[t] -= momentum.dot(flight);
         }
         (part, own)
     }
@@ -1500,6 +1627,7 @@ impl<T: Real> Tree<T> {
     /// Move `q` along `v` to the end of the time step. With the velocities before it, along their mean, which is
     /// second-order accurate where forces hardly change.
     pub(crate) fn land(&mut self, model: &Model, start: Option<&[T]>) {
+        self.remember_flight(model);
         let (dt, half) = (model.dt, T::of(0.5));
         let mean: Option<Vec<T>> = start.map(|v0| v0.iter().zip(&self.v).map(|(a, b)| half * (*a + *b)).collect());
         let bent: Option<Vec<T>> = self.coasting.then(|| self.v.iter().zip(&self.arc).map(|(v, a)| *v + *a).collect());

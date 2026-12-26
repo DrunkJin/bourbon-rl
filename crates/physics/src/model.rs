@@ -317,6 +317,17 @@ pub struct Spin {
     pub rates: V3,
 }
 
+/// A free body with others on joints, which fly together.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Floater {
+    /// Its first coordinate.
+    pub root: usize,
+    pub per_mass: f64,
+    pub bodies: Vec<usize>,
+    /// Coordinates, and how many of the first three of the free body are above each.
+    pub dofs: Vec<(usize, usize)>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub dt: f64,
@@ -361,6 +372,8 @@ pub struct Model {
     pub chained: bool,
     /// Its coordinates that turn, and the squares of `SLOW` and `HURRY` as speeds.
     pub turning: Vec<usize>,
+    /// Free bodies with others on joints.
+    pub floaters: Vec<Floater>,
     pub(crate) slow: f64,
     pub(crate) hurry: f64,
     /// The one of `COAST` that this world gets.
@@ -442,6 +455,7 @@ impl Model {
             spinning: vec![],
             chained: false,
             turning: vec![],
+            floaters: vec![],
             slow: 0.0,
             hurry: 0.0,
             coast: COAST[0],
@@ -812,6 +826,16 @@ impl Model {
 
     /// See `Tree::coast`.
     fn find_turning(&mut self) {
+        self.floaters = self.joints.iter().filter(|j| j.kind == JointKind::Free && !self.spinning[j.body]).map(|j| {
+            let own = |d: usize| self.tree_of(d) == self.tree_of(j.vadr);
+            let bodies: Vec<usize> = (1..self.bodies.len()).filter(|&b| self.body_last_dof[b].is_some_and(own)).collect();
+            Floater {
+                root: j.vadr,
+                per_mass: 1.0 / bodies.iter().map(|&b| self.bodies[b].mass).sum::<f64>(),
+                dofs: (0..self.nv).filter(|&d| own(d)).map(|d| (d, (d - j.vadr).min(3))).collect(),
+                bodies,
+            }
+        }).collect();
         self.turning = (0..self.nv).filter(|&d| !self.spinning[self.dof_body[d]] && self.turns(d)).collect();
         // The joints that let a loose or planar body move have no damping: its robot loses energy in the others.
         let base = |j: &Joint| {

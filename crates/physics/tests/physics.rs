@@ -505,3 +505,102 @@ fn coarse_steps_do_not_drive_sprung_chains() {
     fade.sort_by(f64::total_cmp);
     assert!(fade[24] > 0.5, "{fade:?}");
 }
+
+/// A body with four legs of two links, in flight.
+fn flying_robot(dt: f64, stiffness: f64, damping: f64) -> Model {
+    let mut m = Model::new();
+    m.dt = dt;
+    m.gravity = V3::ZERO;
+    let trunk = m.body(WORLD, v3(0.0, 0.0, 0.0));
+    m.joint(trunk, Joint::free());
+    let mut add = |m: &mut Model, body: usize, shape: Shape, mass: f64, at: V3| {
+        let mut g = Geom::new(shape, mass).at(at);
+        g.collide = false;
+        m.geom(body, g);
+    };
+    add(&mut m, trunk, Shape::Box { half: v3(0.2, 0.1, 0.05) }, 5.0, V3::ZERO);
+    for (x, y) in [(-0.2, -0.12), (-0.2, 0.12), (0.2, -0.12), (0.2, 0.12)] {
+        let mut up = trunk;
+        for (at, mass) in [(v3(x, y, 0.0), 0.5), (v3(0.0, 0.0, -0.2), 0.2)] {
+            up = m.body(up, at);
+            m.joint(up, Joint::hinge(V3::Y).stiffness(stiffness).damping(damping));
+            add(&mut m, up, Shape::Capsule { r: 0.02, half: 0.1 }, mass, v3(0.0, 0.0, -0.1));
+        }
+    }
+    m
+}
+
+/// The same velocities of joints have another momentum in another pose. That is no reason to lose or gain any.
+#[test]
+fn robots_in_flight_keep_their_momentum() {
+    for (stiffness, damping) in [(0.0, 0.0), (0.0, 0.02), (20.0, 0.02), (1000.0, 0.0)] {
+        for speed in [8.0, 30.0, 80.0] {
+            let mut end = vec![];
+            for dt in [0.004, 0.0002] {
+                let mut s = sim(flying_robot(dt, stiffness, damping));
+                for d in 0..s.v.len() {
+                    s.v[d] = speed * (1.7 * d as f64 + 0.3).sin() * if d < 6 { 0.2 } else { 1.0 };
+                }
+                s.forward();
+                let (before, size) = (s.momentum().0, 7.8 * speed * 0.1);
+                for _ in 0..(0.4 / dt).round() as usize {
+                    s.step();
+                }
+                let off = (s.momentum().0 - before).norm() / size;
+                assert!(off < if dt > 0.001 { 1e-10 } else { 0.01 }, "k {stiffness} c {damping} speed {speed} dt {dt}: {off}");
+                end.push(s.tree.pose[1].p);
+            }
+            // With the momentum of the wrong pose this was 0.1 at 8 rad/s.
+            assert!(speed > 10.0 || (end[0] - end[1]).norm() < 0.02, "k {stiffness} c {damping}: {end:?}");
+        }
+    }
+}
+
+/// A ball beside its hinge hardly moves sideways when that turns: to open an overlap there took 78 rad in a step.
+#[test]
+fn an_overlap_without_a_lever_turns_no_joint_far() {
+    let mut m = Model::new();
+    m.dt = 0.004;
+    m.gravity = V3::ZERO;
+    m.geom(WORLD, Geom::new(Shape::Box { half: v3(0.5, 0.5, 0.5) }, 0.0).at(v3(0.55, 0.0, 0.0)));
+    let b = m.body(WORLD, V3::ZERO);
+    m.joint(b, Joint::hinge(V3::Y));
+    m.geom(b, Geom::new(Shape::Sphere { r: 0.1 }, 1.0).at(v3(0.0, 0.0, 1e-4)));
+    let mut s = sim(m);
+    for _ in 0..20 {
+        let q = s.q[0];
+        s.step();
+        assert!((s.q[0] - q).abs() < 0.11, "{} rad in a step", s.q[0] - q);
+    }
+}
+
+/// Chains with a stiff spring that tumble over the ground took energy from it, up to thousands of times theirs.
+#[test]
+fn sprung_chains_that_tumble_over_the_ground_gain_no_energy() {
+    let mut most: f64 = 0.0;
+    for k in 0..60 {
+        let mut m = Model::new();
+        m.dt = 0.004;
+        m.gravity = V3::ZERO;
+        m.geom(WORLD, Geom::new(Shape::Plane, 0.0));
+        let a = m.body(WORLD, v3(0.0, 0.0, 0.6));
+        m.joint(a, Joint::free());
+        m.geom(a, Geom::new(Shape::Sphere { r: 0.06 }, 0.6));
+        let b = m.body(a, v3(0.1, 0.05, 0.12));
+        m.joint(b, Joint::hinge(V3::Y).stiffness(1000.0));
+        m.geom(b, Geom::new(Shape::Capsule { r: 0.05, half: 0.1 }, 6.0));
+        let mut s = sim(m);
+        for d in 0..7 {
+            s.v[d] = 60.0 * (2.3 * (7 * k + d) as f64 + 0.7).sin() * if d < 3 { 0.1 } else { 1.0 };
+        }
+        s.v[2] = -4.0;
+        s.forward();
+        let energy = |s: &Sim| s.energy() + 500.0 * s.q[7] * s.q[7];
+        let first = energy(&s);
+        for _ in 0..200 {
+            s.step();
+            most = most.max(energy(&s) / first);
+        }
+    }
+    assert!(most < 1.5, "{most} times the energy");
+}

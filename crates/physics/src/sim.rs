@@ -29,6 +29,9 @@ const MAX_PUSH: f64 = 1.0;
 /// this part of the largest one, or moves nothing further than this (m).
 pub const PUSH_ERROR: f64 = 0.01;
 pub const PUSH_LEAST: f64 = SLOP / 100.0;
+/// So far may joints turn in a step for that (rad), and slides move, in units of the largest overlap to undo.
+pub const PUSH_TURN: f64 = 0.1;
+pub const PUSH_SLIDE: f64 = 4.0;
 /// Contacts are solved once a pass changes no contact speed by more than this part of what gravity
 /// adds in a step.
 const SOLVED: f64 = 1e-5;
@@ -921,6 +924,8 @@ impl Sim {
         self.advance_bases(dt);
         self.time += dt;
         self.forward();
+        self.tree.restore_flight(model, u32::MAX);
+        self.seen.1.clone_from(&self.tree.v);
         let push = (self.tree.budgeting && self.shifted).then(|| self.shift.iter().map(|x| x * dt).collect());
         if self.tree.budgeting && self.tree.limit(model, |t| self.work.get(t).copied().unwrap_or(0.0), push) {
             self.forward();
@@ -1476,13 +1481,17 @@ impl Sim {
     fn keep_struck(&mut self) {
         let model = self.shared_model();
         self.forward();
+        self.tree.restore_flight(model, u32::MAX);
         let mut has = vec![0.0; model.trees];
         self.tree.energy_of_trees(model, &mut has);
-        for j in model.joints.iter().filter(|j| !model.spinning[j.body]) {
-            for d in j.vadr..j.vadr + j.nv() {
+        if (0..model.trees).any(|t| self.struck[t] > 0.0 && has[t] > self.struck[t]) {
+            let (part, own) = self.tree.part_about_center(model, &has);
+            for (d, part) in part.iter().enumerate() {
                 let t = model.dof_tree[d] as usize;
                 if self.struck[t] > 0.0 && has[t] > self.struck[t] {
-                    self.tree.v[d] *= (self.struck[t] / has[t]).sqrt();
+                    // A chain that only flies has nothing to give, but may seem to by the last bit.
+                    let keep = ((self.struck[t] - (has[t] - own[t])).max(0.0) / own[t].max(1e-300)).min(1.0).sqrt();
+                    self.tree.v[d] -= (1.0 - keep) * part;
                 }
             }
         }
@@ -2675,6 +2684,33 @@ impl Sim {
             }
         }
         self.unwhiten_shift();
+        self.bound_shift(largest);
+    }
+
+    /// A contact with hardly any lever on a joint opens only by turns that its slope at the start of the step says
+    /// nothing about. Trees move apart by no more than what holds for their joints: the rest is left to the next steps.
+    fn bound_shift(&mut self, largest: f64) {
+        let model = &self.model;
+        self.sums.clear();
+        self.sums.resize(model.trees, [0.0; 2]);
+        for j in model.joints.iter().filter(|j| !model.spinning[j.body]) {
+            let most = &mut self.sums[model.dof_tree[j.vadr] as usize][0];
+            match j.kind {
+                JointKind::Hinge => *most = most.max(self.shift[j.vadr].abs() * model.dt / PUSH_TURN),
+                JointKind::Slide => *most = most.max(self.shift[j.vadr].abs() / (PUSH_SLIDE * largest)),
+                JointKind::Free => {
+                    for d in j.vadr + 3..j.vadr + 6 {
+                        *most = most.max(self.shift[d].abs() * model.dt / PUSH_TURN);
+                    }
+                }
+            }
+        }
+        for (u, &tree) in self.shift.iter_mut().zip(&model.dof_tree) {
+            let most = self.sums[tree as usize][0];
+            if most > 1.0 {
+                *u /= most;
+            }
+        }
     }
 
     /// Move the bodies by what `part` found.
@@ -3669,6 +3705,9 @@ impl Team {
             for (i, s) in sims.iter_mut().enumerate().filter(|(_, s)| s.shifted || !s.cut.is_empty() || !s.struck.is_empty()) {
                 scatter(&mut s.tree.q, &t.q, |x| x.lane(i));
                 scatter(&mut s.tree.v, &t.v, |x| x.lane(i));
+                s.tree.hasty = t.hasty >> i & 1;
+                s.tree.flight.resize(t.flight.len(), V3::ZERO);
+                scatter(&mut s.tree.flight, &t.flight, |x| v3(x.x.lane(i), x.y.lane(i), x.z.lane(i)));
                 s.cut_flights();
                 if s.shifted {
                     s.shift_bodies();
@@ -3680,6 +3719,7 @@ impl Team {
                 t.v.iter_mut().zip(&s.tree.v).for_each(|(to, x)| to.set_lane(i, *x));
             }
             t.forward(model, None);
+            t.restore_flight(model, u32::MAX);
             let push = (t.budgeting && sims.iter().any(|s| s.shifted)).then(|| {
                 let of = |s: &Sim, d: usize| if s.shifted { s.shift[d] * model.dt } else { 0.0 };
                 (0..model.nv).map(|d| Lanes::from_lanes(|i| sims.get(i).map_or(0.0, |s| of(s, d)))).collect()
