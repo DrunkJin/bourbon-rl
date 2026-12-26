@@ -76,7 +76,8 @@ struct Budget<T> {
     free: Vec<T>,
     /// Energy of each tree, and the kinetic part.
     energy: Vec<T>,
-    kinetic: Vec<T>,
+    /// What gravity loads on each joint with a spring while the others give way.
+    lean: Vec<T>,
     /// For each coordinate the pull of its springs, less the part that looks ahead, and of all else, times the time step.
     pull: Vec<T>,
     /// For each coordinate the force of motors and from outside.
@@ -836,10 +837,9 @@ impl<T: Real> Tree<T> {
             return;
         }
         b.q.clone_from(&self.q);
-        b.kinetic.clear();
-        b.kinetic.resize(model.trees, T::of(0.0));
-        self.energy_of_trees(model, &mut b.kinetic);
-        b.energy.clone_from(&b.kinetic);
+        b.energy.clear();
+        b.energy.resize(model.trees, T::of(0.0));
+        self.energy_of_trees(model, &mut b.energy);
         self.potential(model, &mut b.energy, &mut b.pull);
         b.outer = self.outer(model, true);
         // Gravity and forces from outside pull as springs do. A spring that looks ahead swings about where it balances them,
@@ -850,6 +850,14 @@ impl<T: Real> Tree<T> {
             *w -= b.outer[d];
         }
         self.slack(model, &mut b.pull);
+        // What falls by itself does not lean on the springs that carry it.
+        let all: Vec<T> = b.weight.iter().zip(&b.outer).map(|(w, f)| *w + *f).collect();
+        b.lean = self.load(model, all.clone());
+        for s in &model.shaky {
+            let d = model.joints[s.joint].vadr;
+            b.pull[d] += T::of(model.dt) * self.looks[s.joint] * (b.lean[d] - all[d]);
+            b.lean[d] -= b.outer[d];
+        }
         // Steps like these do not keep the energy but that less half the work of a step: with the energy itself every swing
         // would lose some.
         for (d, p) in b.pull.iter().enumerate() {
@@ -881,7 +889,6 @@ impl<T: Real> Tree<T> {
         }
         for t in 0..model.trees {
             b.energy[t] += work(t);
-            b.kinetic[t] += work(t);
         }
         let dt = T::of(model.dt);
         if let Some(push) = push {
@@ -915,7 +922,7 @@ impl<T: Real> Tree<T> {
             }
             for s in &model.shaky {
                 let d = model.joints[s.joint].vadr;
-                cross[s.tree] += dt * tree.looks[s.joint] * b.weight[d] * tree.v[d];
+                cross[s.tree] += dt * tree.looks[s.joint] * b.lean[d] * tree.v[d];
             }
             for (body, inertia) in tree.inertia.iter().enumerate().skip(1) {
                 if let Some(d) = model.body_last_dof[body] {
@@ -923,9 +930,17 @@ impl<T: Real> Tree<T> {
                     cross[model.tree_of(d)] -= dt * model.gravity.all().dot(v.l * inertia.m + v.a.cross(inertia.mc));
                 }
             }
-            (kinetic, potential, cross)
+            // Weight is what it was at the start of the step, near enough for the share of a part of the motion.
+            for (d, p) in pull.iter_mut().enumerate() {
+                *p -= dt * b.weight[d];
+            }
+            for s in &model.shaky {
+                let d = model.joints[s.joint].vadr;
+                pull[d] += dt * tree.looks[s.joint] * b.lean[d];
+            }
+            (kinetic, potential, cross, pull)
         };
-        let (mut kinetic, mut potential, mut cross) = measure(self);
+        let (mut kinetic, mut potential, mut cross, mut pull) = measure(self);
         for (t, m) in active.iter_mut().enumerate() {
             let has = kinetic[t] + potential[t] - cross[t];
             *m &= (has - b.energy[t]).above(T::of(0.0));
@@ -934,44 +949,148 @@ impl<T: Real> Tree<T> {
             self.budget = Some(b);
             return false;
         }
+        let (mut part, mut own) = self.part_of_joints(model, false);
+        // Twice the energy that this part must keep to, its kinetic energy, and half of its share of `cross`.
+        let split = |t: usize, i: usize, part: &[T], own: &[T], now: (&[T], &[T], &[T], &[T])| {
+            let (kinetic, potential, cross, pull) = now;
+            let c = (0..model.nv).filter(|&d| model.tree_of(d) == t).map(|d| pull[d].lane(i) * part[d].lane(i)).sum::<f64>();
+            let rest = kinetic[t].lane(i) - own[t].lane(i) - (cross[t].lane(i) - c);
+            (b.energy[t].lane(i) - potential[t].lane(i) - rest, own[t].lane(i), 0.5 * c)
+        };
         // Other velocities cannot take back what is in the springs by now. Along the way from the old pose their energy is
         // convex.
-        let mut moved = false;
-        for s in model.shaky.iter().filter(|s| s.pull > 0.0) {
-            let (t, q) = (s.tree, model.joints[s.joint].qadr);
-            for i in (0..T::N).filter(|i| active[t] >> i & 1 != 0) {
-                let least = potential[t].lane(i) - 0.25 * cross[t].lane(i).max(0.0).powi(2) / kinetic[t].lane(i).max(1e-300);
-                let over = least - b.energy[t].lane(i);
-                if over > 0.0 {
-                    let had = b.kinetic[t].lane(i).max(0.0);
-                    let part = had / (had + over + kinetic[t].lane(i).max(0.0));
-                    let old = b.q[q].lane(i);
-                    let now = self.q[q].lane(i);
-                    self.q[q].set_lane(i, old + part * (now - old));
-                    moved = true;
-                }
+        let mut then = self.q.clone();
+        for j in model.shaky.iter().filter(|s| s.pull > 0.0).map(|s| &model.joints[s.joint]) {
+            then[j.qadr] = b.q[j.qadr];
+        }
+        let loaded = |tree: &Tree<T>, q: &[T]| {
+            let mut e = vec![T::of(0.0); model.trees];
+            tree.springs(model, q, &mut e, &mut vec![T::of(0.0); model.nv]);
+            for j in model.shaky.iter().filter(|s| s.pull > 0.0).map(|s| &model.joints[s.joint]) {
+                e[model.tree_of(j.vadr)] -= T::of(2.0) * b.weight[j.vadr] * q[j.qadr];
             }
-        }
-        if moved {
-            self.forward(model, None);
-            (kinetic, potential, cross) = measure(self);
-        }
-        // The largest share of the velocities that keeps to the energy.
-        for t in 0..model.trees {
-            for i in (0..T::N).filter(|i| active[t] >> i & 1 != 0) {
-                let (k, c) = (kinetic[t].lane(i), 0.5 * cross[t].lane(i));
-                let left = b.energy[t].lane(i) - potential[t].lane(i);
-                if k > 0.0 && k - 2.0 * c > left {
-                    let share = ((c + (c * c + k * left).max(0.0).sqrt()) / k).clamp(0.0, 1.0);
-                    for d in (0..model.nv).filter(|&d| model.tree_of(d) == t) {
-                        let v = self.v[d].lane(i) * share;
-                        self.v[d].set_lane(i, v);
+            e
+        };
+        let old = loaded(self, &then);
+        for again in 0..3 {
+            let now = loaded(self, &self.q);
+            let mut back = vec![T::of(0.0); model.trees];
+            let mut moved = false;
+            for t in 0..model.trees {
+                for i in (0..T::N).filter(|i| active[t] >> i & 1 != 0) {
+                    let (left, k, c) = split(t, i, &part, &own, (&kinetic, &potential, &cross, &pull));
+                    let over = -left - c * c / k.max(1e-300);
+                    let gain = (now[t] - old[t]).lane(i);
+                    if over > 1e-9 * b.energy[t].lane(i).abs() && gain > 0.0 {
+                        // A little more than that, so that some speed is left.
+                        let x = if again == 2 { 1.0 } else { (over / gain).min(1.0) };
+                        back[t].set_lane(i, x * (1.0 + (1.0 - x) * k / (gain + k)));
+                        moved = true;
                     }
                 }
             }
+            if !moved {
+                break;
+            }
+            for s in model.shaky.iter().filter(|s| s.pull > 0.0) {
+                let q = model.joints[s.joint].qadr;
+                self.q[q] = self.q[q] + back[s.tree] * (then[q] - self.q[q]);
+            }
+            self.forward(model, None);
+            (kinetic, potential, cross, pull) = measure(self);
+            (part, own) = self.part_of_joints(model, false);
+        }
+        // The largest share of that part that keeps to the energy. Where even none of it is not enough, all joints give.
+        for all in [false, true] {
+            let mut short = vec![0; model.trees];
+            for t in 0..model.trees {
+                for i in (0..T::N).filter(|i| active[t] >> i & 1 != 0) {
+                    let (left, k, c) = split(t, i, &part, &own, (&kinetic, &potential, &cross, &pull));
+                    if k > 0.0 && k - 2.0 * c > left {
+                        let share = ((c + (c * c + k * left).max(0.0).sqrt()) / k).clamp(-1.0, 1.0);
+                        for d in (0..model.nv).filter(|&d| model.tree_of(d) == t) {
+                            let v = self.v[d].lane(i) - (1.0 - share) * part[d].lane(i);
+                            self.v[d].set_lane(i, v);
+                        }
+                    }
+                    let lacks = left + c * c / k.max(1e-300) < -1e-9 * b.energy[t].lane(i).abs();
+                    short[t] |= (lacks as u32) << i;
+                }
+            }
+            if all || short.iter().all(|&m| m == 0) {
+                break;
+            }
+            active = short;
+            self.forward(model, None);
+            (kinetic, potential, cross, pull) = measure(self);
+            (part, own) = self.part_of_joints(model, true);
         }
         self.budget = Some(b);
         true
+    }
+
+    /// What `forces` pull on the joints with springs while the other joints give way. Expects `forward`.
+    fn load(&mut self, model: &Model, mut forces: Vec<T>) -> Vec<T> {
+        let factors = (self.mass.clone(), self.inv_diag.clone());
+        self.compute_mass(model);
+        let mass = self.mass.clone();
+        let mut sprung = vec![false; model.nv];
+        model.shaky.iter().filter(|s| s.pull > 0.0).for_each(|s| sprung[model.joints[s.joint].vadr] = true);
+        let mut way = forces.clone();
+        for d in (0..model.nv).filter(|&d| sprung[d]) {
+            way[d] = T::of(0.0);
+            self.mass[model.row_at[d + 1] - 1] = T::of(f64::INFINITY);
+        }
+        self.factor(model);
+        self.solve(model, &mut way);
+        for d in 0..model.nv {
+            for (m, i) in row(&mass, model, d) {
+                match (sprung[d], sprung[i]) {
+                    (true, false) => forces[d] -= m * way[i],
+                    (false, true) => forces[i] -= m * way[d],
+                    _ => (),
+                }
+            }
+        }
+        (self.mass, self.inv_diag) = factors;
+        forces
+    }
+
+    /// The part of the velocities that impulses in the joints with springs, or in `all` joints, could take away until these
+    /// joints rest, and twice its energy for each tree. What is left moves as if they were rods: such impulses change no
+    /// momentum, and nothing that does not move with these joints. Both parts have separate energies. Expects `forward`, and
+    /// writes over the mass matrix.
+    fn part_of_joints(&mut self, model: &Model, all: bool) -> (Vec<T>, Vec<T>) {
+        self.compute_mass(model);
+        let mut sprung = vec![false; model.nv];
+        model.shaky.iter().filter(|s| s.pull > 0.0).for_each(|s| sprung[model.joints[s.joint].vadr] = true);
+        if all {
+            model.joints.iter().filter(|j| j.kind != JointKind::Free).for_each(|j| sprung[j.vadr] = true);
+        }
+        let zero = T::of(0.0);
+        let mut part = vec![zero; model.nv];
+        for d in 0..model.nv {
+            for (m, i) in row(&self.mass, model, d) {
+                match (sprung[d], sprung[i]) {
+                    (true, false) => part[i] -= m * self.v[d],
+                    (false, true) => part[d] -= m * self.v[i],
+                    _ => (),
+                }
+            }
+        }
+        let mass = self.mass.clone();
+        // Without end: these joints do not move.
+        (0..model.nv).filter(|&d| sprung[d]).for_each(|d| self.mass[model.row_at[d + 1] - 1] = T::of(f64::INFINITY));
+        self.factor(model);
+        self.solve(model, &mut part);
+        (0..model.nv).filter(|&d| sprung[d]).for_each(|d| part[d] = self.v[d]);
+        let mut own = vec![zero; model.trees];
+        for d in 0..model.nv {
+            let e = &mut own[model.tree_of(d)];
+            *e += mass[model.row_at[d + 1] - 1] * part[d] * part[d];
+            row(&mass, model, d).for_each(|(m, i)| *e += T::of(2.0) * m * part[d] * part[i]);
+        }
+        (part, own)
     }
 
     /// Twice the kinetic energy of the bodies on joints.

@@ -397,3 +397,75 @@ fn stiff_springs_in_balance_leave_a_spin_alone() {
         assert!((s.v[1] - 4.0).abs() < 1e-9, "{}", s.v[1]);
     }
 }
+
+/// Weights that hang on a spring and fall freely by themselves, an overlap under gravity, and a servo at its limit.
+#[test]
+fn what_no_spring_moves_keeps_its_spin() {
+    for case in 0..4 {
+        let mut m = Model::new();
+        m.dt = 0.01;
+        m.gravity = v3(0.0, 0.0, if case < 2 { -10.0 } else { 0.0 });
+        let ball = |m: &mut Model, b| m.geom(b, Geom::new(Shape::Sphere { r: 0.02 }, 1.0).friction(0.0));
+        let a = m.body(WORLD, V3::ZERO);
+        let z = m.joint(a, Joint::slide(V3::Z).stiffness(if case == 3 { 100.0 } else { 1e5 }));
+        let mut b = a;
+        if case == 0 || case == 2 {
+            ball(&mut m, a);
+            b = m.body(a, V3::ZERO);
+            m.joint(b, Joint::slide(V3::Z));
+        }
+        m.joint(b, Joint::hinge(V3::Z));
+        ball(&mut m, b);
+        if case == 1 {
+            m.geom(WORLD, Geom::new(Shape::Plane, 0.0));
+        }
+        if case == 3 {
+            m.actuator(z, Drive::Position { kp: 20000.0 }, 10.0);
+        }
+        let mut s = sim(m);
+        let last = s.v.len() - 1;
+        s.q[0] = if case == 3 { 0.001 } else { 0.0 };
+        s.v.fill(0.01);
+        s.v[0] = if case == 3 { -1.0 } else { 0.01 };
+        s.v[last] = 4.0;
+        for _ in 0..10 {
+            if case == 2 {
+                s.xfrc[1].0 = v3(0.0, 0.0, -10.0);
+                s.xfrc[2].0 = v3(0.0, 0.0, -10.0);
+            }
+            s.step();
+        }
+        assert!((s.v[last] - 4.0).abs() < 1e-9, "case {case}: {}", s.v[last]);
+    }
+}
+
+/// Springs and servos are inner forces: a hit of a chain that flies keeps the momentum.
+#[test]
+fn hits_of_sprung_chains_in_flight_keep_the_momentum() {
+    let mut m = Model::new();
+    m.dt = 0.01;
+    m.gravity = V3::ZERO;
+    let ball = |r: f64, collide: bool| {
+        let mut g = Geom::new(Shape::Sphere { r }, 1.0).friction(0.0).bounce(1.0);
+        g.collide = collide;
+        g
+    };
+    let a = m.body(WORLD, V3::ZERO);
+    m.joint(a, Joint::free());
+    m.geom(a, ball(0.02, false));
+    let b = m.body(a, V3::ZERO);
+    let x = m.joint(b, Joint::slide(V3::X).stiffness(100.0));
+    m.geom(b, ball(0.05, true));
+    let c = m.body(WORLD, v3(0.101, 0.0, 0.0));
+    m.joint(c, Joint::slide(V3::X));
+    m.geom(c, ball(0.05, true));
+    m.actuator(x, Drive::Position { kp: 20000.0 }, 10.0);
+    let mut s = sim(m);
+    s.q[7] = 0.001;
+    (s.v[0], s.v[6]) = (4.0, 3.0);
+    for _ in 0..50 {
+        s.step();
+        let p = 2.0 * s.v[0] + s.v[6] + s.v[7];
+        assert!((p - 11.0).abs() < 1e-9, "{p}");
+    }
+}

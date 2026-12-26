@@ -894,8 +894,8 @@ impl Writer<'_> {
         if !self.extras.coast {
             return;
         }
-        writeln!(s, "var<private> thrust: array<f32, NW>;\nvar<private> weight: array<f32, NW>;\nvar<private> kinetic: array<f32, {n}>;\nvar<private> stored: array<f32, {n}>;\nvar<private> falls: array<f32, {n}>;").unwrap();
-        writeln!(s, "var<private> drawn: array<f32, NW>;\nvar<private> had: array<f32, {n}>;\nvar<private> budget: array<f32, {n}>;").unwrap();
+        writeln!(s, "var<private> thrust: array<f32, NW>;\nvar<private> weight: array<f32, NW>;\nvar<private> lean: array<f32, NW>;\n").unwrap();
+        writeln!(s, "var<private> drawn: array<f32, NW>;\nvar<private> budget: array<f32, {n}>;").unwrap();
         s.push_str("var<private> drew: array<f32, NW>;\nvar<private> q_then: array<f32, NQ>;\nvar<private> v_then: array<f32, NW>;\nvar<private> v_free: array<f32, NW>;\nvar<private> w_free: array<f32, NW>;\n");
         // The same for springs and servos alone.
         writeln!(s, "fn springs() -> array<f32, {n}> {{\n    var sum: array<f32, {n}>;").unwrap();
@@ -915,41 +915,45 @@ impl Writer<'_> {
             }
         }
         s.push_str("    return sum;\n}\n");
-        // Twice the kinetic and the potential energy of each tree, and the pull of springs times the time step.
-        s.push_str("fn measure() {\n    let of_springs = springs();\n");
-        self.kinematics(s, false);
-        (0..n).for_each(|t| writeln!(s, "    kinetic[{t}] = 0.0; stored[{t}] = 0.0; falls[{t}] = 0.0;").unwrap());
-        for b in (1..m.bodies.len()).filter(|&b| !m.spinning[b]) {
-            let Some(t) = self.chains[b].first().and_then(|&d| of(d)) else { continue };
-            let body = &m.bodies[b];
-            let i = body.inertia.c;
-            writeln!(s, "    let com{b} = p{b} + rot(q{b}, {});\n    let r{b} = matrix(q{b});", v3s(body.com)).unwrap();
-            writeln!(s, "    let vc{b} = vl{b} + cross(va{b}, com{b});\n    let vr{b} = va{b} * r{b};").unwrap();
-            writeln!(s, "    kinetic[{t}] += {} * dot(vc{b}, vc{b}) + dot(vr{b}, mat3x3f({}, {}, {}) * vr{b});", f(body.mass), v3s(i[0]), v3s(i[1]), v3s(i[2])).unwrap();
-            writeln!(s, "    falls[{t}] += {} * dot({}, vc{b});", f(body.mass), v3s(m.gravity)).unwrap();
-            writeln!(s, "    stored[{t}] -= {} * dot({}, org[{b}] + com{b});", f(2.0 * body.mass), v3s(m.gravity)).unwrap();
-        }
-        for j in m.joints.iter().filter(|j| !m.spinning[j.body] && j.armature != 0.0) {
-            for d in j.vadr..j.vadr + j.nv() {
-                if let Some(t) = of(d) {
-                    writeln!(s, "    kinetic[{t}] += {} * v[{d}] * v[{d}];", f(j.armature)).unwrap();
-                }
-            }
-        }
-        (0..n).for_each(|t| writeln!(s, "    stored[{t}] += of_springs[{t}];").unwrap());
         // Looks at what `hold` found in this step.
-        s.push_str("}\nfn draw(at: array<f32, NW>) -> array<f32, NW> {\n    var slack: array<f32, NW>;\n");
+        s.push_str("fn draw(at: array<f32, NW>) -> array<f32, NW> {\n    var slack: array<f32, NW>;\n");
         let springs: Vec<(usize, usize, usize)> = m.shaky.iter().filter_map(|k| {
             let d = m.joints[k.joint].vadr;
             of(d).map(|t| (k.joint, d, t))
         }).collect();
         springs.iter().for_each(|(j, d, _)| writeln!(s, "    slack[{d}] = DT * (1.0 - look{j}) * at[{d}];").unwrap());
         s.push_str("    return slack;\n}\n");
-        s.push_str("fn watch() {\n    measure();\n    had = kinetic;\n    drew = drawn;\n    q_then = q;\n    v_then = v;\n");
-        (0..n).for_each(|t| writeln!(s, "    budget[{t}] = kinetic[{t}] + stored[{t}];").unwrap());
+        s.push_str("fn watch() {\n    let e = measure(false);\n    drew = drawn;\n    q_then = q;\n    v_then = v;\n");
+        (0..n).for_each(|t| writeln!(s, "    budget[{t}] = e.kinetic[{t}] + e.stored[{t}];").unwrap());
         // Velocities without impulses.
-        s.push_str("}\nfn unhit() {\n    let now = v;\n    velocities();\n    v_free = v;\n    v = now;\n    w_free = w;\n}\n");
-        let rest = |d: usize| springs.iter().find(|x| x.1 == d).map_or("1.0".to_string(), |x| format!("(1.0 - look{})", x.0));
+        s.push_str("}\nfn unhit() {\n    let now = v;\n    velocities();\n    v_free = v;\n    v = now;\n    w_free = w;\n    lean_on();\n}\n");
+        self.rods(s, &trees);
+        // How far a spring looks ahead at what leans on it.
+        let ahead = |d: usize| springs.iter().find(|x| x.1 == d).map_or(String::new(), |x| format!(" + DT * look{} * lean[{d}]", x.0));
+        // What a tree has, what `part` has of it, and half of what the latter changes in a step.
+        writeln!(s, "var<private> cross_of: array<f32, {n}>;\nvar<private> over_of: array<f32, {n}>;\nvar<private> left_of: array<f32, {n}>;\nvar<private> half_of: array<f32, {n}>;").unwrap();
+        s.push_str("fn weigh(all: bool) {\n    let e = measure(all);\n    let pull = draw(drawn);\n    rods();\n");
+        for t in 0..n {
+            writeln!(s, "    cross_of[{t}] = -DT * e.falls[{t}]; half_of[{t}] = 0.0;").unwrap();
+        }
+        for d in 0..m.nv {
+            if let Some(t) = of(d) {
+                writeln!(s, "    {{ let g = pull[{d}] - DT * thrust[{d}]{};", ahead(d)).unwrap();
+                writeln!(s, "    cross_of[{t}] += g * v[{d}]; half_of[{t}] += 0.5 * (g - DT * weight[{d}]) * part[{d}]; }}").unwrap();
+            }
+        }
+        for t in 0..n {
+            writeln!(s, "    left_of[{t}] = budget[{t}] - e.stored[{t}] - (e.kinetic[{t}] - own_of[{t}]) + (cross_of[{t}] - 2.0 * half_of[{t}]);\n    over_of[{t}] = e.kinetic[{t}] + e.stored[{t}] - cross_of[{t}] - budget[{t}];").unwrap();
+        }
+        // What springs hold, less the weights that lean on them.
+        writeln!(s, "}}\nfn loaded() -> array<f32, {n}> {{\n    var sum = springs();").unwrap();
+        for k in m.shaky.iter().filter(|k| k.pull > 0.0) {
+            let j = &m.joints[k.joint];
+            if let Some(t) = of(j.vadr) {
+                writeln!(s, "    sum[{t}] -= 2.0 * weight[{}] * q[{}];", j.vadr, j.qadr).unwrap();
+            }
+        }
+        s.push_str("    return sum;\n}\n");
         s.push_str("fn limit() {\n    let first = draw(drew);\n    let fast = fast_now();\n");
         // What moved bodies out of each other may load springs.
         s.push_str("    if pushed {\n        let at = q;\n        let now = springs();\n");
@@ -964,37 +968,135 @@ impl Writer<'_> {
         (0..n).for_each(|t| writeln!(s, "    wary[{t}] = wary[{t}] || (soon[{t}] && fast[{t}]);").unwrap());
         for d in 0..m.nv {
             if let Some(t) = of(d) {
-                writeln!(s, "    {{ let hit = (w[{d}] - w_free[{d}]) * (w[{d}] + w_free[{d}]); had[{t}] += hit;").unwrap();
-                writeln!(s, "    let pulls = first[{d}] - DT * {} * (thrust[{d}] + weight[{d}]);", rest(d)).unwrap();
+                writeln!(s, "    {{ let hit = (w[{d}] - w_free[{d}]) * (w[{d}] + w_free[{d}]);").unwrap();
+                writeln!(s, "    let pulls = first[{d}] - DT * (thrust[{d}] + weight[{d}]){};", ahead(d)).unwrap();
                 writeln!(s, "    budget[{t}] += hit + pulls * (v[{d}] - v_free[{d}] - v_then[{d}]) + 2.0 * DT * thrust[{d}] * v[{d}]; }}").unwrap();
             }
         }
-        writeln!(s, "    var cross_of: array<f32, {n}>;\n    var moved = false;\n    measure();\n    var pull = draw(drawn);").unwrap();
-        let cross = |s: &mut String| {
-            (0..n).for_each(|t| writeln!(s, "    cross_of[{t}] = -DT * falls[{t}];").unwrap());
-            (0..m.nv).for_each(|d| if let Some(t) = of(d) { writeln!(s, "    cross_of[{t}] -= DT * {} * thrust[{d}] * v[{d}];", rest(d)).unwrap() });
-            springs.iter().for_each(|(j, d, t)| writeln!(s, "    cross_of[{t}] += DT * look{j} * weight[{d}] * v[{d}];").unwrap());
-            springs.iter().for_each(|(_, d, t)| writeln!(s, "    cross_of[{t}] += pull[{d}] * v[{d}];").unwrap());
-        };
-        cross(s);
-        // Other velocities cannot take back what is in the springs by now.
-        for t in 0..n {
-            writeln!(s, "    let least{t} = stored[{t}] - 0.25 * pow(max(cross_of[{t}], 0.0), 2.0) / max(kinetic[{t}], 1e-30) - budget[{t}];").unwrap();
-            writeln!(s, "    if wary[{t}] && (kinetic[{t}] + stored[{t}] - cross_of[{t}] > budget[{t}]) && (least{t} > 0.0) {{\n    moved = true;").unwrap();
-            writeln!(s, "    let some = max(had[{t}], 0.0);\n    let part = some / (some + least{t} + kinetic[{t}]);").unwrap();
-            for k in m.shaky.iter().filter(|k| k.pull > 0.0 && k.tree == trees[t]) {
-                writeln!(s, "    q[{0}] = q_then[{0}] + part * (q[{0}] - q_then[{0}]);", m.joints[k.joint].qadr).unwrap();
+        let each = |s: &mut String, of: &str| (0..n).for_each(|t| s.push_str(&of.replace("[t]", &format!("[{t}]"))));
+        s.push_str("    weigh(false);\n    var over = false;\n");
+        each(s, "    wary[t] = wary[t] && over_of[t] > 0.0;\n    over = over || wary[t];\n");
+        s.push_str("    if !over { return; }\n");
+        // Other velocities cannot take back what is in the springs by now. Along the way from the old pose their energy is convex.
+        s.push_str("    let q_now = q;\n");
+        let to_then = |s: &mut String, by: &dyn Fn(usize) -> String| {
+            for k in m.shaky.iter().filter(|k| k.pull > 0.0) {
+                if let Some(t) = trees.iter().position(|&t| t == k.tree) {
+                    writeln!(s, "    q[{0}] += {1} * (q_then[{0}] - q[{0}]);", m.joints[k.joint].qadr, by(t)).unwrap();
+                }
             }
-            s.push_str("    }\n");
+        };
+        to_then(s, &|_| "1.0".into());
+        writeln!(s, "    let old = loaded();\n    q = q_now;\n    for (var again = 0u; again < 3u; again++) {{\n    let now = loaded();\n    var back: array<f32, {n}>;\n    var moved = false;").unwrap();
+        each(s, "    {\n        let over = -left_of[t] - half_of[t] * half_of[t] / max(own_of[t], 1e-30);\n        let gain = now[t] - old[t];\n\
+                        if wary[t] && over > 1e-6 * abs(budget[t]) && gain > 0.0 {\n            let x = select(min(over / gain, 1.0), 1.0, again == 2u);\n\
+                            back[t] = x * (1.0 + (1.0 - x) * own_of[t] / (gain + own_of[t]));\n            moved = true;\n        }\n    }\n");
+        s.push_str("    if !moved { break; }\n");
+        to_then(s, &|t| format!("back[{t}]"));
+        s.push_str("    weigh(false);\n    }\n");
+        // The largest share that keeps to the energy. Where even none of it is not enough, all joints give.
+        writeln!(s, "    for (var all = 0u; all < 2u; all++) {{\n    var share: array<f32, {n}>;\n    var short = false;").unwrap();
+        each(s, "    share[t] = 1.0;\n    if wary[t] {\n        let k = own_of[t]; let c = half_of[t];\n        if k > 0.0 && k - 2.0 * c > left_of[t] {\n\
+                            share[t] = clamp((c + sqrt(max(c * c + k * left_of[t], 0.0))) / k, -1.0, 1.0);\n        }\n\
+                        wary[t] = left_of[t] + c * c / max(k, 1e-30) < -1e-5 * abs(budget[t]);\n        short = short || wary[t];\n    }\n");
+        for d in 0..m.nv {
+            if let Some(t) = of(d) {
+                writeln!(s, "    v[{d}] -= (1.0 - share[{t}]) * part[{d}];").unwrap();
+            }
         }
-        s.push_str("    if moved {\n    measure();\n    pull = draw(drawn);\n");
-        cross(s);
-        s.push_str("    }\n");
-        for t in 0..n {
-            writeln!(s, "    if wary[{t}] && kinetic[{t}] + stored[{t}] - cross_of[{t}] > budget[{t}] && kinetic[{t}] > 0.0 {{\n    let half = 0.5 * cross_of[{t}];").unwrap();
-            writeln!(s, "    let share = clamp((half + sqrt(max(half * half + kinetic[{t}] * (budget[{t}] - stored[{t}]), 0.0))) / kinetic[{t}], 0.0, 1.0);").unwrap();
-            (0..m.nv).filter(|&d| of(d) == Some(t)).for_each(|d| writeln!(s, "    v[{d}] *= share;").unwrap());
-            s.push_str("    }\n");
+        s.push_str("    if !short || all == 1u { break; }\n    weigh(true);\n    }\n");
+        s.push_str("}\n");
+    }
+
+    /// Splits the motion of trees as `Tree::part_of_joints` of the physics crate does, in rods(), and finds what leans on springs
+    /// as `Tree::load` does, in lean_on(). Both go on from measure(). Joints that are locked have no inverse in the factors of the mass matrix.
+    fn rods(&self, s: &mut String, trees: &[usize]) {
+        let (m, n) = (self.m, trees.len());
+        let of = |d: usize| trees.iter().position(|&t| t == m.tree_of(d));
+        let dofs: Vec<usize> = (0..m.nv).filter(|&d| of(d).is_some()).collect();
+        let above = |k: usize| std::iter::successors(m.dof_parent[k], |i| m.dof_parent[*i]).collect::<Vec<usize>>();
+        let at: Vec<(usize, usize)> = dofs.iter().flat_map(|&k| above(k).into_iter().map(move |i| (k, i))).collect();
+        let place = |k: usize, i: usize| at.iter().position(|&x| x == (k, i)).unwrap();
+        writeln!(s, "var<private> part: array<f32, NW>;\nvar<private> own_of: array<f32, {n}>;\nvar<private> locked: array<bool, NW>;").unwrap();
+        writeln!(s, "var<private> heavy: array<f32, NW>;\nvar<private> both: array<f32, {0}>;\nvar<private> factor: array<f32, {0}>;\nvar<private> inverse: array<f32, NW>;", at.len().max(1)).unwrap();
+        writeln!(s, "struct Energy {{ kinetic: array<f32, {n}>, stored: array<f32, {n}>, falls: array<f32, {n}> }}").unwrap();
+        // Twice the kinetic and the potential energy of each tree, the pull of springs, and the mass matrix with its factors.
+        s.push_str("fn measure(all: bool) -> Energy {\n    let of_springs = springs();\n");
+        (0..n).for_each(|t| writeln!(s, "    var moving{t} = 0.0;\n    var falling{t} = 0.0;\n    var high{t} = 0.0;").unwrap());
+        for &d in &dofs {
+            let j = m.joints.iter().find(|j| (j.vadr..j.vadr + j.nv()).contains(&d)).unwrap();
+            let sprung = m.shaky.iter().any(|k| k.pull > 0.0 && m.joints[k.joint].vadr == d);
+            writeln!(s, "    locked[{d}] = {};", if sprung { "true" } else if j.kind == JointKind::Free { "false" } else { "all" }).unwrap();
+        }
+        self.kinematics(s, true);
+        let bodies: Vec<usize> = (1..m.bodies.len()).filter(|&b| self.chains[b].first().is_some_and(|&d| of(d).is_some())).collect();
+        for &b in &bodies {
+            let body = &m.bodies[b];
+            let i = body.inertia.c;
+            writeln!(s, "    let com{b} = p{b} + rot(q{b}, {});\n    var h{b} = {} * com{b};\n    var m{b} = {};", v3s(body.com), f(body.mass), f(body.mass)).unwrap();
+            writeln!(s, "    let r{b} = matrix(q{b});").unwrap();
+            writeln!(s, "    var i{b} = offset(m{b}, com{b}) + r{b} * mat3x3f({}, {}, {}) * transpose(r{b});", v3s(i[0]), v3s(i[1]), v3s(i[2])).unwrap();
+            let t = of(self.chains[b][0]).unwrap();
+            writeln!(s, "    falling{t} += {} * dot({}, vl{b} + cross(va{b}, com{b}));", f(body.mass), v3s(m.gravity)).unwrap();
+            writeln!(s, "    high{t} -= {} * dot({}, org[{b}] + com{b});", f(2.0 * body.mass), v3s(m.gravity)).unwrap();
+        }
+        for &b in bodies.iter().rev() {
+            let up = m.bodies[b].parent;
+            if bodies.contains(&up) {
+                writeln!(s, "    h{up} += h{b}; m{up} += m{b}; i{up} += i{b};").unwrap();
+            }
+        }
+        for &d in &dofs {
+            let b = m.dof_body[d];
+            let armature = m.joints.iter().find(|j| (j.vadr..j.vadr + j.nv()).contains(&d)).map_or(0.0, |j| j.armature);
+            writeln!(s, "    let fn{d} = i{b} * sa[{d}] + cross(h{b}, sl[{d}]);\n    let ff{d} = m{b} * sl[{d}] + cross(sa[{d}], h{b});").unwrap();
+            writeln!(s, "    var m{d}_{d} = dot(sa[{d}], fn{d}) + dot(sl[{d}], ff{d}) + {};\n    heavy[{d}] = m{d}_{d};", f(armature)).unwrap();
+            for i in above(d) {
+                writeln!(s, "    var m{d}_{i} = dot(sa[{i}], fn{d}) + dot(sl[{i}], ff{d});\n    both[{}] = m{d}_{i};", place(d, i)).unwrap();
+            }
+        }
+        dofs.iter().for_each(|&d| writeln!(s, "    moving{} += m{d}_{d} * v[{d}] * v[{d}];", of(d).unwrap()).unwrap());
+        for &(k, i) in &at {
+            writeln!(s, "    moving{} += 2.0 * m{k}_{i} * v[{k}] * v[{i}];", of(k).unwrap()).unwrap();
+        }
+        s.push_str("    var e: Energy;\n");
+        (0..n).for_each(|t| writeln!(s, "    e.kinetic[{t}] = moving{t};\n    e.falls[{t}] = falling{t};\n    e.stored[{t}] = of_springs[{t}] + high{t};").unwrap());
+        dofs.iter().for_each(|&k| self.remember(s, k));
+        for &k in dofs.iter().rev() {
+            self.keep_positive(s, k);
+            writeln!(s, "    let inv{k} = select(1.0 / m{k}_{k}, 0.0, locked[{k}]);\n    inverse[{k}] = inv{k};").unwrap();
+            let up = above(k);
+            for (n, i) in up.iter().enumerate() {
+                writeln!(s, "    let e{k}_{i} = m{k}_{i} * inv{k};\n    factor[{}] = e{k}_{i};", place(k, *i)).unwrap();
+                up[n..].iter().for_each(|j| writeln!(s, "    m{i}_{j} -= e{k}_{i} * m{k}_{j};").unwrap());
+            }
+        }
+        // Turns impulses on the joints that are not locked into velocities.
+        s.push_str("    return e;\n}\nfn give() {\n");
+        for &k in dofs.iter().rev() {
+            above(k).iter().for_each(|&i| writeln!(s, "    part[{i}] -= factor[{}] * part[{k}];", place(k, i)).unwrap());
+        }
+        for &k in &dofs {
+            let less: String = above(k).iter().map(|&i| format!(" - factor[{}] * part[{i}]", place(k, i))).collect();
+            writeln!(s, "    part[{k}] = select(part[{k}] * inverse[{k}]{less}, 0.0, locked[{k}]);").unwrap();
+        }
+        s.push_str("}\nfn rods() {\n");
+        dofs.iter().for_each(|d| writeln!(s, "    part[{d}] = 0.0;").unwrap());
+        for (n, (k, i)) in at.iter().enumerate() {
+            writeln!(s, "    if locked[{k}] && !locked[{i}] {{ part[{i}] -= both[{n}] * v[{k}]; }}\n    if locked[{i}] && !locked[{k}] {{ part[{k}] -= both[{n}] * v[{i}]; }}").unwrap();
+        }
+        s.push_str("    give();\n");
+        dofs.iter().for_each(|d| writeln!(s, "    if locked[{d}] {{ part[{d}] = v[{d}]; }}").unwrap());
+        (0..n).for_each(|t| writeln!(s, "    own_of[{t}] = 0.0;").unwrap());
+        dofs.iter().for_each(|&d| writeln!(s, "    own_of[{}] += heavy[{d}] * part[{d}] * part[{d}];", of(d).unwrap()).unwrap());
+        for (n, &(k, i)) in at.iter().enumerate() {
+            writeln!(s, "    own_of[{}] += 2.0 * both[{n}] * part[{k}] * part[{i}];", of(k).unwrap()).unwrap();
+        }
+        s.push_str("}\nfn lean_on() {\n");
+        dofs.iter().for_each(|d| writeln!(s, "    lean[{d}] = thrust[{d}] + weight[{d}];\n    part[{d}] = select(lean[{d}], 0.0, locked[{d}]);").unwrap());
+        s.push_str("    give();\n");
+        for (n, (k, i)) in at.iter().enumerate() {
+            writeln!(s, "    if locked[{k}] && !locked[{i}] {{ lean[{k}] -= both[{n}] * part[{i}]; }}\n    if locked[{i}] && !locked[{k}] {{ lean[{i}] -= both[{n}] * part[{k}]; }}").unwrap();
         }
         s.push_str("}\n");
     }
