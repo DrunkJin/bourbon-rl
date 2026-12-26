@@ -849,3 +849,21 @@ def test_stiff_servos_hold_still(device):
     s = bb.Sim(w, 1, device=device)
     s.step(np.full((1, 6), .3), substeps=2000)
     assert np.abs(s.read("q") - .3).max() < 2e-3 and np.abs(s.read("v")).max() < 1e-3
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_arms_at_the_limit_of_their_servos_stay_calm(device):
+    # Several motors at their limit at once: which ones must be found for all together, or arms gain speed without end.
+    for kp, force in ((1e3, 500), (1e5, 50), (1e5, 5000), (1e7, 500)):
+        w = bb.World(dt=.004, ground=False)
+        b = w
+        for i in range(6):
+            b = b.body(f"b{i}", at=(0, 0, 2) if i == 0 else (.2, 0, 0)).hinge(f"j{i}", axis="yz"[i % 2])
+            b.capsule((0, 0, 0), (.2, 0, 0), radius=.03, mass=.5, collide=False)
+            w.servo(f"j{i}", stiffness=kp, force=force, damping=50)
+        s = bb.Sim(w, 1, device=device)
+        top = 0
+        for _ in range(200):  # The weak ones come to rest after 3.6 to 4.4 s.
+            s.step(np.full((1, 6), .3), substeps=10)
+            top = max(top, np.abs(s.read("v")).max())
+        assert top < 60 and np.abs(s.read("v")).max() < .01, (kp, force, top)

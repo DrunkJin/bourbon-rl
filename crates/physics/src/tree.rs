@@ -267,8 +267,8 @@ pub const COAST: [f64; 2] = [0.1, 1e-3];
 pub const CLOSE: f64 = 0.1;
 pub const MUCH: f64 = 2e-3;
 
-/// How often `Tree::hold` finds more motors at their limit.
-pub const LIMITED: usize = 3;
+/// How often `Tree::hold` goes through the motors at most to find those at their limit.
+pub const LIMITED: usize = 64;
 
 impl<T: Real> Tree<T> {
     pub(crate) fn new(model: &Model) -> Tree<T> {
@@ -877,7 +877,7 @@ impl<T: Real> Tree<T> {
             }
         }
         let base = out.to_vec();
-        for pass in 0..=LIMITED {
+        for pass in 0..2 {
             self.mass.clone_from(&whole);
             out.copy_from_slice(&base);
             held.clear();
@@ -895,24 +895,68 @@ impl<T: Real> Tree<T> {
             (0..model.nv).for_each(|d| self.mass[model.row_at[d + 1] - 1] += held[d]);
             self.factor(model);
             self.solve(model, out);
-            let mut more = false;
-            for (i, slows, full, most) in motors.iter_mut().filter(|_| pass < LIMITED) {
-                let a = &model.actuators[*i];
+            let over = |&(i, slows, ..): &(usize, T, u32, T)| {
+                let a = &model.actuators[i];
                 let d = model.joints[a.joint].vadr;
-                let end = force(self, a, self.ctrl[*i]).1 - *slows * (self.v[d] + out[d]);
-                for k in 0..T::N {
-                    let (f, was) = (end.lane(k), *full >> k & 1 == 1);
-                    let needs = f.abs() > a.max_force;
-                    // Others at their limit may leave less to do. Only once, or some could take turns without end.
-                    if needs && !was || pass == 1 && was && (!needs || f * most.lane(k) < 0.0) {
-                        *full = *full & !(1 << k) | (needs as u32) << k;
-                        most.set_lane(k, a.max_force.copysign(f));
-                        more = true;
+                let end = force(self, a, self.ctrl[i]).1 - slows * (self.v[d] + out[d]);
+                (0..T::N).filter(|&k| end.lane(k).abs() > a.max_force).fold(0u32, |m, k| m | 1 << k)
+            };
+            if pass == 1 {
+                break;
+            }
+            let over = motors.iter().map(over).fold(0, |m, x| m | x);
+            if over == 0 {
+                break;
+            }
+            // Some would need more than they have. Which ones is a convex problem: one motor after the other gives what it needs
+            // against all others, within its limit. Those that end at it do so for the step.
+            self.mass.clone_from(&whole);
+            for s in &model.shaky {
+                let j = &model.joints[s.joint];
+                self.mass[model.row_at[j.vadr + 1] - 1] += looks[s.joint] * T::of(dt * dt * j.stiffness);
+            }
+            self.factor(model);
+            out.copy_from_slice(&base);
+            self.solve(model, out);
+            let n = motors.len();
+            let at: Vec<usize> = motors.iter().map(|m| model.joints[model.actuators[m.0].joint].vadr).collect();
+            let mut pull = vec![zero; n * n];
+            for (a, &d) in at.iter().enumerate() {
+                let mut x = vec![zero; model.nv];
+                x[d] = T::of(dt);
+                self.solve(model, &mut x);
+                (0..n).for_each(|b| pull[a * n + b] = x[at[b]]);
+            }
+            let own: Vec<T> = motors.iter().map(|m| force(self, &model.actuators[m.0], self.ctrl[m.0]).1).collect();
+            // Only where it is needed, so that copies do not depend on each other.
+            for k in (0..T::N).filter(|k| over >> k & 1 == 1) {
+                let mut v: Vec<f64> = at.iter().map(|&d| (self.v[d] + out[d]).lane(k)).collect();
+                let mut f = vec![0.0f64; n];
+                let mut full = vec![false; n];
+                let mut same = 0;
+                for _ in 0..LIMITED {
+                    let mut differs = false;
+                    for (a, m) in motors.iter().enumerate() {
+                        let (slows, most) = (m.1.lane(k), model.actuators[m.0].max_force);
+                        let need = (own[a].lane(k) - slows * (v[a] - pull[a * n + a].lane(k) * f[a])) / (1.0 + slows * pull[a * n + a].lane(k));
+                        let new = need.max(-most).min(most);
+                        differs |= full[a] != (need.abs() > most);
+                        full[a] = need.abs() > most;
+                        let change = new - f[a];
+                        f[a] = new;
+                        (0..n).for_each(|b| v[b] += pull[a * n + b].lane(k) * change);
+                    }
+                    same = if differs { 0 } else { same + 1 };
+                    if same == 8 {
+                        break;
                     }
                 }
-            }
-            if !more {
-                break;
+                for (a, m) in motors.iter_mut().enumerate() {
+                    if full[a] {
+                        m.2 |= 1 << k;
+                        m.3.set_lane(k, f[a]);
+                    }
+                }
             }
         }
         self.whole = whole;

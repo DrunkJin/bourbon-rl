@@ -1245,25 +1245,59 @@ impl Writer<'_> {
         };
         if !motors.is_empty() {
             let spring = |s: &mut String| m.shaky.iter().for_each(|k| writeln!(s, "    held{0} = look{0} * {1};", k.joint, f(dt * dt * m.joints[k.joint].stiffness)).unwrap());
-            writeln!(s, "    for (var again = 0u; again < {LIMITED}u; again++) {{").unwrap();
+            let held = |d: usize| m.shaky.iter().find(|k| m.joints[k.joint].vadr == d).map_or(String::new(), |k| format!(" + held{}", k.joint));
+            // Turns the impulses {z} into changes of the velocities, with te and ti.
+            let solve = |s: &mut String, z: &str| {
+                for &k in dofs.iter().rev() {
+                    up(k).iter().for_each(|i| writeln!(s, "    {z}{i} -= te{k}_{i} * {z}{k};").unwrap());
+                }
+                for &k in &dofs {
+                    writeln!(s, "    {z}{k} *= ti{k};").unwrap();
+                    up(k).iter().for_each(|i| writeln!(s, "    {z}{k} -= te{k}_{i} * {z}{i};").unwrap());
+                }
+            };
             spring(s);
+            s.push_str("    var over = false;\n    {\n");
             dofs.iter().for_each(|d| writeln!(s, "    var z{d} = x{d};").unwrap());
             add(s, "z");
-            factor(s, &|d| m.shaky.iter().find(|k| m.joints[k.joint].vadr == d).map_or(String::new(), |k| format!(" + held{}", k.joint)));
-            for &k in dofs.iter().rev() {
-                up(k).iter().for_each(|i| writeln!(s, "    z{i} -= te{k}_{i} * z{k};").unwrap());
-            }
-            for &k in &dofs {
-                writeln!(s, "    z{k} *= ti{k};").unwrap();
-                up(k).iter().for_each(|i| writeln!(s, "    z{k} -= te{k}_{i} * z{i};").unwrap());
-            }
-            s.push_str("    var more = false;\n");
+            factor(s, &held);
+            solve(s, "z");
             for (i, _, d, most) in &motors {
-                writeln!(s, "    let end{i} = own{i} - slows{i} * (v[{d}] + z{d});\n    let needs{i} = abs(end{i}) > {most};").unwrap();
-                writeln!(s, "    if (needs{i} && !full{i}) || (again == 1u && full{i} && (!needs{i} || end{i} * most{i} < 0.0)) {{").unwrap();
-                writeln!(s, "        full{i} = needs{i};\n        most{i} = select(-{most}, {most}, end{i} > 0.0);\n        more = true;\n    }}").unwrap();
+                writeln!(s, "    over = over || (abs(own{i} - slows{i} * (v[{d}] + z{d})) > {most});").unwrap();
             }
-            s.push_str("    if !more { break; }\n    }\n");
+            s.push_str("    }\n    if over {\n");
+            // One motor after the other gives what it needs against all others, within its limit.
+            spring(s);
+            dofs.iter().for_each(|d| writeln!(s, "    var z{d} = x{d};").unwrap());
+            factor(s, &held);
+            solve(s, "z");
+            let same = |a: usize, b: usize| m.tree_of(a) == m.tree_of(b);
+            for (a, _, d, _) in &motors {
+                let tree: Vec<usize> = dofs.iter().copied().filter(|&k| same(k, *d)).collect();
+                motors.iter().filter(|b| same(b.2, *d)).for_each(|(b, ..)| writeln!(s, "    var pull{a}_{b} = 0.0;").unwrap());
+                s.push_str("    {\n");
+                tree.iter().for_each(|k| writeln!(s, "    var y{k} = {};", if k == d { "DT" } else { "0.0" }).unwrap());
+                for &k in tree.iter().rev() {
+                    up(k).iter().for_each(|i| writeln!(s, "    y{i} -= te{k}_{i} * y{k};").unwrap());
+                }
+                for &k in &tree {
+                    writeln!(s, "    y{k} *= ti{k};").unwrap();
+                    up(k).iter().for_each(|i| writeln!(s, "    y{k} -= te{k}_{i} * y{i};").unwrap());
+                }
+                motors.iter().filter(|b| same(b.2, *d)).for_each(|(b, _, e, _)| writeln!(s, "    pull{a}_{b} = y{e};").unwrap());
+                s.push_str("    }\n");
+            }
+            motors.iter().for_each(|(i, _, d, _)| writeln!(s, "    var speed{i} = v[{d}] + z{d};\n    var gives{i} = 0.0;").unwrap());
+            writeln!(s, "    var same = 0u;\n    for (var again = 0u; again < {LIMITED}u && same < 8u; again++) {{\n    var differs = false;").unwrap();
+            for (a, _, d, most) in &motors {
+                writeln!(s, "    {{\n    let need = (own{a} - slows{a} * (speed{a} - pull{a}_{a} * gives{a})) / (1.0 + slows{a} * pull{a}_{a});").unwrap();
+                writeln!(s, "    let new_force = clamp(need, -{most}, {most});\n    let now = abs(need) > {most};").unwrap();
+                writeln!(s, "    differs = differs || (now != full{a});\n    full{a} = now;\n    most{a} = new_force;").unwrap();
+                writeln!(s, "    let change = new_force - gives{a};\n    gives{a} = new_force;").unwrap();
+                motors.iter().filter(|b| same(b.2, *d)).for_each(|(b, ..)| writeln!(s, "    speed{b} += pull{a}_{b} * change;").unwrap());
+                s.push_str("    }\n");
+            }
+            s.push_str("    same = select(same + 1u, 0u, differs);\n    }\n    }\n");
             spring(s);
             add(s, "x");
         }
