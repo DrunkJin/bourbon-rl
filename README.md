@@ -227,9 +227,9 @@ Physics steps per second on an Apple M1, 256 copies of each scene, 4 ms time ste
 
 | | bourbon, 1 thread | MuJoCo 4.2.0, 1 thread | bourbon, 8 threads | MuJoCo, 8 threads |
 |---|---|---|---|---|
-| Arm with 7 joints | **1,962,000** | 506,000 | **5,920,000** | 2,589,000 |
-| Four-legged robot on the ground | **272,000** | 139,000 | **1,075,000** | 609,000 |
-| Tower of five loose boxes | **203,000** | 147,000 | **783,000** | 668,000 |
+| Arm with 7 joints | **1,960,000** | 497,000 | **5,900,000** | 2,555,000 |
+| Four-legged robot on the ground | **264,000** | 137,000 | **1,108,000** | 648,000 |
+| Tower of five loose boxes | **203,000** | 147,000 | **830,000** | 702,000 |
 
 | | bourbon | MuJoCo |
 |---|---|---|
@@ -241,7 +241,7 @@ from 0.2 to 5 kg; in brackets the 95 % interval over models.
 
 | | MuJoCo, elliptic cones | MuJoCo, pyramids (its default) |
 |---|---|---|
-| Robot of [hound.py](examples/hound.py), whose own parts can collide, random commands | 2.1x | 1.9x |
+| Robot of [hound.py](examples/hound.py), whose own parts can collide, random commands | 2.0x | 1.8x |
 | 3 to 10 boxes on top of each other | 1.29x (1.23 to 1.36) | 1.40x (1.33 to 1.48) |
 | 8 boxes, balls, and capsules on the floor | 1.06x (1.02 to 1.09) | 1.06x (1.03 to 1.10) |
 | 16 of them between four walls | 1.06x (1.03 to 1.10) | 0.98x (0.94 to 1.02) |
@@ -279,15 +279,15 @@ Physics and learning then run on the graphics chip.
 | NVIDIA | CUDA, when `pip install "bourbon-rl[cuda]"` or the CUDA toolkit is there; otherwise Vulkan or Direct3D 12 |
 | AMD, Intel | Vulkan or Direct3D 12 |
 
-Physics steps per second on the same M1, 1,000 steps of 16,384 copies (`benchmarks/speed.py --gpu`). Earlier versions of
+Physics steps per second on the same M1, 1,000 steps of 16,384 copies (`benchmarks/speed.py --gpu`), the better of two runs. Earlier versions of
 this table came from runs so short that the chip had not slowed down yet, and showed up to 30 million for the arm. In
 some runs the chip stays at a lower clock, and the arm then reaches only 8 million:
 
 | | 8 CPU threads | M1 GPU | |
 |---|---|---|---|
-| Arm with 7 joints | 6,217,000 | **14,719,000** | 2.4x |
-| Four-legged robot on the ground | 974,000 | **2,378,000** | 2.4x |
-| Tower of five loose boxes | 642,000 | **1,525,000** | 2.4x |
+| Arm with 7 joints | 6,627,000 | **12,639,000** | 1.9x |
+| Four-legged robot on the ground | 1,019,000 | **2,203,000** | 2.2x |
+| Tower of five loose boxes | 675,000 | **1,464,000** | 2.2x |
 
 On a Kaggle machine with an NVIDIA Tesla T4, the robot of [hound.py](examples/hound.py) holding its start pose (version 0.1.4):
 
