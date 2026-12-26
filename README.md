@@ -226,14 +226,14 @@ Physics steps per second on an Apple M1, 256 copies of each scene, 4 ms time ste
 
 | | bourbon, 1 thread | MuJoCo 4.2.0, 1 thread | bourbon, 8 threads | MuJoCo, 8 threads |
 |---|---|---|---|---|
-| Arm with 7 joints | **2,042,000** | 505,000 | **5,914,000** | 2,556,000 |
-| Four-legged robot on the ground | **277,000** | 139,000 | **1,151,000** | 657,000 |
-| Tower of five loose boxes | **204,000** | 147,000 | **853,000** | 718,000 |
+| Arm with 7 joints | **1,962,000** | 506,000 | **5,920,000** | 2,589,000 |
+| Four-legged robot on the ground | **272,000** | 139,000 | **1,075,000** | 609,000 |
+| Tower of five loose boxes | **203,000** | 147,000 | **783,000** | 668,000 |
 
 | | bourbon | MuJoCo |
 |---|---|---|
-| Installed size, without numpy | 7.1 MB (2.4 MB without the GPU part), 4 MB more on x86 | 43.5 MB |
-| Start of Python to first step, without Python and numpy | 0.02 s | 0.06 s |
+| Installed size, without numpy | 7.4 MB (2.7 MB without the GPU part), 4 MB more on x86 | 43.5 MB |
+| Start of Python to first step, without Python and numpy | 0.03 s | 0.06 s |
 
 More scenes on one thread, 16 copies: how many times as fast bourbon is. The piles are 12 random models each, with masses
 from 0.2 to 5 kg; in brackets the 95 % interval over models.
@@ -279,13 +279,14 @@ Physics and learning then run on the graphics chip.
 | AMD, Intel | Vulkan or Direct3D 12 |
 
 Physics steps per second on the same M1, 1,000 steps of 16,384 copies (`benchmarks/speed.py --gpu`). Earlier versions of
-this table came from runs so short that the chip had not slowed down yet, and showed up to 30 million for the arm:
+this table came from runs so short that the chip had not slowed down yet, and showed up to 30 million for the arm. In
+some runs the chip stays at a lower clock, and the arm then reaches only 8 million:
 
 | | 8 CPU threads | M1 GPU | |
 |---|---|---|---|
-| Arm with 7 joints | 7,138,000 | **12,793,000** | 1.8x |
-| Four-legged robot on the ground | 1,059,000 | **2,341,000** | 2.2x |
-| Tower of five loose boxes | 686,000 | **1,646,000** | 2.4x |
+| Arm with 7 joints | 6,217,000 | **14,719,000** | 2.4x |
+| Four-legged robot on the ground | 974,000 | **2,378,000** | 2.4x |
+| Tower of five loose boxes | 642,000 | **1,525,000** | 2.4x |
 
 On a Kaggle machine with an NVIDIA Tesla T4, the robot of [hound.py](examples/hound.py) holding its start pose (version 0.1.4):
 
