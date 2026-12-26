@@ -1,0 +1,21 @@
+name: diag
+on: {push: {branches: [diag-windows]}}
+jobs:
+  windows:
+    strategy: {fail-fast: false, matrix: {part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]}}
+    runs-on: windows-latest
+    timeout-minutes: 100
+    env: {BOURBON_GPU_SOFTWARE: 1, PYTHONUTF8: 1}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.12"}
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: choco install ffmpeg -y --no-progress
+      - run: cargo build --release --workspace
+      - run: cargo build --release -p bourbon-gpu
+      - run: pip install -q pytest gymnasium numpy ./python
+      - shell: bash --noprofile --norc {0}
+        run: |
+          python -m pytest --collect-only -q python/tests/test_gpu.py | tr -d '\r' | grep "::" | awk 'NR % 10 == ${{ matrix.part }}' > list
+          while read -r t; do s=$(date +%s); timeout 2400 python -m pytest -q "$t" > out 2>&1 < /dev/null; echo "RESULT $(( $(date +%s) - s )) s exit $? $t $(tail -1 out | cut -c1-110)"; done < list
