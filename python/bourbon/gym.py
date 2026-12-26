@@ -44,7 +44,6 @@ class GymEnv(Env):
     """
 
     def __init__(self, task, num_envs=1, seed=1):
-        from gymnasium import spaces
         from gymnasium.vector import SyncVectorEnv, VectorEnv
         self.envs, self.vector = None, None
         if type(task) is SyncVectorEnv:  # Its parts can be stepped here, whatever its reset mode.
@@ -58,16 +57,19 @@ class GymEnv(Env):
             self.vector = task
         else:
             self.envs = _copies(task, num_envs)
+        self.num_envs = self.vector.num_envs if self.vector else len(self.envs)
+        self._spaces(self.vector or self.envs[0])
         one = self.vector or self.envs[0]
-        self.num_envs = one.num_envs if self.vector else len(self.envs)
-        self.seen = one.single_observation_space if self.vector else one.observation_space
-        self.acts = a = one.single_action_space if self.vector else one.action_space
         self.spec = one.spec
         self.name = (self.spec.id if self.spec else type(one.unwrapped).__name__)
         self.name = self.name.replace("/", "-").replace(":", "-")
         self.control_dt = 1 / (one.metadata.get("render_fps") or 50)
         self.seed, self.first = seed, True
 
+    def _spaces(self, one):
+        from gymnasium import spaces
+        self.seen = one.single_observation_space if self.vector else one.observation_space
+        self.acts = a = one.single_action_space if self.vector else one.action_space
         try:
             self.obs_dim = spaces.flatdim(self.seen)
         except (NotImplementedError, ValueError) as e:
@@ -146,7 +148,15 @@ class GymEnv(Env):
         last, reward = np.empty((n, self.obs_dim), np.float32), np.empty(n, np.float32)
         term, trunc, new = np.empty(n, bool), np.empty(n, bool), {}
         for i, e in enumerate(self.envs):
-            o, reward[i], term[i], trunc[i], _ = e.step(a[i])
+            result = e.step(a[i])
+            if not isinstance(result, tuple) or len(result) != 5:
+                got = f"{len(result)} values" if isinstance(result, tuple) else type(result).__name__
+                raise ValueError(f"{self.name}: step() must return (obs, reward, terminated, truncated, info), got {got}. Environments for "
+                                 "the old gym package return 4: give `done` as terminated, and True for truncated where only time ran out")
+            o, r, term[i], trunc[i], _ = result
+            if np.size(r) != 1:
+                raise ValueError(f"{self.name}: step() must return one number as the reward, got shape {np.shape(r)}")
+            reward[i] = np.ravel(r)[0]
             last[i] = self._row(o)
             if term[i] or trunc[i]:
                 new[i] = self._row(e.reset()[0])
@@ -158,6 +168,32 @@ class GymEnv(Env):
     def recorder(self, title=None):
         raise ValueError("replays, videos, and the live view need a bourbon world. For a Gymnasium "
                          "environment use bourbon.show(run) or gymnasium.wrappers.RecordVideo")
+
+
+def actor(env, policy, seed=1):
+    """The policy as a function from an observation of a Gymnasium environment to an action for its step().
+
+        act = bourbon.actor(env, run)
+        obs, info = env.reset()
+        obs, reward, terminated, truncated, info = env.step(act(obs))
+
+    The policy itself takes flat rows of numbers and answers with numbers from about -1 to 1. This
+    flattens the observation, and maps the answer to the range of the action space, as training does.
+    `env` is one environment or a VectorEnv; `policy` is what evaluate() takes.
+    """
+    from gymnasium.vector import VectorEnv
+    from .train import _player
+    if not is_gym(env) or isinstance(env, type) or not hasattr(env, "action_space"):
+        raise TypeError(f"actor() needs a Gymnasium environment, not {type(env).__name__}; for a task of bourbon call "
+                        "run.policy(obs), or use to_gym(task)")
+    one = GymEnv.__new__(GymEnv)
+    one.vector = env if isinstance(env, VectorEnv) else None
+    one.num_envs, one.name = env.num_envs if one.vector else 1, type(env.unwrapped).__name__
+    one._spaces(env)
+    play = _player(policy, one, seed)
+    if one.vector:
+        return lambda obs: one.actions(play(one._rows(obs)))
+    return lambda obs: one.actions(play(one._row(obs)[None].astype(np.float32)))[0]
 
 
 def _take(x, i):
@@ -203,7 +239,11 @@ def to_gym(task, num_envs=None, seed=1, threads=0, device="cpu"):
         acts = spaces.Box(-1.0, 1.0, (env.act_dim,), np.float32)
 
     def rows(actions):
-        return np.asarray(actions).reshape(env.num_envs, env.act_dim)
+        a = np.asarray(actions)
+        if a.size != env.num_envs * env.act_dim:
+            raise ValueError(f"actions must have shape {(env.act_dim,) if num_envs is None else (num_envs, env.act_dim)}, "
+                             f"got {a.shape}")
+        return a.reshape(env.num_envs, env.act_dim)
 
     if num_envs is None:
         class One(gym.Env):
@@ -215,7 +255,15 @@ def to_gym(task, num_envs=None, seed=1, threads=0, device="cpu"):
 
             def step(self, action):
                 _, reward, term, trunc, info = env.step(rows(action))
-                return (info["final_obs"][0], float(reward[0]), bool(term[0]), bool(trunc[0]), {})
+                extra = {}
+                if term[0] or trunc[0]:
+                    extra = {k: float(x[0]) for k, x in info.get("metrics", {}).items()}
+                    if "success_rate" in extra:  # The name that Stable-Baselines3 counts.
+                        extra["is_success"] = bool(extra.pop("success_rate"))
+                return info["final_obs"][0], float(reward[0]), bool(term[0]), bool(trunc[0]), extra
+
+            def render(self):
+                raise NotImplementedError("to_gym() draws no pictures; use bourbon.show(task) or bourbon.record(task)")
         return One()
 
     class Many(VectorEnv):
@@ -228,7 +276,17 @@ def to_gym(task, num_envs=None, seed=1, threads=0, device="cpu"):
             self.action_space = batch_space(acts, num_envs)
 
         def reset(self, *, seed=None, options=None):
-            return env.reset(seed), {}
+            """`seed` is one for all copies. options={"reset_mask": mask} restarts only the chosen ones."""
+            mask = (options or {}).get("reset_mask")
+            if mask is None:
+                return env.reset(seed), {}
+            if not hasattr(env, "restart"):
+                raise ValueError(f"the built-in task {env.name!r} cannot restart single copies on request; those whose "
+                                 "episode ends restart by themselves")
+            mask = np.asarray(mask)
+            if mask.shape != (num_envs,) or mask.dtype != bool:
+                raise ValueError(f"reset_mask must be {num_envs} times True or False, got {mask.dtype} of shape {mask.shape}")
+            return env.restart(np.flatnonzero(mask), seed), {}
 
         def step(self, actions):
             obs, reward, term, trunc, info = env.step(rows(actions))
@@ -238,5 +296,11 @@ def to_gym(task, num_envs=None, seed=1, threads=0, device="cpu"):
                 for i in np.flatnonzero(done):
                     final[i] = info["final_obs"][i]
                 extra = {"final_obs": final, "_final_obs": done}
+                if more := info.get("metrics"):
+                    last = {k: x for k, x in more.items() if k != "success_rate"}
+                    if "success_rate" in more:
+                        last["is_success"] = more["success_rate"].astype(bool)
+                    extra["final_info"] = last | {"_" + k: done for k in last}  # A mask wins over a metric of that name.
+                    extra["_final_info"] = done
             return obs, reward, term, trunc, extra
     return Many()

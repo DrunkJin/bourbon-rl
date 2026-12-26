@@ -65,7 +65,8 @@ class Build(build_py):
     def run(self):
         super().run()
         for part in PARTS:
-            subprocess.check_call(["cargo", "build", "--release", "--locked", "-p", f"bourbon-{part}"], cwd=ROOT)
+            # Named, because CARGO_TARGET_DIR or the settings of the user may lead elsewhere.
+            subprocess.check_call(["cargo", "build", "--release", "--locked", "-p", f"bourbon-{part}", "--target-dir", "target"], cwd=ROOT)
         if V3:
             flags = "-C target-cpu=x86-64-v3" + (" -C target-feature=+crt-static" if sys.platform == "win32" else "")
             subprocess.check_call(["cargo", "build", "--release", "--locked", "-p", "bourbon-core",

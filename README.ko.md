@@ -72,31 +72,35 @@ run = bb.train(Balance, live=True)
 - **메시**: `.mesh("part.stl", mass=1, scale=.001)`. STL, OBJ, MSH 파일이나 점 배열을 받습니다. 꼭짓점이 최대 64개인 볼록 껍질로 부딪히므로
   오목한 곳은 메워집니다. 속이 빈 물체는 여러 메시로 나누어 주세요. 끝이 평평한 원기둥은 `.cylinder(시작, 끝, radius=r)`입니다.
 - **선택하는 행동**: 과제에 `choices = {"move": ["left", "stay", "right"]}`를 적고 `s.chose("move", "left")`로 읽습니다.
-- **모터 없이 밀기**: `control`에서 `s.push("player", force)`
-- **여러 에이전트**: `@bb.task(world, agents=2)`. 신경망 하나가 모든 에이전트를 맡아 자기 자신과 겨룹니다.
+- **모터 없이 밀기**: `control`에서 `s.push("player", force)`. 힘은 제어 한 번(1/`control_hz`초) 동안 그대로이므로, 빳빳한 스프링과 감쇠는 `servo`나 관절의 `damping=`에 맡기세요
+- **여러 에이전트**: `@bb.task(world, agents=2)`. 신경망 하나가 모든 에이전트를 맡아 자기 자신과 겨룹니다. 한쪽이 얻는 만큼 다른 쪽이 잃는 과제라면 학습 중에 무작위 상대와 겨룬 점수를 보여 줍니다. `bb.evaluate(Duel, [run, "random"])`으로 두 정책을 붙입니다.
 - **역할별 신경망**: `@bb.task(world, roles={"tagger": 1, "runner": 2})`. 역할마다 관측, 행동, 보상, 신경망이 따로입니다. 예제: [examples/tag.py](examples/tag.py)
 - **지형**: `world.terrain(heights, cell=0.1)`
-- **URDF**: `bb.load_urdf("robot.urdf")`. 충돌 메시와 `package://` 경로도 읽습니다. 지원하지 않는 요소를 만나면 무시하지 않고 오류를 냅니다.
+- **URDF**: `bb.load_urdf("robot.urdf")`. 충돌 메시와 `package://` 경로도 읽습니다. 지원하지 않는 요소는 오류를 내고, 빼고 읽은 것은 경고로 알립니다.
 - **MuJoCo 파일**: `bb.load_mjcf("robot.xml", keyframe="home")`. 모터와 접촉 규칙, 키프레임까지 가져옵니다. 행동 -1~1은 모터의 조종 범위
   전체이고, 0이면 서보가 시작 자세를 지킵니다. Gymnasium의 Ant, Half Cheetah, Hopper, Walker, Humanoid 파일로 질량, 자세, 관절 가속도,
   부딪히는 도형 쌍이 MuJoCo와 같은지 시험했습니다. 메시는 MuJoCo처럼 볼록 껍질로 부딪힙니다. 텐던, 볼 관절, equality처럼 지원하지 않는 요소는 한 번에 모아 오류로
   알려 주고, `strict=False`면 빼고 불러옵니다. 접촉은 여기서는 단단하고 MuJoCo에서는 무르므로, 접촉이 있는 움직임은 비슷하지만 같지는
-  않습니다. 바닥이 없는 파일에는 `ground=True`로 바닥을 깝니다. 예제: [examples/hound.py](examples/hound.py)
+  않고, 정책은 일부만 옮겨집니다. Gymnasium 과제를 여기서 학습한 정책이 MuJoCo에서 낸 점수는 여기 점수의 52 %(Half Cheetah), 18 %(Hopper),
+  15 %(Walker)였으니, 정책을 쓸 곳에서 학습하세요. 파일의 `integrator`는 읽지 않습니다. 4차 방법은 `world.integrator = "rk4"`입니다(CPU만). 바닥이 없는 파일에는 `ground=True`로 바닥을 깝니다. 관절 위치는 파일의 자세를 0으로 셉니다. MuJoCo는 관절의 `ref`를 더하므로
+  (Hopper의 `rootz`는 거기서 1.25로 시작합니다) 양쪽에서 쓸 정책이면 `observe`에서 더하세요. 예제: [examples/hound.py](examples/hound.py)
 - **관절의 마찰과 스프링**: `.hinge("knee", friction=.1, stiffness=20, rest=.3)`. `friction`보다 작은 토크로는 관절이 움직이지 않습니다.
 - **매번 다른 자리의 고정 발판**: 관절 없이 `world.body("pad").box((2, 1, .2))`로 만들고 `reset`에서 `s.place("pad", 위치)`를 부릅니다. 무엇이 부딪혀도 움직이지 않습니다.
 - **움직이는 발판**: 같은 물체를 `control`에서 `s.move("pad", position=path(s.time + s.dt))` 또는 `velocity=속도`로 움직입니다. 정해진 길을 정확히 따라가고 위에 있는 것을 실어 나릅니다.
-- **접촉과 던지기**: `s.touching("ball", "hand")`는 닿았는지, `s.contact("ball", "hand")`는 힘을 줍니다. `reset`에서 `s.place("ball", 위치, velocity=속도)`로 물체를 던집니다.
+- **접촉과 던지기**: `s.touching("ball", "hand")`는 닿았는지, `s.contact("ball", "hand")`는 힘을 줍니다. 바닥의 이름은 `"world"`입니다. `reset`에서 `s.place("ball", 위치, velocity=속도)`로 물체를 던집니다.
 - **성공률 보기**: `metrics(self, s)`가 `{"hit": ...}`를 돌려주면 학습 중과 `bb.evaluate`에 표시됩니다. `bb.evaluate(task, "random")`으로 무작위 동작과 비교하세요.
 - **성공과 실패 구분**: `succeeded(self, s)`는 성공으로, `terminated(self, s)`는 실패로 에피소드를 끝냅니다. 평가에 `success_rate`가 나옵니다.
 - **충돌 속도**: `s.impact("ship", "pad")`는 부딪히기 직전 속도(m/s)입니다.
-- **이어서 학습**: `bb.train(Balance, resume=run)` 또는 `resume="runs/Balance"`.
+- **이어서 학습**: `bb.train(Balance, resume=run)` 또는 `resume="runs/Balance"`. 두 번째 학습부터는 `runs/Balance-2`처럼 새 폴더에 저장되고, 폴더는 `run.path`로 알 수 있습니다. `dir="runs/이름"`으로 정할 수도 있으며, 그 폴더에 있던 결과는 이름을 바꿔 남겨 둡니다. 정책은 첫 반복 뒤, 30초마다, 그리고 끝날 때 저장하며 Ctrl-C나 `kill`로 끝내도 저장합니다.
 - **시간을 정해 학습**: `bb.train(Balance, minutes=5)`. 반복 수로 정하려면 `iterations=300`.
 - **저장한 결과 불러오기**: 다른 프로그램에서도 `bb.evaluate(Balance, "runs/Balance")`처럼 폴더 이름을 줍니다. 신경망만 쓰려면 `bb.Policy("runs/Balance")(obs)`입니다.
-- **URDF 로봇**: 모터는 직접 붙입니다. `robot.efforts.items()`마다 `robot.motor(joint, force=effort)`를 부르세요.
+- **URDF 로봇**: 모터는 직접 붙입니다. `robot.efforts.items()`마다 `robot.motor(joint, force=effort)`를 부르세요. 마찰은 `load_urdf(..., friction=1.2)`이나 링크 이름별 dict로 정합니다. `robot.speeds`의 속도 한계는 적용되지 않습니다.
+- **녹화 화면**: `run.record("a.mp4", width=1280, height=720, yaw=0, pitch=.5, distance=4)`. 2D로만 움직이는 세계는 옆에서 보여 줍니다.
 - **목표를 피한다면**: 매 스텝 보상을 주면서 목표 도달 때 에피소드를 끝내면 버티는 쪽이 이득입니다. 마지막 보상을 남은 스텝의 보상보다 크게 하세요.
 - **이미 만든 Gymnasium 환경**: `run = bb.train(gym.make("CartPole-v1"))`처럼 바로 학습합니다. `bb.evaluate`, `bb.check`,
   환경의 창을 여는 `bb.show(run)`에도 그대로 넣습니다. 복사할 수 없는 환경이면 환경을 만드는 함수를 넣고, 같은 스텝에서 다시 시작하는
-  `VectorEnv`도 됩니다. 관측은 한 줄로 펴고(이미지용 합성곱은 없습니다), 행동은 -1~1을 원래 범위로 바꿉니다. `live`와 `record`는
+  `VectorEnv`도 됩니다. 관측은 한 줄로 펴고(이미지용 합성곱은 없습니다), 행동은 -1~1을 원래 범위로 바꿉니다. 직접 쓴 반복문에서는
+  `act = bb.actor(env, run)`이 같은 일을 합니다: `env.step(act(obs))`. `live`와 `record`는
   bourbon 세계에서만 됩니다.
 - **다른 학습 라이브러리**: `bb.to_gym(Balance)`는 Gymnasium 환경, `bb.to_gym(Balance, 64)`는 벡터 환경입니다.
 - **물리만 쓰기**: `sim = bb.Sim(world, 4096)`을 만들고 `sim.step(ctrl, substeps=5)`로 진행합니다. `ctrl`의 모양은 (4096, 모터 수)입니다. 상태는 `sim.read("q")`, `"v"`, `"position"`, `"contact"`로 읽고 `sim.write(mask, q, v)`로 씁니다.
@@ -180,21 +184,21 @@ Apple M1에서 장면마다 256개를 동시에 계산한 초당 물리 스텝�
 
 | | bourbon, 스레드 1개 | MuJoCo 4.2.0, 1개 | bourbon, 8개 | MuJoCo, 8개 |
 |---|---|---|---|---|
-| 관절 7개 로봇 팔 | **2,042,000** | 505,000 | **5,914,000** | 2,556,000 |
-| 땅 위의 네 발 로봇 | **277,000** | 139,000 | **1,151,000** | 657,000 |
-| 상자 5개 탑 | **204,000** | 147,000 | **853,000** | 718,000 |
+| 관절 7개 로봇 팔 | **1,960,000** | 497,000 | **5,900,000** | 2,555,000 |
+| 땅 위의 네 발 로봇 | **264,000** | 137,000 | **1,108,000** | 648,000 |
+| 상자 5개 탑 | **203,000** | 147,000 | **830,000** | 702,000 |
 
-설치 크기는 numpy를 빼고 7.1 MB(GPU 부분을 빼면 2.4 MB, x86에서는 4 MB 더, MuJoCo 43.5 MB), 시작부터 첫 스텝까지는 0.02초(MuJoCo 0.06초)입니다.
+설치 크기는 numpy를 빼고 7.4 MB(GPU 부분을 빼면 2.7 MB, x86에서는 4 MB 더, MuJoCo 43.5 MB), 시작부터 첫 스텝까지는 0.03초(MuJoCo 0.06초)입니다.
 x86용 휠에는 빌드가 두 벌 있어서, AVX2를 쓸 수 있는 컴퓨터에서는 그쪽을 불러옵니다. Intel Xeon 8573C의 스레드 1개로 위 표의 세 장면은 2,403,000, 245,000, 188,000스텝이고 MuJoCo는 413,000, 114,000, 125,000스텝입니다.
 
 다른 장면에서 bourbon이 몇 배 빠른지 스레드 1개, 16개 동시로 잰 값입니다. 물체 더미는 질량 0.2~5 kg의 무작위 모형 12개씩이고, 괄호는 모형에 대한 95 % 구간입니다.
 
 | | MuJoCo, 타원 마찰 | MuJoCo, 피라미드 마찰(기본값) |
 |---|---|---|
-| 몸끼리 부딪힐 수 있는 [hound.py](examples/hound.py) 로봇, 무작위 명령 | 2.1배 | 1.9배 |
+| 몸끼리 부딪힐 수 있는 [hound.py](examples/hound.py) 로봇, 무작위 명령 | 2.0배 | 1.8배 |
 | 상자 3~10개를 쌓은 탑 | 1.29배 (1.23~1.36) | 1.40배 (1.33~1.48) |
-| 바닥에 놓인 상자, 공, 캡슐 8개 | 1.10배 (1.06~1.13) | 1.10배 (1.07~1.13) |
-| 네 벽 사이의 16개 | 1.16배 (1.12~1.21) | 1.08배 (1.04~1.11) |
+| 바닥에 놓인 상자, 공, 캡슐 8개 | 1.06배 (1.02~1.09) | 1.06배 (1.03~1.10) |
+| 네 벽 사이의 16개 | 1.06배 (1.03~1.10) | 0.98배 (0.94~1.02) |
 
 직접 재려면 `PYTHONPATH=python python benchmarks/speed.py --mujoco`와 `benchmarks/piles.py`를 실행하세요.
 
@@ -224,13 +228,13 @@ bb.train(Walk, num_envs=8192, device="gpu")     # make, evaluate, to_gym, bb.Sim
 | NVIDIA | `pip install "bourbon-rl[cuda]"`나 CUDA 툴킷이 있으면 CUDA, 없으면 Vulkan이나 Direct3D 12 |
 | AMD, Intel | Vulkan이나 Direct3D 12 |
 
-같은 M1에서 16,384개를 동시에 1,000스텝 계산한 초당 물리 스텝입니다(`benchmarks/speed.py --gpu`). 예전 표는 칩이 느려지기 전에 끝나는 짧은 계산으로 재서, 로봇 팔이 3,000만까지 나왔습니다.
+같은 M1에서 16,384개를 동시에 1,000스텝 계산한 초당 물리 스텝이고, 두 번 잰 것 가운데 나은 값입니다(`benchmarks/speed.py --gpu`). 예전 표는 칩이 느려지기 전에 끝나는 짧은 계산으로 재서, 로봇 팔이 3,000만까지 나왔습니다. 칩의 클럭이 낮게 머무는 때에는 로봇 팔이 800만에 그칩니다.
 
 | | CPU 스레드 8개 | M1 GPU | |
 |---|---|---|---|
-| 관절 7개 로봇 팔 | 7,138,000 | **12,793,000** | 1.8배 |
-| 땅 위의 네 발 로봇 | 1,059,000 | **2,341,000** | 2.2배 |
-| 상자 5개 탑 | 686,000 | **1,646,000** | 2.4배 |
+| 관절 7개 로봇 팔 | 6,627,000 | **12,639,000** | 1.9배 |
+| 땅 위의 네 발 로봇 | 1,019,000 | **2,203,000** | 2.2배 |
+| 상자 5개 탑 | 675,000 | **1,464,000** | 2.2배 |
 
 Kaggle의 NVIDIA Tesla T4에서 [hound.py](examples/hound.py) 로봇이 시작 자세로 서 있을 때입니다(0.1.4 버전).
 
@@ -249,7 +253,7 @@ M1에서 [hound.py](examples/hound.py)의 학습 반복 한 번에 걸린 초입
 
 - 이 Mac에서는 기본값인 CPU만 쓰는 학습이 가장 빠릅니다. GPU는 T4 컴퓨터처럼 CPU가 GPU보다 많이 느린 곳에 맞습니다. 다만 거기서는 물리만 재 봤습니다. `bb.train(bb.make(Walk, 1024), device="gpu")`는 물리를 CPU에 둡니다.
 - 과제 코드(`observe`, `reward` 등)는 CPU에서 돕니다.
-- 단정밀도로 계산하고, 강한 충돌은 CPU보다 적은 반복으로 풉니다. 빠른 상자와 메시가 얇은 물체를 뚫거나, 여러 곳에서 한꺼번에 튀며 에너지가 늘 수도 있습니다. CPU는 둘 다 막습니다. 한 걸음의 반복은 기본 10번이고, 물체가 서로 쌓인 곳에서는 40번까지 늘어납니다. 상자 여덟 개짜리 탑은 서 있습니다. 더 높으면 `solver_iterations`를 올리세요. M1에서는 한 더미에 상자 열두 개까지 들어갑니다. 16개부터는 칩이 허용하는 메모리를 넘을 수 있고, 그때는 오류로 알려 줍니다. Direct3D 12는 한도가 더 낮아서 열두 개도 넘칠 수 있습니다. 학습은 CPU와 같은 단계를 밟습니다. 다만 PPO가 표본을 경계에서 딱 잘라내므로, 반올림만 달라도 정책이 몇 퍼센트 달라질 수 있습니다.
+- 단정밀도로 계산하고, 강한 충돌은 CPU보다 적은 반복으로 풉니다. 빠른 물체가 얇은 벽을 뚫지는 않지만, 맞고 나서 빠르게 도는 물체는 CPU보다 깊이 겹칩니다. 한 걸음의 반복은 기본 10번이고, 물체가 서로 쌓인 곳에서는 40번까지, 가벼운 물체가 수백 배 무거운 물체를 받치면 160번까지 늘어납니다. 상자 여덟 개짜리 탑은 서 있습니다. 더 높으면 `solver_iterations`를 올리세요. M1에서는 상자 48개짜리 더미도 돌아갑니다. 칩이 허용하는 메모리를 넘으면 오류로 알려 줍니다. 큰 더미는 GPU에 잘 맞지 않습니다. M1에서 상자 12개 더미를 512벌 돌리면 CPU가 다섯 배 빠르고, 32개 더미는 4,096벌이 되어야 비슷해집니다. 학습은 CPU와 같은 단계를 밟습니다. 다만 PPO가 표본을 경계에서 딱 잘라내므로, 반올림만 달라도 정책이 몇 퍼센트 달라질 수 있습니다.
 - `@bourbon.task`의 기능은 `integrator="rk4"`만 빼고 모두 됩니다. 내장 과제는 CPU에서만 돕니다.
 - **Apple M1과, CUDA로 NVIDIA Tesla T4에서 시험했습니다.** T4에서는 전체 시험이 아니라 [Kaggle 노트북](https://www.kaggle.com/code/cocoyachi/bourbon-rl-build-train-and-test-a-simulator)의 확인 항목만 돌렸습니다. Vulkan과 Direct3D 12는 CPU로 GPU를 흉내 내는 드라이버에서 시험을 통과했고, 실제 칩에서는 돌려보지 않았습니다. 다른 GPU 시뮬레이터와도 아직 비교하지 않았습니다.
 
@@ -269,7 +273,7 @@ M1에서 [hound.py](examples/hound.py)의 학습 반복 한 번에 걸린 초입
 | 힘 없이 도는 상자의 10초간 에너지 변화 | 2e-11% | 2e-7% | 107% |
 
 MuJoCo는 접촉을 일부러 부드럽게 다루므로 단단한 물체를 정답으로 삼는 이 비교에서 불리합니다.
-조건, 전체 결과, 한계는 [docs/accuracy.md](docs/accuracy.md)에 있습니다.
+조건, 전체 결과, 한계는 [docs/accuracy.ko.md](docs/accuracy.ko.md)에 있습니다.
 
 ## 한계
 

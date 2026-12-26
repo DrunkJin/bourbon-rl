@@ -63,7 +63,7 @@ jobs:
           cargo test --release -p physics
           python -c "import bourbon._lib as b; print(b.lib); assert '_v3' in b.lib._name"
       - name: GPU programs on drivers that imitate a chip (Vulkan on Linux, DirectX 12 on Windows)
-        if: runner.os != 'macOS'
+        if: runner.os != 'macOS' && runner.arch != 'ARM64'
         shell: bash
         env:
           BOURBON_GPU_SOFTWARE: 1
@@ -71,6 +71,16 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then sudo apt-get install -y mesa-vulkan-drivers; fi
           python -c "import bourbon; print(bourbon.gpu_name())"
           python -m pytest python/tests/test_gpu.py --durations 5
+      # Mesa 25.2 of Ubuntu 24.04 crashes in some of these programs on ARM (not on x86); newer ones do not.
+      - name: GPU programs on a driver that imitates a chip (a newer Vulkan driver, for ARM)
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w -e BOURBON_GPU_SOFTWARE=1 -e PYTHONPATH=/w/python \
+            -e BOURBON_LIBRARY=/w/target/release/libbourbon_core.so -e BOURBON_GPU_LIBRARY=/w/target/release/libbourbon_gpu.so debian:sid sh -ec '
+              apt-get update -qq
+              apt-get install -yqq mesa-vulkan-drivers libvulkan1 python3-pytest python3-numpy ffmpeg > /dev/null
+              python3 -c "import bourbon; print(bourbon.gpu_name())"
+              python3 -m pytest -p no:cacheprovider python/tests/test_gpu.py --durations 5'
       - name: C and C++ examples
         if: runner.os != 'Windows'
         run: |

@@ -76,6 +76,7 @@ template <class T, unsigned N> FN vec<T, N> mix_(vec<T, N> a, vec<T, N> b, T c) 
 FN float abs_(float x) { return fabsf(x); }
 FN u32 abs_(u32 x) { return x; }
 FN float pow_(float a, float b) { return powf(a, b); }
+FN float atan2_(float y, float x) { return atan2f(y, x); }
 
 template <class T, unsigned N> FN T dot_(const vec<T, N>& a, const vec<T, N>& b) {
     T r = a[0] * b[0]; for (unsigned i = 1; i < N; i++) r += a[i] * b[i]; return r;

@@ -1,11 +1,14 @@
 """Vectorized environments: built-in tasks and tasks written in Python."""
 import ctypes as C
+import difflib
 import inspect
+import warnings
+from pathlib import Path
 
 import numpy as np
 
-from ._lib import Error, Handle, Stats, array, check_device, encode, gpu_engine, lib
-from .world import FREE, World
+from ._lib import Error, Handle, Stats, array, check_device, encode, gpu_engine, lib, whole
+from .world import FREE, SLIDE, World
 
 
 def tasks():
@@ -30,9 +33,11 @@ class Env:
     roles = {}  # Role per name. With roles, step() takes and returns dicts keyed by name.
 
     def reset(self, seed=None):
+        """Restart all environments; returns the observations (num_envs, obs_dim)."""
         raise NotImplementedError
 
     def step(self, actions):
+        """One control step with actions (num_envs, act_dim); see the class for what it returns."""
         raise NotImplementedError
 
     def recorder(self, title=None):
@@ -95,19 +100,30 @@ class Recorder:
     """Collects motion; save as a 3D web page (small) or an MP4 video."""
 
     def __init__(self, handle, push):
-        self._h, self._push, self.frames = handle, push, 0
+        self._h, self._push, self.frames, self._angles = handle, push, 0, (-1.0, .3)
 
     def push(self):
+        """Add a frame: how things are now."""
         self._push()
         self.frames += 1
 
-    def save(self, path, width=640, height=360, distance=0.0, threads=0):
-        """Write .html (interactive 3D replay) or .mp4, chosen by the file name."""
+    def look(self, yaw=None, pitch=None, distance=None):
+        """Place the camera: angle around z, angle above the ground (radians), and distance (m). None keeps one."""
+        if distance is not None and not distance > 0:
+            raise ValueError(f"the distance of the camera must be more than 0, not {distance!r}")
+        angles = tuple(old if x is None else float(x) for x, old in zip((yaw, pitch), self._angles))
+        lib.rl_recorder_look(self._h, *angles, distance or 0.0)
+        self._angles = angles
+
+    def save(self, path, width=640, height=360, distance=None, threads=0):
+        """Write .html (interactive 3D replay) or .mp4, chosen by the file name. Width and height are for .mp4."""
         path = str(path)
+        width, height = whole(width, "width"), whole(height, "height")
+        self.look(distance=distance or None)
         if path.endswith(".html"):
             lib.rl_recorder_save_html(self._h, encode(path))
         elif path.endswith(".mp4"):
-            lib.rl_recorder_save_mp4(self._h, encode(path), width, height, distance, threads)
+            lib.rl_recorder_save_mp4(self._h, encode(path), width, height, 0.0, threads)
         else:
             raise ValueError("the file name must end in .html or .mp4")
         return path
@@ -119,14 +135,16 @@ FIELDS = ("q", "v", "position", "quaternion", "linear", "angular", "contact")
 
 
 class Sim:
-    """`count` independent copies of a world, without any task.
+    """`count` independent copies of a world, without any task. It takes the world as it is now: what you change
+    in it later shows in the next Sim.
 
     device="gpu" runs them on the graphics chip, in single precision. It pays off
     with several thousand copies; with fewer the processor is faster.
     """
 
     def __init__(self, world, count=1, threads=0, device="cpu"):
-        self.world, self.count, self.device = world, count, check_device(device)
+        self.world, self.count, self.device = world, whole(count, "count"), check_device(device)
+        count = self.count
         if device == "gpu":
             self._h = Handle("sim", lib.rl_sim_create_gpu, world.build(), count, gpu_engine())
         else:
@@ -156,8 +174,8 @@ class Sim:
 
     def recorder(self, title=None, dt=0.02, view=0, focus=None, goal=None):
         """Record simulation 0, with `dt` seconds between frames."""
-        h = Handle("recorder", lib.rl_recorder_create, self._h, 1 / dt,
-                   encode(title or self.world.name), float(view or self._view()))
+        h = Handle("recorder", lib.rl_recorder_create, self._h, 1 / dt, encode(title or self.world.name),
+                   float(view or self._view()))
 
         def point(f):
             p = None if f is None else np.asarray(f(), float)
@@ -167,7 +185,25 @@ class Sim:
             center = point(focus or (lambda: self.read("position")[0, min(1, self.nb - 1)]))
             lib.rl_recorder_push(h, self._h, 0, center, point(goal))
 
-        return Recorder(h, push)
+        out = Recorder(h, push)
+        if self._flat():
+            out.look(-np.pi / 2, .12)  # From the side.
+        return out
+
+    def _flat(self):
+        """Does everything that moves stay in the x-z plane?"""
+        turned, some = self.read("quaternion")[0], False
+        for b in self.world.bodies:
+            for j in b.joints:
+                if j["kind"] == FREE:
+                    return False
+                w, *u = turned[b.index]
+                axis = np.asarray(j["axis"], float) / np.linalg.norm(j["axis"])
+                axis = axis + 2 * np.cross(u, np.cross(u, axis) + w * axis)
+                some = True
+                if abs(axis[1]) > 1e-6 if j["kind"] == SLIDE else abs(axis[1]) < 1 - 1e-6:
+                    return False
+        return some
 
     def _view(self):
         """Camera distance that shows everything that can move."""
@@ -180,6 +216,9 @@ class Sim:
         return min(max(2.5 * reach, 1.5), 25)
 
     def read(self, field):
+        """"q" or "v": joint positions and speeds, (count, nq) and (count, nv). "position", "quaternion", "linear",
+        "angular" (velocities), or "contact" (force): one row per body, (count, bodies, 3 or 4). bodies[name], q_of[joint],
+        and v_of[joint] tell the places. Joint positions count from the pose in which the world was built."""
         if field not in FIELDS:
             raise ValueError(f"cannot read {field!r}; available: {', '.join(FIELDS)}")
         i = FIELDS.index(field)
@@ -190,7 +229,7 @@ class Sim:
         return out.reshape(self.count, self.nb, -1)
 
     def write(self, mask, q, v):
-        """Overwrite q and v of the simulations selected by `mask`."""
+        """Overwrite q and v of the simulations selected by `mask`, one True or False each."""
         mask = array(mask, np.uint8, (self.count,), "mask")
         q = array(q, float, (self.count, self.nq), "q")
         v = array(v, float, (self.count, self.nv), "v")
@@ -241,6 +280,11 @@ class Part:
     position = property(lambda self: self._s._field("position")[:, self._i])
     quaternion = property(lambda self: self._s._field("quaternion")[:, self._i])
     velocity = property(lambda self: self._s._field("linear")[:, self._i])
+
+    def __getattr__(self, name):  # Only called for names that do not exist.
+        near = {"pos": "position", "xpos": "position", "vel": "velocity", "quat": "quaternion", "rotation": "quaternion",
+                "omega": "angular_velocity"}.get(name)
+        raise AttributeError(f"a body has no `{name}`" + (f"; did you mean `{near}`?" if near else ""))
     angular_velocity = property(lambda self: self._s._field("angular")[:, self._i])
 
     @property
@@ -334,6 +378,9 @@ class State:
         return self._pair(lib.rl_sim_impact, "impact", body, other, (self.n,))
 
     def _pair(self, read, what, body, other, shape):
+        for name in (body, other):
+            if name in ("ground", "floor", "terrain") and name not in self._sim.bodies:
+                raise KeyError(f"no body named {name!r}; the ground is called 'world' here")
         pair = (_index(self._sim.bodies, body, "body"), _index(self._sim.bodies, other, "body"))
         if (what, *pair) not in self._cache:
             out = np.empty(shape)
@@ -345,11 +392,29 @@ class State:
         """True where two bodies touched at any moment of the last control step."""
         return self.contact(body, other).any(1)
 
+    def __getattr__(self, name):  # Only called for names that do not exist.
+        raise AttributeError(_no_memory(name, self.__dict__.get("_memory", ())))
+
+    def __setattr__(self, name, value):
+        """`s.last = x` for something in `memory` keeps x: restarts write there, too."""
+        memory = self.__dict__.get("_memory", ())
+        if name in memory:
+            x, old = np.array(value, float), memory[name]
+            if x.shape != old.shape:
+                try:
+                    x = np.broadcast_to(x, old.shape).copy()
+                except ValueError:
+                    raise ValueError(f"s.{name} has shape {old.shape}, as declared in `memory`; it cannot take shape "
+                                     f"{x.shape}" + (". Write x[:, None] for one number per environment"
+                                                     if x.shape == old.shape[:1] else "")) from None
+            memory[name] = value = x
+        object.__setattr__(self, name, value)
+
     def push(self, body, force=(0, 0, 0), torque=(0, 0, 0)):
         """Apply a world-frame force (N) and torque (N m) until the next control step."""
         w = self._wrench[:, _index(self._sim.bodies, body, "body")]
-        w[:, :3] += force
-        w[:, 3:] += torque
+        w[:, :3] += _rows(force, self.n, 3)
+        w[:, 3:] += _rows(torque, self.n, 3)
         self._pushed = True
 
     def move(self, body, position=None, velocity=None, rotation=None, angular_velocity=None):
@@ -379,6 +444,29 @@ class State:
         if angular_velocity is not None:
             w[:, 3:] = _rows(angular_velocity, self.n, 3)
         self._moved = True
+
+
+# What people who know MuJoCo or Gymnasium look for, and what it is here.
+OTHER_NAMES = {"qpos": "s.q", "qvel": "s.v", "data": "s.q, s.v, and s.body(name)", "ctrl": "s.action",
+               "sensor": "s.q, s.v, and s.body(name)", "sensordata": "s.q, s.v, and s.body(name)", "xpos": "s.body(name).position",
+               "obs": "what observe() returns", "t": "s.time", "num_envs": "s.n"}
+OTHER_METHODS = {"step": "control", "_get_obs": "observe", "get_obs": "observe", "observation": "observe", "done": "terminated",
+                 "is_done": "terminated", "is_terminated": "terminated", "get_reward": "reward", "compute_reward": "reward",
+                 "reset_model": "reset", "is_success": "succeeded", "info": "metrics", "truncated": "seconds= in @bb.task", "get_info": "metrics", "_get_info": "metrics"}
+
+
+def _no_memory(name, memory, value=None, start=False):
+    if name in OTHER_NAMES and (value is None and not start or name in ("qpos", "qvel")):
+        return f"there is no s.{name}; here it is {OTHER_NAMES[name]}"
+    if start and (hasattr(State, name) or name in ("time", "steps", "dt", "action", "last_action")):
+        return (f"s.{name} is not there in reset(), where the new episode is only being made: change s.q and s.v, or use s.set() and "
+                "s.place()")
+    if not start and hasattr(Start, name):
+        return f"s.{name}() is only there in reset()"
+    known = f" Declared: {', '.join(memory)}." if memory else ""
+    width = 3 if value is None else 1 if np.ndim(value) < 2 else np.shape(value)[-1]
+    return (f"there is no s.{name}. To keep a value through the episode, declare it in the class with its "
+            f"width: memory = {{{name!r}: {width}}}.{known}")
 
 
 def _turn(a, b):
@@ -421,10 +509,23 @@ class Start:
         self._sim, self.n, self._still = sim, len(ids), {}
         self.q = np.tile(sim.q0, (self.n, 1))
         self.v = np.zeros((self.n, sim.nv))
+        self._memory = memory
         for k, a in memory.items():
             setattr(self, k, a[ids])
 
+    def __setattr__(self, name, value):
+        if name[0] != "_" and name not in ("n", "q", "v") and name not in self._memory:
+            raise AttributeError(_no_memory(name, self._memory, value, True))
+        object.__setattr__(self, name, value)
+
+    def __getattr__(self, name):  # Only called for names that do not exist.
+        raise AttributeError(_no_memory(name, self.__dict__.get("_memory", ()), start=True))
+
     def set(self, joint, position, velocity=0.0):
+        """Position (rad or m) and velocity of a joint: one number for all, or one per environment."""
+        if isinstance(self._sim.q_of.get(joint), slice) and np.shape(position)[-1:] != (7,):
+            raise ValueError(f"{joint!r} moves freely, so it has no single position; use "
+                             f"s.place({joint!r}, position=...)")
         self.q[:, _index(self._sim.q_of, joint, "joint")] = position
         self.v[:, _index(self._sim.v_of, joint, "joint")] = velocity
 
@@ -478,6 +579,35 @@ class Start:
         return _rows(x, self.n, width)
 
 
+KNOWN = ("observe", "reward", "terminated", "succeeded", "reset", "metrics", "control", "camera", "goal",
+         "choices", "actions", "view", "memory")
+
+
+def rounded(env):
+    """What to say where control_hz does not fit the time step of the world, or None."""
+    if not isinstance(env, TaskEnv) or abs((hz := env.task._bourbon["control_hz"]) * env.control_dt - 1) <= .01:
+        return None
+    return (f"control_hz={hz:g} becomes {1 / env.control_dt:.4g}: a control step is a whole number of "
+            f"steps of dt={env.sim.world.dt:g} s")
+
+
+def misspelled(cls):
+    """Names in a task class that nothing uses and that look like one that is missing: [(name, meant)]."""
+    out = []
+    # What other methods use is a helper, whatever its name.
+    used = {n for f in vars(cls).values() if hasattr(f, "__code__") for n in f.__code__.co_names}
+    for name in vars(cls):
+        if name in used:
+            continue
+        if name in OTHER_METHODS and callable(getattr(cls, name)) and not hasattr(cls, OTHER_METHODS[name]):
+            out.append((name, OTHER_METHODS[name]))
+            continue
+        near = [] if name[0] == "_" or name in KNOWN else difflib.get_close_matches(name, KNOWN, 1, .8)
+        if near and not hasattr(cls, near[0]):
+            out.append((name, near[0]))
+    return out
+
+
 def task(world, control_hz=50, seconds=10, agents=1, roles=None):
     """Turn a class into a task.
 
@@ -496,6 +626,9 @@ def task(world, control_hz=50, seconds=10, agents=1, roles=None):
                          control(), or with `actions` or `choices`, motors stay at rest
       camera(s), goal(s) points (3 numbers) for recordings of environment 0
 
+    `control_hz` is rounded so that a control step is a whole number of steps of the world's `dt` (5 ms unless given).
+    Forces from s.push(...) stay the same for a whole control step.
+
     Class attributes:
       choices = {"move": ["left", "stay", "right"]}   pick options, read with s.chose(...)
       actions = 2                 number of continuous actions, when not one per motor
@@ -510,6 +643,8 @@ def task(world, control_hz=50, seconds=10, agents=1, roles=None):
     methods are observe(s, role, me) and reward(s, role, me), and actions are read with
     s.action["tagger"][:, me] and s.chose("move", "left", "runner")[:, me].
     """
+    if isinstance(world, type) and callable(getattr(world, "observe", None)):
+        raise TypeError(f"@bb.task needs the world: write @bb.task(world) above class {world.__name__}")
     if not isinstance(world, World) and not callable(world):
         raise TypeError("the first argument of @task must be a World")
     if not seconds > 0 or not control_hz > 0:
@@ -519,12 +654,16 @@ def task(world, control_hz=50, seconds=10, agents=1, roles=None):
     if roles is not None:
         if agents != 1:
             raise ValueError("use either `agents` or `roles`, not both")
-        if not roles or any(not isinstance(k, str) or not k.isidentifier() for k in roles):
-            raise ValueError("roles must map simple names to player counts")
+        if not isinstance(roles, dict) or not roles or any(not isinstance(k, str) or not k.isidentifier() for k in roles):
+            raise ValueError(f"roles must map simple names to player counts, as in {{\"tagger\": 1, \"runner\": 2}}, not {roles!r}")
+        if "latest" in roles:
+            raise ValueError("a role cannot be named 'latest': tasks without roles save their policy under that name")
         if any(int(n) != n or n < 1 for n in roles.values()):
             raise ValueError("every role needs at least one player")
 
     def wrap(cls):
+        for name, meant in misspelled(cls):
+            warnings.warn(f"nothing uses {cls.__name__}.{name}; did you mean `{meant}`?", stacklevel=2)
         for need in ("observe", "reward"):
             if not callable(getattr(cls, need, None)):
                 raise TypeError(f"task {cls.__name__} needs a method {need}")
@@ -539,6 +678,11 @@ def task(world, control_hz=50, seconds=10, agents=1, roles=None):
                     want += ["role", "me"] if roles else ["me"] if agents > 1 else []
                 if len(inspect.signature(f).parameters) != len(want):
                     raise TypeError(f"{cls.__name__}.{name} must take ({', '.join(want)})")
+        if isinstance(world, World):
+            real = 1 / (max(1, round(1 / (control_hz * world.dt))) * world.dt)
+            if abs(control_hz / real - 1) > .05:
+                warnings.warn(f"control_hz={control_hz:g} becomes {real:.4g}: a control step is a whole number of steps of "
+                              f"dt={world.dt:g} s", stacklevel=2)
         cls._bourbon = dict(world=world, control_hz=control_hz, seconds=seconds, agents=agents,
                           roles=dict(roles or {}))
         return cls
@@ -590,12 +734,15 @@ class TaskEnv(Env):
         self._span = np.array([m["span"] for m in world.motors])
         self._teams = self._make_teams(cls, spec, world)
         self.state = State(self.sim, self._teams, self.control_dt)
-        self.memory = {}
+        self.memory, self._same, self._widths = {}, {}, {}
+        self.agents = spec["agents"]
         for k, w in getattr(cls, "memory", {}).items():
             if hasattr(self.state, k) or hasattr(Start, k):
                 raise ValueError(f"memory name {k!r} is reserved")
             self.memory[k] = np.zeros((num_envs,) + ((w,) if np.isscalar(w) else tuple(w)))
-            setattr(self.state, k, self.memory[k])
+        self.state._memory = self.memory
+        for k, x in self.memory.items():
+            setattr(self.state, k, x)
         self.linger, self._late = 0, 0  # Steps a recording runs on after an episode ends.
         self._seen = {}
         self.rng = np.random.default_rng(seed)
@@ -660,7 +807,12 @@ class TaskEnv(Env):
             poses[ids] = pose
             self.sim.place(mask, body, poses)
         for k, a in self.memory.items():
-            a[ids] = getattr(s, k)
+            x = np.asarray(getattr(s, k), float)
+            try:
+                a[ids] = x
+            except ValueError:
+                raise ValueError(f"{self.name}.reset: s.{k} has shape {a[ids].shape}, as declared in `memory`; "
+                                 f"it cannot take shape {x.shape}") from None
         t = self.state
         t._cache.clear()
         t.steps[ids] = t.time[ids] = 0
@@ -669,7 +821,7 @@ class TaskEnv(Env):
         for team in self._teams.values():
             team.now[ids] = team.before[ids] = 0
 
-    def _vector(self, value, what, dtype=np.float32):
+    def _vector(self, value, what, dtype=np.float32, who=()):
         if value is None:
             raise ValueError(f"{self.name}.{what} returned nothing; is a `return` missing?")
         a = np.asarray(value)
@@ -677,6 +829,10 @@ class TaskEnv(Env):
             raise ValueError(f"{self.name}.{what} must return True or False per environment, such as "
                              f"`height < 0.2`, not numbers like {a.flat[np.argmax(~np.isin(a, (0, 1)))]:.3g}")
         if a.ndim == 0:
+            # A constant is fine. A value that depends on the state must not be mixed over the environments.
+            if self.worlds > 1 and (dtype is bool and a or self._same.setdefault((what, *who), a) != a):
+                raise ValueError(f"{self.name}.{what} returned a single {a} for all {self.worlds} environments. "
+                                 "Return one value for each: no mean(), any() or max() over all of them")
             a = np.full(self.worlds, a)
         if a.shape != (self.worlds,):
             raise ValueError(f"{self.name}.{what} must return one value per environment, "
@@ -688,17 +844,21 @@ class TaskEnv(Env):
         out = {}
         for role, t in self._teams.items():
             if t.now.ndim == 2:  # A single player.
-                out[role] = use(method(self.state))
+                out[role] = use(method(self.state), (role, 0))
                 continue
             who = () if role is None else (role,)
-            rows = np.stack([use(method(self.state, *who, i)) for i in range(t.players)], 1)
+            rows = np.stack([use(method(self.state, *who, i), (role, i)) for i in range(t.players)], 1)
             out[role] = rows.reshape(t.rows, *rows.shape[2:])
         return self._pack(out)
 
     def _pack(self, d):
         return d[None] if None in d else d
 
-    def _join(self, parts):
+    def _join(self, parts, who):
+        if parts is None:
+            raise ValueError(f"{self.name}.observe returned nothing; is a `return` missing?")
+        if isinstance(parts, dict):
+            raise TypeError(f"{self.name}.observe must return a list of arrays, not a dict; for example [s.q, s.v]")
         parts = [parts] if isinstance(parts, np.ndarray) else list(parts)
         columns = []
         for i, p in enumerate(parts):
@@ -707,7 +867,12 @@ class TaskEnv(Env):
                 raise ValueError(f"{self.name}.observe: item {i} has shape {p.shape}, "
                                  f"but the first size must be {self.worlds}")
             columns.append(p.reshape(self.worlds, -1))
-        return np.concatenate(columns, 1)
+        out = np.concatenate(columns, 1)
+        width = self._widths.setdefault(who[0], out.shape[1])
+        if out.shape[1] != width:
+            raise ValueError(f"{self.name}.observe returned {out.shape[1]} numbers per environment, but {width} "
+                             "before; it must always be the same number, for every player of a role too")
+        return out
 
     def _observe(self):
         return self._each(self.task.observe, self._join)
@@ -715,7 +880,13 @@ class TaskEnv(Env):
     def reset(self, seed=None):
         if seed is not None:
             self.rng = np.random.default_rng(seed)
-        self._start(np.arange(self.worlds))
+        return self.restart(np.arange(self.worlds))
+
+    def restart(self, ids, seed=None):
+        """Restart some of the environments. Returns the observations of all."""
+        if seed is not None:
+            self.rng = np.random.default_rng(seed)
+        self._start(np.asarray(ids, int))
         return self._observe()
 
     def _control(self):
@@ -734,10 +905,47 @@ class TaskEnv(Env):
             ctrl = self._home + self._span * np.concatenate(
                 [t.now.reshape(self.worlds, -1) for t in self._teams.values()], 1)
         if s._pushed or was:
+            self._given("a force", s._wrench)
             self.sim.push(s._wrench)
         if s._moved or moved:
+            self._given("a velocity", s._glide)
             self.sim.move(s._glide)
+        self._given("a motor command", ctrl)
         return ctrl
+
+    def _sound(self):
+        """Stop with the cause where speeds grew without end: the observations would overflow next."""
+        v = self.state.v
+        if v.size == 0 or v.max() < 1e15 and v.min() > -1e15:  # Not true for nan either.
+            return
+        world, column = np.argwhere(~(np.abs(v) < 1e15))[0]
+        joint = next(j for j, at in self.sim.v_of.items()
+                     if (at.start <= column < at.stop if isinstance(at, slice) else at == column))
+        body = next(b.name for b in self.sim.world.bodies for j in b.joints if j["name"] == joint)
+        raise Error(f"the simulation blew up {self._when(world)}: the speed of {body!r} grew to {abs(v[world, column]):.2g}. "
+                    + self._stiff())
+
+    def _when(self, world):
+        return f"in step {int(self.state.steps[world]) + 1} of environment {world}"
+
+    def _stiff(self):
+        if hasattr(self.task, "control"):
+            return ("Often a force from control() is too stiff: it holds for a whole control step, so `-c * speed` grows "
+                    f"without end if c is above 2 * mass (or inertia) * {1 / self.control_dt:.4g}, the control_hz. Lower c, "
+                    "raise control_hz, or use a servo or the damping of a joint")
+        return ("Look for bodies that start inside each other, very light bodies with strong motors, or try a smaller "
+                "`dt` in the World")
+
+    def _given(self, what, x):
+        """What control() asks for must be numbers."""
+        if x is None or np.isfinite(x).all():
+            return
+        world = np.argwhere(~np.isfinite(x))[0][0]
+        fast = np.abs(self.state.v[world]).max()
+        if fast > 1e4:
+            raise Error(f"the simulation blew up {self._when(world)}: speeds reached {fast:.2g}. " + self._stiff())
+        raise ValueError(f"{self.name}.control gave nan or inf as {what} {self._when(world)}; look for a division by 0, "
+                         "or a root or logarithm of a number below 0")
 
     def step(self, actions):
         if self.roles and set(actions) != set(self.roles):
@@ -747,6 +955,7 @@ class TaskEnv(Env):
         s = self.state
         self.sim.step(self._control(), self.substeps)
         s._cache.clear()
+        self._sound()
         s.steps += 1
         s.time[:] = s.steps * self.control_dt
         term = np.zeros(self.worlds, bool)
@@ -756,7 +965,7 @@ class TaskEnv(Env):
         if hasattr(self.task, "succeeded"):
             won = self._vector(self.task.succeeded(s), "succeeded", bool)
             term = term | won
-        reward = self._each(self.task.reward, lambda r: self._vector(r, "reward"))
+        reward = self._each(self.task.reward, lambda r, who: self._vector(r, "reward", who=who))
         trunc = ~term & (s.steps >= self.max_steps)
         obs = last = self._observe()
         metrics = self._metrics()
@@ -777,7 +986,11 @@ class TaskEnv(Env):
         """Results of the current episodes, one value per world."""
         if not hasattr(self.task, "metrics"):
             return {}
-        for name, x in self.task.metrics(self.state).items():
+        found = self.task.metrics(self.state)
+        if not isinstance(found, dict):
+            raise TypeError(f'{self.name}.metrics must return a dict such as {{"hit": array}}, not '
+                            f"{type(found).__name__}")
+        for name, x in found.items():
             if name in RESERVED or "/" in name:
                 raise ValueError(f"metric name {name!r} is reserved")
             flag = np.asarray(x).dtype == bool
@@ -812,11 +1025,12 @@ def make(task, num_envs=1, seed=1, threads=0, device="cpu"):
     """
     from .gym import GymEnv, is_gym
     check_device(device)
-    if num_envs < 1:
-        raise ValueError("num_envs must be at least 1")
+    num_envs = whole(num_envs, "num_envs")
     if is_gym(task):
         return GymEnv(task, num_envs, seed)
     if isinstance(task, str):
+        if Path(task).exists():
+            raise ValueError(f"{task!r} is a file or folder; give the task first, and then its policy")
         if device == "gpu":
             raise ValueError(f"the built-in task {task!r} runs on the CPU only; "
                              'device="gpu" works with your own @bourbon.task classes')

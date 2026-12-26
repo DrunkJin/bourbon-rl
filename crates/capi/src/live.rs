@@ -17,6 +17,9 @@ struct State {
     clip: Option<(usize, Arc<String>)>,
     seen: Option<Instant>,
     done: bool,
+    /// A page heard that the training is done, and which clip was sent last.
+    told: bool,
+    sent: Option<usize>,
 }
 
 /// Dropping the handle leaves the page reachable until the process ends.
@@ -69,8 +72,20 @@ impl Live {
         self.state.lock().unwrap().clip = Some((iteration, data));
     }
 
+    /// The process often ends right after this, and the page with it: let one that is open hear of the end first.
     pub fn done(&self) {
         self.state.lock().unwrap().done = true;
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            {
+                let s = self.state.lock().unwrap();
+                let watched = s.seen.is_some_and(|t| t.elapsed() < Duration::from_secs(4));
+                if !watched || s.told && s.clip.as_ref().is_none_or(|c| s.sent == Some(c.0)) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -124,12 +139,18 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>, page: &str) -> std::io::Re
                     rows.join(",")
                 )
             };
-            send("200 OK", "application/json", &body)
+            send("200 OK", "application/json", &body)?;
+            state.lock().unwrap().told |= body.starts_with("{\"done\":true");
+            Ok(())
         }
         "/clip" => {
             let clip = state.lock().unwrap().clip.clone();
             match clip {
-                Some((_, data)) => send("200 OK", "application/json", &data),
+                Some((iteration, data)) => {
+                    send("200 OK", "application/json", &data)?;
+                    state.lock().unwrap().sent = Some(iteration);
+                    Ok(())
+                }
                 None => send("404 Not Found", "text/plain", "no clip yet"),
             }
         }

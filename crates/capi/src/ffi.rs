@@ -15,14 +15,15 @@ use physics::*;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::path::PathBuf;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 
 pub const ABI_VERSION: u32 = 1;
 
 thread_local! {
     static ERROR: RefCell<CString> = RefCell::default();
-    static PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
 }
+/// What went wrong last, on any thread: worlds are stepped on threads of their own.
+static PANIC: Mutex<Option<String>> = Mutex::new(None);
 
 /// Run `f`; turn errors and panics into -1 plus a message, never an abort.
 fn guard(f: impl FnOnce() -> Result<(), String>) -> c_int {
@@ -35,11 +36,15 @@ fn guard(f: impl FnOnce() -> Result<(), String>) -> c_int {
                 .cloned()
                 .or_else(|| info.payload().downcast_ref::<&str>().map(|s| s.to_string()))
                 .unwrap_or_else(|| "internal error".into());
-            PANIC.with(|p| *p.borrow_mut() = Some(text));
+            // Threads that wait for others only repeat that something went wrong there.
+            let mut last = PANIC.lock().unwrap_or_else(PoisonError::into_inner);
+            if last.is_none() || !text.contains("scoped thread panicked") {
+                *last = Some(text);
+            }
         }));
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
-        Err(PANIC.with(|p| p.borrow_mut().take()).unwrap_or_else(|| "internal error".into()))
+        Err(PANIC.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_else(|| "internal error".into()))
     });
     match result {
         Ok(()) => 0,
@@ -87,16 +92,38 @@ unsafe fn give<T>(out: *mut *mut T, value: T) -> Result<(), String> {
     *handle_mut(out)? = Box::into_raw(Box::new(value));
     Ok(())
 }
-unsafe fn vec3(p: *const f64, default: V3) -> V3 {
-    if p.is_null() { default } else { v3(*p, *p.add(1), *p.add(2)) }
+unsafe fn vec3(p: *const f64, default: V3) -> Result<V3, String> {
+    if p.is_null() {
+        return Ok(default);
+    }
+    let x = [*p, *p.add(1), *p.add(2)];
+    finite("each value of a position, axis, or other vector", &x)?;
+    Ok(v3(x[0], x[1], x[2]))
+}
+fn finite(what: &str, x: &[f64]) -> Result<(), String> {
+    x.iter().find(|x| !x.is_finite()).map_or(Ok(()), |x| Err(format!("{what} must be a finite number, got {x}")))
+}
+/// Where `rl_model_*` puts the number of what it made.
+unsafe fn number<'a>(id: *mut usize) -> Result<&'a mut usize, String> {
+    id.as_mut().ok_or_else(|| "id is NULL".into())
+}
+/// A policy file, or the one in a run folder.
+fn policy_file(path: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(path);
+    if path.is_dir() { path.join("latest.policy") } else { path.into() }
 }
 unsafe fn quat(p: *const f64) -> Result<Quat, String> {
     if p.is_null() {
         return Ok(Quat::IDENTITY);
     }
-    let q = Quat { w: *p, v: v3(*p.add(1), *p.add(2), *p.add(3)) };
-    let n = q.w * q.w + q.v.dot(q.v);
-    if n.is_finite() && n > 1e-12 { Ok(q.normalized()) } else { Err("the quaternion is zero".into()) }
+    let x = [*p, *p.add(1), *p.add(2), *p.add(3)];
+    finite("each value of a quaternion", &x)?;
+    // Squares of very large or small values would leave the range of numbers.
+    let most = x.iter().fold(0.0, |m: f64, x| m.max(x.abs()));
+    if most == 0.0 {
+        return Err("the quaternion is zero".into());
+    }
+    Ok(Quat { w: x[0] / most, v: v3(x[1] / most, x[2] / most, x[3] / most) }.normalized())
 }
 
 #[no_mangle]
@@ -272,7 +299,7 @@ pub unsafe extern "C" fn rl_model_options(
             return Err(format!("dt must be between 0 and 0.1 seconds, got {dt}"));
         }
         m.dt = dt;
-        m.gravity = vec3(gravity, m.gravity);
+        m.gravity = vec3(gravity, m.gravity)?;
         m.integrator = match integrator {
             0 => Integrator::SemiImplicit,
             1 => Integrator::Rk4,
@@ -297,11 +324,11 @@ pub unsafe extern "C" fn rl_model_body(
     id: *mut usize,
 ) -> c_int {
     guard(|| {
-        let m = handle_mut(model)?;
+        let (m, id) = (handle_mut(model)?, number(id)?);
         let q = quat(quaternion)?;
-        let b = m.body(parent, vec3(position, V3::ZERO));
+        let b = m.body(parent, vec3(position, V3::ZERO)?);
         m.bodies[b].local.q = q;
-        *handle_mut(id)? = b;
+        *id = b;
         Ok(())
     })
 }
@@ -318,8 +345,12 @@ pub unsafe extern "C" fn rl_model_mass(
     guard(|| {
         let m = handle_mut(model)?;
         let i = input(inertia, 6, 6, "inertia")?;
+        finite("the inertia", i)?;
+        if !(mass >= 0.0 && mass.is_finite()) {
+            return Err(format!("the mass must be 0 or more, got {mass}"));
+        }
         let i = M3 { c: [v3(i[0], i[3], i[4]), v3(i[3], i[1], i[5]), v3(i[4], i[5], i[2])] };
-        m.set_mass(body, mass, vec3(com, V3::ZERO), i);
+        m.set_mass(body, mass, vec3(com, V3::ZERO)?, i);
         Ok(())
     })
 }
@@ -340,7 +371,7 @@ pub unsafe extern "C" fn rl_model_joint(
     id: *mut usize,
 ) -> c_int {
     guard(|| {
-        let axis = vec3(axis, V3::Z);
+        let axis = vec3(axis, V3::Z)?;
         if !(axis.norm() > 1e-9) {
             return Err("the joint axis is zero".into());
         }
@@ -350,17 +381,25 @@ pub unsafe extern "C" fn rl_model_joint(
             2 => Joint::slide(axis),
             other => return Err(format!("unknown joint kind {other}")),
         }
-        .anchor(vec3(anchor, V3::ZERO))
+        .anchor(vec3(anchor, V3::ZERO)?)
         .damping(damping)
         .stiffness(stiffness)
         .armature(armature);
+        finite("damping, stiffness, and armature each", &[damping, stiffness, armature])?;
         if damping < 0.0 || stiffness < 0.0 || armature < 0.0 {
             return Err("damping, stiffness, and armature must not be negative".into());
+        }
+        if lower.is_nan() || upper.is_nan() {
+            return Err(format!("the limits must be numbers, got {lower} and {upper}"));
+        }
+        if kind == 0 && (stiffness > 0.0 || lower < upper) {
+            return Err("a free joint has no spring and no limits".into());
         }
         if lower < upper {
             j = j.limit(lower, upper);
         }
-        *handle_mut(id)? = handle_mut(model)?.joint(body, j);
+        let id = number(id)?; // Before anything is made.
+        *id = handle_mut(model)?.joint(body, j);
         Ok(())
     })
 }
@@ -423,7 +462,7 @@ pub unsafe extern "C" fn rl_model_geom(
     id: *mut usize,
 ) -> c_int {
     guard(|| {
-        let s = if shape == 0 { V3::ZERO } else { vec3(input(size, 3, 3, "size")?.as_ptr(), V3::ZERO) };
+        let s = if shape == 0 { V3::ZERO } else { vec3(input(size, 3, 3, "size")?.as_ptr(), V3::ZERO)? };
         let (shape, used) = match shape {
             0 => (Shape::Plane, 0),
             1 => (Shape::Sphere { r: s.x }, 1),
@@ -437,11 +476,12 @@ pub unsafe extern "C" fn rl_model_geom(
         if !(0.0..=1.0).contains(&bounce) {
             return Err(format!("bounce must be between 0 and 1, got {bounce}"));
         }
-        if !(mass >= 0.0 && friction >= 0.0) {
+        finite("mass and friction each", &[mass, friction])?;
+        if mass < 0.0 || friction < 0.0 {
             return Err("mass and friction must not be negative".into());
         }
         let mut g = Geom::new(shape, mass)
-            .at(vec3(position, V3::ZERO))
+            .at(vec3(position, V3::ZERO)?)
             .rotated(quat(quaternion)?)
             .friction(friction)
             .bounce(bounce);
@@ -449,7 +489,8 @@ pub unsafe extern "C" fn rl_model_geom(
             g = g.color([*color, *color.add(1), *color.add(2)]);
         }
         g.collide = collide != 0;
-        *handle_mut(id)? = handle_mut(model)?.geom(body, g);
+        let id = number(id)?;
+        *id = handle_mut(model)?.geom(body, g);
         Ok(())
     })
 }
@@ -479,18 +520,20 @@ pub unsafe extern "C" fn rl_model_hull(
         if !(0.0..=1.0).contains(&bounce) {
             return Err(format!("bounce must be between 0 and 1, got {bounce}"));
         }
-        if !(mass >= 0.0 && friction >= 0.0) {
+        finite("mass and friction each", &[mass, friction])?;
+        if mass < 0.0 || friction < 0.0 {
             return Err("mass and friction must not be negative".into());
         }
         let mut g = Geom::hull(&points, if corners == 0 { hull::MAX_CORNERS } else { corners }, mass)?
             .friction(friction)
             .bounce(bounce);
-        g.local = Pose { p: vec3(position, V3::ZERO), q: quat(quaternion)? } * g.local;
+        g.local = Pose { p: vec3(position, V3::ZERO)?, q: quat(quaternion)? } * g.local;
         if !color.is_null() {
             g = g.color([*color, *color.add(1), *color.add(2)]);
         }
         g.collide = collide != 0;
-        *handle_mut(id)? = handle_mut(model)?.geom(body, g);
+        let id = number(id)?;
+        *id = handle_mut(model)?.geom(body, g);
         Ok(())
     })
 }
@@ -513,6 +556,7 @@ pub unsafe extern "C" fn rl_model_terrain(
         if h.iter().any(|h| !h.is_finite()) {
             return Err("terrain heights must be finite".into());
         }
+        finite("the cell size and the place of the terrain each", &[cell, x, y])?;
         handle_mut(model)?.add_terrain(Arc::new(Terrain::new(nx, ny, cell, (x, y), h)));
         Ok(())
     })
@@ -537,7 +581,22 @@ pub unsafe extern "C" fn rl_model_actuator(
         if !(max_force >= 0.0) {
             return Err("max_force must not be negative".into());
         }
-        *handle_mut(id)? = handle_mut(model)?.actuator(joint, drive, max_force);
+        finite("the gain", &[gain])?;
+        let id = number(id)?;
+        *id = handle_mut(model)?.actuator(joint, drive, max_force);
+        Ok(())
+    })
+}
+
+/// Let an actuator also pull with -damping times the speed of its joint. All of it together stays within max_force.
+#[no_mangle]
+pub unsafe extern "C" fn rl_model_actuator_damping(model: *mut Model, id: usize, damping: f64) -> c_int {
+    guard(|| {
+        if !(damping >= 0.0 && damping.is_finite()) {
+            return Err("the damping of a motor must not be negative".into());
+        }
+        let m = handle_mut(model)?;
+        m.actuators.get_mut(id).ok_or_else(|| format!("no actuator {id}"))?.damping = damping;
         Ok(())
     })
 }
@@ -626,7 +685,7 @@ pub unsafe extern "C" fn rl_rotate(q: *const f64, q_len: usize, v: *mut f64, v_l
         }
         let q = input(q, q_len, v_len / 3 * 4, "quaternions")?;
         for (q, v) in q.chunks_exact(4).zip(output(v, v_len, v_len, "vectors")?.chunks_exact_mut(3)) {
-            let q = Quat { w: q[0], v: v3(q[1], q[2], q[3]) };
+            let q = quat(q.as_ptr())?;
             let turned = (if back != 0 { q.conj() } else { q }).rotate(v3(v[0], v[1], v[2]));
             v.copy_from_slice(&[turned.x, turned.y, turned.z]);
         }
@@ -691,6 +750,12 @@ pub unsafe extern "C" fn rl_sim_write(
         let v = input(v, v_len, n * s.model.nv, "v")?;
         if q.iter().chain(v).any(|x| !x.is_finite()) {
             return Err("q and v must be finite".into());
+        }
+        for j in s.model.joints.iter().filter(|j| j.kind == physics::JointKind::Free) {
+            let zero = |q: &[f64]| q[j.qadr + 3..j.qadr + 7].iter().map(|x| x * x).sum::<f64>() < 1e-12;
+            if q.chunks_exact(s.model.nq).zip(mask).any(|(q, m)| *m != 0 && zero(q)) {
+                return Err("the quaternion of a free body must not be all zeros; (1, 0, 0, 0) means not turned".into());
+            }
         }
         s.write(mask, q, v)
     })
@@ -1009,7 +1074,7 @@ pub unsafe extern "C" fn rl_learner_resume(p: *mut Learner, path: *const c_char)
     guard(|| {
         let path = text(path, "path")?;
         let l = handle_mut(p)?;
-        l.resume(path.as_ref()).map(|_| ()).map_err(|e| format!("cannot resume from {path}: {e}"))
+        l.resume(&policy_file(path)).map(|_| ()).map_err(|e| format!("cannot resume from {path}: {e}"))
     })
 }
 
@@ -1023,7 +1088,7 @@ pub unsafe extern "C" fn rl_learner_policy(p: *const Learner, out: *mut *mut Pol
 pub unsafe extern "C" fn rl_policy_load(path: *const c_char, out: *mut *mut Policy) -> c_int {
     guard(|| {
         let path = text(path, "path")?;
-        give(out, Policy::load(path.as_ref()).map_err(|e| format!("cannot load {path}: {e}"))?)
+        give(out, Policy::load(&policy_file(path)).map_err(|e| format!("cannot load {path}: {e}"))?)
     })
 }
 
@@ -1032,6 +1097,9 @@ pub unsafe extern "C" fn rl_policy_load(path: *const c_char, out: *mut *mut Poli
 pub unsafe extern "C" fn rl_policy_export(p: *const Policy, path: *const c_char) -> c_int {
     guard(|| {
         let path = text(path, "path")?;
+        if let Some(folder) = std::path::Path::new(path).parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
         handle(p)?.export(path.as_ref()).map_err(|e| format!("cannot write {path}: {e}"))
     })
 }
@@ -1059,7 +1127,10 @@ pub unsafe extern "C" fn rl_policy_act(
     guard(|| {
         let p = handle(p)?;
         let (no, na) = (p.obs_dim(), p.act_dim());
-        let mut x = input(obs, obs_len, count * no, "observations")?.to_vec();
+        let mut x = input(obs, obs_len, count.checked_mul(no).ok_or("too many observations")?, "observations")?.to_vec();
+        if x.iter().any(|x| !x.is_finite()) {
+            return Err("observations must be finite".into());
+        }
         let out = output(actions, actions_len, count * na, "actions")?;
         p.norm.apply(&mut x);
         let mut tape = Tape::default();
@@ -1104,6 +1175,11 @@ pub unsafe extern "C" fn rl_train(
         let task = text(task, "task")?;
         run::make(task)?;
         let mut o = run::Options::for_task(task);
+        // Before the work, not after it: the name of a run is short, a directory given has its own length.
+        let given = options.as_ref().map_or(Ok(None), |x| optional(x.dir, "dir"))?;
+        if !dir_out.is_null() && dir_len < given.map_or(64, |d| d.len() + 1) {
+            return Err(format!("the buffer for the run directory is too small: {dir_len} bytes; give 4096"));
+        }
         if let Some(x) = options.as_ref() {
             o.config = x.config.over(o.config)?;
             if x.iterations > 0 {
@@ -1178,6 +1254,22 @@ pub unsafe extern "C" fn rl_recorder_create_env(
     })
 }
 
+/// Where the camera stands around the focus: `yaw` around z and `pitch` above the ground (rad), and how far away (m); a distance of 0 keeps it.
+#[no_mangle]
+pub unsafe extern "C" fn rl_recorder_look(r: *mut Recording, yaw: f64, pitch: f64, distance: f64) -> c_int {
+    guard(|| {
+        if !(yaw.is_finite() && pitch.abs() < 1.5 && distance >= 0.0 && distance.is_finite()) {
+            return Err(format!("the camera needs a pitch between -1.5 and 1.5 and a distance that is not negative, got {pitch} and {distance}"));
+        }
+        let r = handle_mut(r)?;
+        (r.yaw, r.pitch) = (yaw, pitch);
+        if distance > 0.0 {
+            r.distance = distance;
+        }
+        Ok(())
+    })
+}
+
 /// Add a frame. The camera follows `focus`; `goal` marks a target and may be NULL.
 #[no_mangle]
 pub unsafe extern "C" fn rl_recorder_push(
@@ -1193,8 +1285,8 @@ pub unsafe extern "C" fn rl_recorder_push(
         if !Arc::ptr_eq(&s.model, &r.model) {
             return Err("the recording belongs to a different batch".into());
         }
-        let goal = (!goal.is_null()).then(|| vec3(goal, V3::ZERO));
-        r.push(s, vec3(focus, V3::ZERO), goal);
+        let goal = (!goal.is_null()).then(|| vec3(goal, V3::ZERO)).transpose()?;
+        r.push(s, vec3(focus, V3::ZERO)?, goal);
         Ok(())
     })
 }
@@ -1220,6 +1312,9 @@ pub unsafe extern "C" fn rl_recorder_push_env(
 pub unsafe extern "C" fn rl_recorder_save_html(r: *const Recording, path: *const c_char) -> c_int {
     guard(|| {
         let path = text(path, "path")?;
+        if handle(r)?.frames.is_empty() {
+            return Err("the recording has no frames".into());
+        }
         handle(r)?.save_html(path.as_ref()).map_err(|e| format!("cannot write {path}: {e}"))
     })
 }
@@ -1237,7 +1332,7 @@ pub unsafe extern "C" fn rl_recorder_save_mp4(
     guard(|| {
         let path = text(path, "path")?;
         let r = handle(r)?;
-        let d = VideoOptions { distance: r.distance, ..Default::default() };
+        let d = VideoOptions { distance: r.distance, yaw: r.yaw, pitch: r.pitch, ..Default::default() };
         let o = VideoOptions {
             width: if width > 0 { width } else { d.width },
             height: if height > 0 { height } else { d.height },

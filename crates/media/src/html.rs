@@ -87,8 +87,8 @@ pub fn data(r: &Recording) -> String {
         )
     });
     format!(
-        "{{\"title\":\"{}\",\"fps\":{},\"dist\":{},\"bodies\":{},\"frames\":{},\"plane\":{plane},\"geoms\":[{geoms}],\"terrain\":{terrain},\"poses\":\"{}\"}}",
-        title(r), r.fps, r.distance, r.model.bodies.len(), r.frames.len(), base64(&bytes(&poses))
+        "{{\"title\":\"{}\",\"fps\":{},\"dist\":{},\"yaw\":{},\"pitch\":{},\"bodies\":{},\"frames\":{},\"plane\":{plane},\"geoms\":[{geoms}],\"terrain\":{terrain},\"poses\":\"{}\"}}",
+        title(r), r.fps, r.distance, r.yaw, r.pitch, r.model.bodies.len(), r.frames.len(), base64(&bytes(&poses))
     )
 }
 

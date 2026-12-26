@@ -78,7 +78,7 @@ run.record("balance.html")              # a 3D replay in one file; .mp4 makes a 
 |---|---|
 | Moves freely in 3D | `world.body("ball", at=(0, 0, 1), free=True)` |
 | Moves in 2D (x and z) | `world.body("hero", planar=True)`: joints `hero_x`, `hero_z`, `hero_angle` |
-| Moves along or around an axis | `.slide("x", axis="x")`, `.hinge("knee", axis="y", limits=(0, 2))` |
+| Moves along or around an axis | `.slide("x", axis="x")`, `.hinge("knee", axis="y", limits=(0, 2))`, in m and rad |
 | Attached to another body | `arm.body("hand", at=(0, 0, .5))` |
 | Shapes | `.box((x, y, z), mass=1)` with full side lengths, `.sphere(r, mass=1)`, `.capsule(start, end, radius=r, mass=1)`, `.cylinder(start, end, radius=r, mass=1)` |
 | Mesh | `.mesh("part.stl", mass=1, scale=.001)`: STL, OBJ, or MSH, or an array of points. It collides as its convex hull with up to 64 corners, so hollows are filled; give a hollow thing as several meshes |
@@ -87,18 +87,18 @@ run.record("balance.html")              # a 3D replay in one file; .mp4 makes a 
 | Hills | `world.terrain(heights, cell=0.1)`: `heights[y, x]`, centered on (0, 0) |
 | Still, but somewhere new in every episode | `world.body("pad").box((2, 1, .2))` without joints, then `s.place("pad", position)` in `reset` |
 | Lifts, ferries, turntables | the same body, moved in `control`: `s.move("pad", position=path(s.time + s.dt))` or `velocity=v`. It keeps to its path and carries what lies on it |
-| Motors | `world.motor("x", force=20)`, `world.servo("knee", stiffness=50, force=30)` |
+| Motors | `world.motor("x", force=20)`, `world.servo("knee", stiffness=50, damping=2, force=30)` |
 | Friction and springs in a joint | `.hinge("knee", friction=.1, damping=.5, stiffness=20, rest=.3)`: `friction` holds the joint against less than that torque |
 | MuJoCo file | `robot = bb.load_mjcf("robot.xml", keyframe="home")` brings its motors along, see [below](#mujoco-files) |
-| URDF file | `robot = bb.load_urdf("robot.urdf")`, then `robot.motor(joint, force=effort)` for each of `robot.efforts.items()`. Meshes work, also with `package://`. Unsupported parts raise an error instead of being ignored |
+| URDF file | `robot = bb.load_urdf("robot.urdf")`, then `robot.motor(joint, force=effort)` for each of `robot.efforts.items()`. Meshes work, also with `package://`. Unsupported parts raise an error, and what is left out gives a warning. `robot.speeds` holds the velocity limits, which nothing applies |
 
 ### The task
 
 | | |
 |---|---|
-| Joint position and speed | `s.angle("tilt")`, `s.speed("tilt")`: shape (n,) |
+| Joint position and speed | `s.angle("tilt")`, `s.speed("tilt")`: shape (n,). Positions count from the pose you built: a slide of a body at x = 3 starts at 0 |
 | Body position and velocity | `s.body("ball").position`, `.velocity`, `.angular_velocity`, `.quaternion`: rows of 3 or 4 |
-| Contact | `s.touching("ball", "hand")`: True or False; `s.contact("ball", "hand")`, `s.body("foot").contact_force`: mean force over the control step, shape (n, 3) |
+| Contact | `s.touching("ball", "hand")`: True or False; `s.contact("ball", "hand")`, `s.body("foot").contact_force`: mean force over the control step, shape (n, 3). The ground is called `"world"` |
 | Impact speed | `s.impact("ship", "pad")`: how fast they met, just before the contact slowed them (m/s) |
 | Throw or place a body | in `reset`: `s.place("ball", position, velocity=v, rotation=q)` |
 | Raw state | `s.q`, `s.v`: joints in the order added. A free body has 7 positions (x, y, z, quaternion w, x, y, z) and 6 speeds (linear, angular) |
@@ -107,10 +107,10 @@ run.record("balance.html")              # a 3D replay in one file; .mp4 makes a 
 | Body frame | `s.body("car").up`, `.to_local(vectors)`, `.to_world(vectors)`, `.point(offset)` |
 | Remember something per episode | `memory = {"goal": 3}` gives `s.goal` with shape (n, 3) |
 | Buttons instead of motors | `choices = {"move": ["left", "stay", "right"]}` and `s.chose("move", "left")` |
-| Free-form control | `actions = 2`, then `control(self, s)` reads `s.action`, calls `s.push("ball", force, torque)` in world axes, or returns motor commands |
-| Players sharing one policy | `@bb.task(world, agents=2)`: `observe(self, s, me)`, `reward(self, s, me)` |
-| Roles with their own policies | `@bb.task(world, roles={"tagger": 1, "runner": 2})`: `observe(self, s, role, me)`, `reward(self, s, role, me)`. Each role needs `actions = {"tagger": 2, "runner": 2}` or `choices` by role, and `control` turns them into forces, see [tag.py](examples/tag.py). `bb.evaluate(Tag, {"tagger": run.policy["tagger"], "runner": "random"})` mixes them |
-| Camera | `view = 8` (meters), `camera(self, s)` returns the point to look at, `goal(self, s)` a point to mark |
+| Free-form control | `actions = 2`, then `control(self, s)` reads `s.action`, calls `s.push("ball", force, torque)` in world axes, or returns motor commands. A force holds for a whole control step of 1/`control_hz` s, so stiff springs and dampers belong in a servo or joint |
+| Players sharing one policy | `@bb.task(world, agents=2)`: `observe(self, s, me)`, `reward(self, s, me)`. `s.action` has shape (n, 2, actions). If one wins what the other loses, training shows the return against random players. `bb.evaluate(Duel, [run, "random"])` lets two policies meet |
+| Roles with their own policies | `@bb.task(world, roles={"tagger": 1, "runner": 2})`: `observe(self, s, role, me)`, `reward(self, s, role, me)`. Each role needs `actions = {"tagger": 2, "runner": 2}` or `choices` by role, and `control` turns them into forces, see [tag.py](examples/tag.py). `bb.evaluate(Tag, {"tagger": run, "runner": "random"})` mixes them |
+| Camera | `view = 8` (meters), `camera(self, s)` returns the point to look at, `goal(self, s)` a point to mark. `run.record("a.mp4", width=1280, height=720, yaw=0, pitch=.5, distance=4)` sets the picture; worlds that move in 2D are shown from the side |
 
 ### MuJoCo files
 
@@ -122,15 +122,19 @@ which include the Ant, Half Cheetah, Hopper, Walker, and Humanoid files of Gymna
 - Meshes collide as their convex hulls, as in MuJoCo, with up to 64 corners. Those that are only looks are not drawn.
 - What bourbon does not have, such as tendons, ball joints, and equality constraints, raises one error that lists
   all of it. `strict=False` leaves those things out.
-- Contacts are rigid here and soft in MuJoCo, so motion with contacts is similar, not equal. A policy trained there
-  is not certain to work here. Cylinders collide as capsules, or as prisms if they
+- Contacts are rigid here and soft in MuJoCo, so motion with contacts is similar, not equal, and policies carry over only in part.
+  Policies trained here on Gymnasium's tasks scored 52% (Half Cheetah), 18% (Hopper), and 15% (Walker) of their return in MuJoCo; train where
+  the policy has to work. Cylinders collide as capsules, or as prisms if they
   are wider than long, and torsional friction is not used.
 - A file without a floor gets one with `ground=True`.
+- Joint positions count from the pose in the file. MuJoCo adds the `ref` of a joint: `rootz` of its Hopper starts at 1.25
+  there and at 0 here. Add it in `observe` if a policy has to run in both.
+- The integrator that a file asks for is not taken over. `world.integrator = "rk4"` gives fourth order (CPU only).
 
 ### Save, continue, compare
 
 ```python
-run = bb.train(Balance)                         # saved in runs/Balance
+run = bb.train(Balance)                         # saved in runs/Balance, the next one in runs/Balance-2
 more = bb.train(Balance, resume=run)            # or resume="runs/Balance"
 bb.evaluate(Balance, more, episodes=200, seed=5, threads=2)
 bb.evaluate(Balance, "runs/Balance")            # in another program: name the folder
@@ -138,7 +142,9 @@ action = bb.Policy("runs/Balance")(obs)         # use the network by hand
 bb.train(Balance, minutes=5)                    # stop after a time; or iterations=300
 ```
 
-`seed` drives `reset` and `"random"`. If `reset` uses no randomness, a trained policy plays the same
+`run.path` is the folder of a run, and `dir="runs/name"` chooses it. An earlier run in that folder is kept under
+other file names, and an older `run` in your program keeps its own policy. The policy is saved after the first iteration, every
+30 seconds, and at the end, also after Ctrl-C or `kill`. `seed` drives `reset` and `"random"`. If `reset` uses no randomness, a trained policy plays the same
 episode every time. `threads` works in `train`, `evaluate`, `check`, `show`, and `record`; 0 means all cores.
 
 ### When it does not learn
@@ -147,6 +153,7 @@ episode every time. `threads` works in `train`, `evaluate`, `check`, `show`, and
   alive pays more. Make the final reward larger than what the remaining steps could earn.
 - **`terminated` or time limit?** `terminated` means nothing more can be earned. When `seconds` runs
   out, the learner estimates what would have followed, so do not report that as `terminated`.
+- **Something is misspelled or has the wrong shape.** `bb.check(Balance)` tries the task and names the line.
 - **You cannot tell whether it is any good.** Add `metrics` and compare with `bb.evaluate(task, "random")`.
 
 ### Examples
@@ -189,7 +196,8 @@ newest. Any saved policy can be recorded later: `bourbon record biped runs/biped
 - **Your Gymnasium environment here**: `run = bb.train(gym.make("CartPole-v1"))`. `bb.evaluate`, `bb.check`, and
   `bb.show(run)`, which opens the window of the environment, take it too. Give a function that makes the environment if it
   cannot be copied, or a `VectorEnv` that restarts in the same step. Observations are flattened, there are no
-  convolutions for images, and actions from -1 to 1 cover the action space. `live` and `record` need a bourbon world.
+  convolutions for images, and actions from -1 to 1 cover the action space. `act = bb.actor(env, run)` does the same in
+  your own loop: `env.step(act(obs))`. `live` and `record` need a bourbon world.
 - **Our tasks in other Gymnasium libraries**: `bb.to_gym(Balance)` or, vectorized, `bb.to_gym(Balance, 64)`.
 - **Physics alone**: `sim = bb.Sim(world, 4096)`, then `sim.step(ctrl, substeps=5)` with `ctrl` of shape
   (4096, motors), and `sim.read("q")`, `"v"`, `"position"`, or `"contact"`. `sim.write(mask, q, v)` sets a state.
@@ -201,6 +209,7 @@ newest. Any saved policy can be recorded later: `bourbon record biped runs/biped
 
 ```sh
 cargo build --release
+cc examples/pendulum.c -Icrates/capi/include -Ltarget/release -lbourbon_core -Wl,-rpath,$PWD/target/release -lm -o pendulum
 clang++ -std=c++17 examples/train.cpp -Icrates/capi/include \
     -Ltarget/release -lbourbon_core -Wl,-rpath,$PWD/target/release -o train
 ```
@@ -218,24 +227,24 @@ Physics steps per second on an Apple M1, 256 copies of each scene, 4 ms time ste
 
 | | bourbon, 1 thread | MuJoCo 4.2.0, 1 thread | bourbon, 8 threads | MuJoCo, 8 threads |
 |---|---|---|---|---|
-| Arm with 7 joints | **2,042,000** | 505,000 | **5,914,000** | 2,556,000 |
-| Four-legged robot on the ground | **277,000** | 139,000 | **1,151,000** | 657,000 |
-| Tower of five loose boxes | **204,000** | 147,000 | **853,000** | 718,000 |
+| Arm with 7 joints | **1,960,000** | 497,000 | **5,900,000** | 2,555,000 |
+| Four-legged robot on the ground | **264,000** | 137,000 | **1,108,000** | 648,000 |
+| Tower of five loose boxes | **203,000** | 147,000 | **830,000** | 702,000 |
 
 | | bourbon | MuJoCo |
 |---|---|---|
-| Installed size, without numpy | 7.1 MB (2.4 MB without the GPU part), 4 MB more on x86 | 43.5 MB |
-| Start of Python to first step, without Python and numpy | 0.02 s | 0.06 s |
+| Installed size, without numpy | 7.4 MB (2.7 MB without the GPU part), 4 MB more on x86 | 43.5 MB |
+| Start of Python to first step, without Python and numpy | 0.03 s | 0.06 s |
 
 More scenes on one thread, 16 copies: how many times as fast bourbon is. The piles are 12 random models each, with masses
 from 0.2 to 5 kg; in brackets the 95 % interval over models.
 
 | | MuJoCo, elliptic cones | MuJoCo, pyramids (its default) |
 |---|---|---|
-| Robot of [hound.py](examples/hound.py), whose own parts can collide, random commands | 2.1x | 1.9x |
+| Robot of [hound.py](examples/hound.py), whose own parts can collide, random commands | 2.0x | 1.8x |
 | 3 to 10 boxes on top of each other | 1.29x (1.23 to 1.36) | 1.40x (1.33 to 1.48) |
-| 8 boxes, balls, and capsules on the floor | 1.10x (1.06 to 1.13) | 1.10x (1.07 to 1.13) |
-| 16 of them between four walls | 1.16x (1.12 to 1.21) | 1.08x (1.04 to 1.11) |
+| 8 boxes, balls, and capsules on the floor | 1.06x (1.02 to 1.09) | 1.06x (1.03 to 1.10) |
+| 16 of them between four walls | 1.06x (1.03 to 1.10) | 0.98x (0.94 to 1.02) |
 
 Measure it yourself: `PYTHONPATH=python python benchmarks/speed.py --mujoco` and `benchmarks/piles.py`.
 
@@ -270,14 +279,15 @@ Physics and learning then run on the graphics chip.
 | NVIDIA | CUDA, when `pip install "bourbon-rl[cuda]"` or the CUDA toolkit is there; otherwise Vulkan or Direct3D 12 |
 | AMD, Intel | Vulkan or Direct3D 12 |
 
-Physics steps per second on the same M1, 1,000 steps of 16,384 copies (`benchmarks/speed.py --gpu`). Earlier versions of
-this table came from runs so short that the chip had not slowed down yet, and showed up to 30 million for the arm:
+Physics steps per second on the same M1, 1,000 steps of 16,384 copies (`benchmarks/speed.py --gpu`), the better of two runs. Earlier versions of
+this table came from runs so short that the chip had not slowed down yet, and showed up to 30 million for the arm. In
+some runs the chip stays at a lower clock, and the arm then reaches only 8 million:
 
 | | 8 CPU threads | M1 GPU | |
 |---|---|---|---|
-| Arm with 7 joints | 7,138,000 | **12,793,000** | 1.8x |
-| Four-legged robot on the ground | 1,059,000 | **2,341,000** | 2.2x |
-| Tower of five loose boxes | 686,000 | **1,646,000** | 2.4x |
+| Arm with 7 joints | 6,627,000 | **12,639,000** | 1.9x |
+| Four-legged robot on the ground | 1,019,000 | **2,203,000** | 2.2x |
+| Tower of five loose boxes | 675,000 | **1,464,000** | 2.2x |
 
 On a Kaggle machine with an NVIDIA Tesla T4, the robot of [hound.py](examples/hound.py) holding its start pose (version 0.1.4):
 
@@ -298,11 +308,12 @@ Seconds per training iteration of [hound.py](examples/hound.py) on the M1 (128 x
   slow next to it, like the one with the T4, where only physics was timed. `bb.train(bb.make(Walk, 1024), device="gpu")` keeps the physics on the CPU.
 - Your task code (`observe`, `reward`, ...) stays on the CPU.
 - Numbers have single precision, and hard impacts are solved with fewer passes than on the CPU.
-  Fast boxes and meshes can still pass through thin things there, and bounces in several places at once
-  can gain energy. The CPU checks for both.
-  A step takes 10 passes by default, and up to 40 where bodies lie on each other. Towers of eight boxes stand;
-  for higher ones raise `solver_iterations`. On an M1, a dozen boxes in one heap fit; with 16 or more in it, a copy may need
-  more memory than the chip allows, and an error says so. Direct3D 12 allows less: a dozen boxes may be too many there.
+  Fast bodies do not go through thin walls, but what spins fast after a hit overlaps more than on the CPU.
+  A step takes 10 passes by default, up to 40 where bodies lie on each other, and up to 160 where light ones carry
+  others hundreds of times as heavy. Towers of eight boxes stand;
+  for higher ones raise `solver_iterations`. Heaps of 48 boxes run on an M1. If a copy needs more
+  memory than the chip allows, an error says so. Large heaps are not what the graphics chip is good at: on an M1 the CPU
+  is five times as fast with 512 copies of a heap of 12 boxes, and even with 4,096 copies of 32.
   Learning takes the same steps as on the CPU. Rounding can
   still move a policy by some percent: PPO cuts off samples at a sharp edge, and one may fall on the other side.
 - It runs `@bourbon.task` classes with everything they can do, except `integrator="rk4"`. Built-in tasks
@@ -311,6 +322,8 @@ Seconds per training iteration of [hound.py](examples/hound.py) on the M1 (128 x
   [Kaggle notebook](https://www.kaggle.com/code/cocoyachi/bourbon-rl-build-train-and-test-a-simulator)
   ran, not the whole test suite. Vulkan and Direct3D 12 pass the tests on drivers that imitate a chip on the
   processor, but have not run on a real one. There is no comparison with other GPU simulators yet.
+- The virtual chip of a Mac in a virtual machine does not build the program for heaps of many contacts, and an error says so.
+  On ARM, Mesa's `llvmpipe` 25.2, which imitates a chip on the processor, can crash; newer versions do not.
 
 ## Accuracy
 
@@ -325,7 +338,7 @@ Error against textbook answers with a 4 ms time step:
 | Box spinning freely, change of energy in 10 s | 2e-11% | 2e-7% | 107% |
 
 These answers assume perfectly rigid bodies, while MuJoCo softens contacts on purpose, so the
-comparison favors bourbon. Method, all results, and limits: [docs/accuracy.md](docs/accuracy.md) (Korean).
+comparison favors bourbon. Method, all results, and limits: [docs/accuracy.md](docs/accuracy.md).
 
 ## Limits
 

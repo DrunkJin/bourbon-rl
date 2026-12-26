@@ -262,3 +262,51 @@ fn an_unfinished_solve_leaves_others_alone() {
     s.step();
     assert!(s.v[1].abs() < 1e-9, "{} m/s through the stop", s.v[1]);
 }
+
+/// Free chains with springs, from soft to stiff, that hit the ground while they tumble. One member of a team needs more
+/// passes over its energy than others: that must not reach them, not even in the last bit.
+#[test]
+fn a_team_of_sprung_chains_gives_the_same_bits() {
+    let mut most = 0;
+    for (n, stiffness) in [3.0, 200.0, 2e4, 1e6].into_iter().enumerate() {
+        let mut m = Model::new();
+        m.dt = 0.004;
+        m.ground();
+        for k in 0..2 {
+            let mut up = m.body(WORLD, v3(1.5 * k as f64, 0.0, 0.7));
+            m.joint(up, Joint::free());
+            m.geom(up, Geom::new(Shape::Box { half: v3(0.1, 0.07, 0.05) }, 1.5));
+            for i in 0..2 + k {
+                up = m.body(up, v3(0.12, 0.0, 0.03));
+                let axis = [V3::Y, V3::Z, V3::X][i];
+                m.joint(up, Joint::hinge(axis).stiffness(stiffness).damping(0.01 * k as f64));
+                m.geom(up, Geom::new(Shape::Capsule { r: 0.03, half: 0.08 }, 0.4));
+            }
+        }
+        let scene = Sim::new(Arc::new(m.finalize()));
+        for speed in [2.0, 20.0, 80.0] {
+            let mut alone = copies(&scene, 8);
+            for (i, s) in alone.iter_mut().enumerate() {
+                // One flies without any turn: about its center of mass it has no energy at all.
+                s.v.iter_mut().enumerate().for_each(|(d, v)| *v *= if i == 3 && d != 2 { 0.0 } else { speed });
+                s.forward();
+            }
+            let mut together = alone.clone();
+            let mut team = Team::new(&scene.model);
+            for step in 0..60 {
+                for s in &mut alone {
+                    (0..5).for_each(|_| s.step());
+                    most = most.max(s.contacts.len());
+                }
+                team.step(&mut together, 5, |_, _| {});
+                for (i, (a, b)) in alone.iter().zip(&together).enumerate() {
+                    let bits = |x: &[f64]| x.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    assert!(a.is_finite(), "springs {n} speed {speed} member {i} step {step}");
+                    assert_eq!(bits(&a.q), bits(&b.q), "springs {n} speed {speed} member {i} step {step}");
+                    assert_eq!(bits(&a.v), bits(&b.v));
+                }
+            }
+        }
+    }
+    assert!(most > 3, "{most} contacts");
+}

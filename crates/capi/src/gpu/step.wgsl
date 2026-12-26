@@ -121,30 +121,31 @@ fn unit_or(v: vec3f, other: vec3f) -> vec3f {
     return other;
 }
 
-// ---- Contacts found in this step, and what is remembered of the last one.
+// ---- Contacts found in this step, and what is remembered of the last one. shader.rs writes the functions that read and
+// write what is seldom needed of a contact, like `cp_of` and `set_cp`: see PARTS there.
 var<private> nc: u32;
-var<private> cpair: array<u32, MAXC>;
-var<private> ckey: array<u32, MAXC>;
-var<private> cp: array<vec3f, MAXC>;
-var<private> cn: array<vec3f, MAXC>;
-var<private> cgap: array<f32, MAXC>;
 var<private> lam: array<vec3f, MAXC>;
 var<private> old_n: u32;
-var<private> old_key: array<u32, MAXC>;
-var<private> old_lam: array<vec3f, MAXC>;
 var<private> old_at: u32;
 var<private> now_pair: u32;
 var<private> now_flip: f32;
 var<private> lost: u32;
+/// Across which plane the shapes of this pair are apart, seen from the first one, and how far. See look_ahead().
+var<private> between_them: vec4f;
+/// Contacts count up to this gap.
+var<private> margin: f32;
+/// Did any bodies touch only on the way through this step? If not, `late_of` says nothing.
+var<private> any_late: bool;
 
 fn hit(p: vec3f, n: vec3f, gap: f32, feature: u32) {
-    if !(gap < MARGIN) { return; }
+    if gap < between_them.w { between_them = vec4f(n * now_flip, gap); }
+    if !(gap < margin) { return; }
     if nc >= MAXC { lost += 1u; return; }
-    cpair[nc] = now_pair;
-    ckey[nc] = (now_pair << 20u) | (feature & 0xfffffu);
-    cp[nc] = p;
-    cn[nc] = n * now_flip;
-    cgap[nc] = gap;
+    set_cpair(nc, now_pair);
+    set_ckey(nc, (now_pair << 20u) | (feature & 0xfffffu));
+    set_cp(nc, p);
+    set_cn(nc, n * now_flip);
+    set_cgap(nc, gap);
     lam[nc] = vec3f();
     nc += 1u;
 }
@@ -152,8 +153,8 @@ fn hit(p: vec3f, n: vec3f, gap: f32, feature: u32) {
 /// hit(), which is copied into every collision routine: the compiler of DirectX fails on that.
 fn recall(head: u32) {
     for (var c = head; c < nc; c++) {
-        for (var i = old_at; i < old_n && (old_key[i] >> 20u) == now_pair; i++) {
-            if old_key[i] == ckey[c] { lam[c] = old_lam[i]; break; }
+        for (var i = old_at; i < old_n && (old_key_of(i) >> 20u) == now_pair; i++) {
+            if old_key_of(i) == ckey_of(c) { lam[c] = old_lam_of(i); break; }
         }
     }
 }
@@ -282,7 +283,9 @@ fn box_box(pa: vec3f, qa: vec4f, ha: vec3f, pb: vec3f, qb: vec4f, hb: vec3f) {
         let s = select(sb[i % 3u], sa[i % 3u], i < 3u);
         if s > fs + 1e-6 { fs = s; face = i; }
     }
-    if fs >= MARGIN { return; }
+    let out = select(rb[face % 3u], ra[face % 3u], face < 3u);
+    between_them = vec4f(select(-out, out, dot(out, d) >= 0.0), fs);
+    if fs >= margin { return; }
     var es = -1e30; var ei = 0u; var ej = 0u; var en = vec3f();
     for (var i = 0u; i < 3u; i++) {
         for (var j = 0u; j < 3u; j++) {
@@ -297,6 +300,7 @@ fn box_box(pa: vec3f, qa: vec4f, ha: vec3f, pb: vec3f, qb: vec4f, hb: vec3f) {
     if es > fs + 1e-3 {
         var n = en;
         if dot(n, d) < 0.0 { n = -n; }
+        between_them = vec4f(n, es);
         var a = pa; var b = pb;
         for (var k = 0u; k < 3u; k++) {
             if k != ei { a += ra[k] * ha[k] * select(-1.0, 1.0, dot(ra[k], n) >= 0.0); }
@@ -362,24 +366,16 @@ fn box_box(pa: vec3f, qa: vec4f, ha: vec3f, pb: vec3f, qb: vec4f, hb: vec3f) {
 
 // ---- Constraint solver. With M = L' D L, it works on w = sqrt(D) L v, where M is the identity.
 // Then one matrix Y = J L^-1 D^-1/2 both reads velocities and applies impulses, and it is only as
-// wide as the chain of joints behind the contact.
-var<private> y: array<vec3f, YSIZE>;
+// wide as the chain of joints behind the contact. `y_of` reads it, and `set_y` writes it.
 /// Bodies of each contact that move, and where the rows of the second one start.
 var<private> sides: array<u32, MAXC>;
 fn sides_of(c: u32) -> vec3u { return (vec3u(sides[c]) >> vec3u(0u, 12u, 24u)) & vec3u(4095u, 4095u, 255u); }
-/// Wanted velocity, then the inverse of what the contact feels of its own impulse along the normal.
-var<private> want: array<vec4f, MAXC>;
-/// That inverse for both tangents, and what they feel of the normal impulse.
-var<private> across: array<vec4f, MAXC>;
-var<private> approach: array<f32, MAXC>;
 /// Last change of the impulse. Then the search direction, and the friction.
 var<private> change_of: array<vec3f, MAXC>;
-var<private> search: array<vec4f, MAXC>;
 var<private> search_w: array<f32, NW>;
 var<private> start_w: array<f32, NW>;
 /// Do bodies that sank into each other have to be moved apart? See move_apart().
 var<private> pushed: bool;
-var<private> need: array<f32, MAXC>;
 var<private> true_w: array<f32, NW>;
 
 fn tangent(n: vec3f) -> vec3f {
@@ -405,58 +401,111 @@ fn push(c: u32, d: vec3f) {
 }
 /// Contacts between bodies that no joints connect.
 var<private> stacked: u32;
+/// How many times as heavy as the other body of its contact is the heaviest one?
+var<private> uneven: f32;
+/// Does any contact have to bounce?
+var<private> bounced: bool;
+/// Does this contact have to bounce? Expects set_approach().
+fn bounces(c: u32) -> bool {
+    let speed = -approach_of(c);
+    return tf[PAIRF + 2u * cpair_of(c) + 1u] > 0.0 && cgap_of(c) + speed * DT < 0.0 && speed < -BOUNCE_SPEED;
+}
+/// Velocities are those in the middle of a step. A body that touches after the part t of it has gained only what forces give
+/// until then, and gets the rest after the bounce: as if the wall moved at this speed.
+fn lead(c: u32) -> f32 {
+    var t = 0.0;
+    if LOOKS > 1u && any_late { t = late_of(c); }
+    if t == 0.0 { t = clamp(cgap_of(c) / (approach_of(c) * DT), 0.0, 1.0); }
+    let kept = w;
+    w = gain;
+    let more = velocity(c).x;
+    w = kept;
+    return (0.5 - t) * more;
+}
 fn build_rows() {
     pushed = false;
+    bounced = false;
     stacked = 0u;
+    uneven = 1.0;
     for (var c = 0u; c < nc; c++) {
-        let pair = PAIRS + 8u * cpair[c];
+        let pair = PAIRS + 8u * cpair_of(c);
         let a = ti[pair + 2u]; let b = ti[pair + 3u];
-        let n = cn[c]; let t1 = tangent(n);
+        let n = cn_of(c); let t1 = tangent(n);
         let dirs = mat3x3f(n, t1, cross(n, t1));
         let at = c * WIDTH;
-        let la = side_rows(at, a, cp[c], dirs, -1.0);
-        let lb = side_rows(at + la, b, cp[c], dirs, 1.0);
+        var pa = cp_of(c); var pb = pa;
+        if LOOKS > 1u && any_late {
+            let both = flown(c);
+            pa = seen_from(c, both.x); pb = seen_from(c, both.y);
+        }
+        let la = side_rows(at, a, pa, dirs, -1.0);
+        let lb = side_rows(at + la, b, pb, dirs, 1.0);
         let both = select(vec3u(a, select(b, 0u, lb == 0u), la), vec3u(b, 0u, 0u), la == 0u);
         sides[c] = both.x | both.y << 12u | both.z << 24u;
-        if TWO_SIDED && both.y != 0u && tree_of(both.x) != tree_of(both.y) { stacked += 1u; }
+        let loose = TWO_SIDED && both.y != 0u && tree_of(both.x) != tree_of(both.y);
+        if loose { stacked += 1u; }
         // Joints that carry both sides.
         for (var k = 0u; k < ti[pair + 4u]; k++) {
-            y[at + la + k] += y[at + k];
-            y[at + k] = vec3f();
+            set_y(at + la + k, y_of(at + la + k) + y_of(at + k));
+            set_y(at + k, vec3f());
         }
-        var diag = vec3f(); var x = vec2f();
+        var diag = vec3f(); var x = vec2f(); var light = 0.0;
         for (var k = 0u; k < la + lb; k++) {
-            let v = y[at + k];
+            let v = y_of(at + k);
             diag += v * v;
             x += v.yz * v.x;
+            if k + 1u == la { light = diag.x; }
+        }
+        if loose {
+            let other = diag.x - light;
+            uneven = max(uneven, max(light, other) / max(min(light, other), 1e-9 * diag.x + 1e-30));
         }
         let inverse = select(vec3f(), 1.0 / diag, diag > vec3f(1e-12));
-        across[c] = vec4f(inverse.yz, x);
+        set_across(c, vec4f(inverse.yz, x));
         lam[c] = select(vec3f(), lam[c], inverse > vec3f());  // No sweep would correct it there.
-        search[c] = vec4f(0.0, 0.0, 0.0, tf[PAIRF + 2u * cpair[c]]);
+        set_search(c, vec4f(0.0, 0.0, 0.0, tf[PAIRF + 2u * cpair_of(c)]));
         change_of[c] = vec3f();
-        let drift = base_drift(a, b, cp[c]) * dirs;
+        let drift = base_drift(a, b, cp_of(c)) * dirs;
         let speed = velocity(c).x + drift.x;
-        want[c] = vec4f(vec3f(goal(cgap[c]), 0.0, 0.0) - drift, inverse.x);
-        let open = apart(cgap[c]);
-        need[c] = open - drift.x;
+        var aim = vec4f(vec3f(goal(cgap_of(c)), 0.0, 0.0) - drift, inverse.x);
+        let open = apart(cgap_of(c));
+        set_need(c, open - drift.x);
         pushed |= open > 0.0;
-        let bounce = tf[PAIRF + 2u * cpair[c] + 1u];
-        if bounce > 0.0 && cgap[c] + speed * DT < 0.0 && speed < -BOUNCE_SPEED {
-            want[c].x = max(want[c].x, -bounce * speed - drift.x);
+        let bounce = tf[PAIRF + 2u * cpair_of(c) + 1u];
+        set_approach(c, -speed);
+        if BOUNCY && bounces(c) {
+            bounced = true;
+            aim.x = max(aim.x, (1.0 + bounce) * lead(c) - bounce * speed - drift.x);
         }
-        approach[c] = -speed;
+        set_want(c, aim);
     }
 }
 /// For each tree: work and square of what the impulses changed, then in `x` the part of them to take. And the least number
 /// of the trees that hang together with it.
 var<private> parts: array<vec2f, NTREE>;
 var<private> tied: array<u32, NTREE>;
+/// For groups that bounce: do they gain energy, and how much more they may have without bounces (twice).
+var<private> gains: array<bool, NTREE>;
+var<private> room: array<f32, NTREE>;
 fn tree_of(body: u32) -> u32 { return ti[TREE + ti[ti[CHAIN + 2u * body]]]; }
 fn first_tied(tree: u32) -> u32 {
     var t = tree;
     while tied[t] != t { t = tied[t]; }
     return t;
+}
+/// The bodies of a contact hang together.
+fn tie(c: u32) {
+    let side = sides_of(c);
+    if TWO_SIDED && side.y != 0u {
+        let one = first_tied(tree_of(side.x)); let other = first_tied(tree_of(side.y));
+        tied[max(one, other)] = min(one, other);
+    }
+}
+fn sum_groups() {
+    for (var t = 0u; t < NTREE; t++) {
+        tied[t] = first_tied(t);
+        if tied[t] != t { parts[tied[t]] += parts[t]; }
+    }
 }
 /// Unfinished impulses may do more work than there is to do: then take the part of them that is best. As `weaken` on the CPU.
 fn weaken() {
@@ -465,25 +514,18 @@ fn weaken() {
     work_limits();
     for (var c = 0u; c < nc; c++) {
         if lam[c].x == 0.0 { continue; }
-        let side = sides_of(c);
-        let t = tree_of(side.x);
-        parts[t].x -= dot(lam[c], want[c].xyz);
-        if TWO_SIDED && side.y != 0u {
-            let one = first_tied(t); let other = first_tied(tree_of(side.y));
-            tied[max(one, other)] = min(one, other);
-        }
+        let t = tree_of(sides_of(c).x);
+        parts[t].x -= dot(lam[c], want_of(c).xyz);
+        tie(c);
     }
-    for (var t = 0u; t < NTREE; t++) {
-        tied[t] = first_tied(t);
-        if tied[t] != t { parts[tied[t]] += parts[t]; }
-    }
+    sum_groups();
     var weak = false;
     for (var t = 0u; t < NTREE; t++) {
         if tied[t] != t { parts[t] = parts[tied[t]]; continue; }
         let square = parts[t].y; let linear = parts[t].x;
-        let gains = 0.5 * square + linear > 0.0;
-        weak |= gains;
-        parts[t].x = select(1.0, clamp(-linear / square, 0.0, 1.0), gains);
+        let gained = 0.5 * square + linear > 0.0;
+        weak |= gained;
+        parts[t].x = select(1.0, clamp(-linear / square, 0.0, 1.0), gained);
     }
     if !weak { return; }
     shrink();
@@ -496,26 +538,39 @@ fn solve_contacts() {
         if lam[c].x != 0.0 { push(c, lam[c]); }
     }
     let limits = find_limits();
+    limited = limits;
     if nc == 0u && !limits { return; }
+    for (var again = false; ; again = true) {
+        if !iterate(limits) { weaken(); }
+        if !BOUNCY || !bounced { return; }
+        if again { blend(); return; }
+        if !gains_energy() { return; }
+    }
+}
+/// Returns whether the contacts are solved.
+fn iterate(limits: bool) -> bool {
     start_search();
     var last = 1e30;
     // Nonlinear conjugate gradient step between the sweeps. Each contact takes its part of it when the next
     // sweep comes to it, so that its numbers are read once.
     var beta = 0.0; var keep = 0.0;
-    // Loads take many passes to get down through a stack.
-    let most = ITERATIONS * min(1u + stacked / 4u, STACKED);
+    // Part of each pass to take back, and how many got no closer: see `go_slowly` on the CPU.
+    var back = 0.0; var circles = 0u;
+    // Loads take many passes to get down through a stack, and more if light bodies carry heavy ones.
+    var most = u32(f32(ITERATIONS * min(1u + stacked / 4u, STACKED)) * clamp(sqrt(uneven / 50.0), 1.0, 4.0));
     for (var it = 0u; it < most; it++) {
-        var energy = 0.0; var change = 0.0;
+        var energy = 0.0; var change = 0.0; var turn = 0.0;
         if limits {
             let r = sweep_limits();
             energy = r.x; change = r.y;
         }
         for (var c = 0u; c < nc; c++) {
             let side = sides_of(c); let at = c * WIDTH;
-            let goal_of = want[c]; let more = across[c]; let along = search[c];
-            let jump = beta * along.xyz;
+            let goal_of = want_of(c); let more = across_of(c); let along = search_of(c);
+            let before = change_of[c];
+            let jump = beta * along.xyz - back * before;
             let old = lam[c] + jump;
-            search[c] = vec4f(keep * (jump + change_of[c]), along.w);
+            set_search(c, vec4f(keep * (jump + before), along.w));
             let rows = rows_at(at);
             var speed = speed_of(side.x, rows);
             var rows2: array<vec3f, DEPTH>;
@@ -554,20 +609,92 @@ fn solve_contacts() {
                 let inverse = vec3f(goal_of.w, more.xy);
                 let s = select(vec3f(), d / inverse, inverse > vec3f());
                 energy += dot(d, s);
+                turn += dot(before, s);
                 change = max(change, max(abs(s.x), max(abs(s.y), abs(s.z))));
             }
         }
         iterations += 1u;
-        if change <= TOLERANCE { return; }
+        if change <= TOLERANCE { return true; }
         if it + 1u == most { break; }
-        beta = energy / last;
+        let ratio = energy / last;
+        beta = ratio;
+        // Did it take back what the last one did? With parts of the way, those can differ in size.
+        let turned = (ratio > 0.5 || back > 0.0) && (turn < -0.9 * sqrt(energy * last));
         last = energy;
         if it == 0u || !(beta <= 1.0) { beta = 0.0; }
         keep = f32(it == 0u || beta > 0.0);
-        jump_limits(beta, keep);
-        leap(beta, keep);
+        if it > 0u && turned && change > ROUND * TOLERANCE {
+            circles += 1u;
+            if circles >= CIRCLES || back > 0.0 {
+                if back == 0.0 { most += ITERATIONS; }  // Shorter steps need more of them.
+                back = 0.5 * (1.0 + back);
+            }
+        }
+        if back > 0.0 { beta = 0.0; keep = 0.0; }
+        jump_limits(beta, keep, back);
+        leap(beta, keep, back);
     }
-    weaken();
+    return false;
+}
+
+/// Work that moving bases do on the bodies, and walls that only seem to move, twice, taken from the first part of each tree.
+/// Or half of how much more it is with bounces.
+fn base_work(more: bool) {
+    for (var c = 0u; c < nc; c++) {
+        let pair = PAIRS + 8u * cpair_of(c);
+        let n = cn_of(c); let t1 = tangent(n);
+        let drift = base_drift(ti[pair + 2u], ti[pair + 3u], cp_of(c)) * mat3x3f(n, t1, cross(n, t1));
+        let by = select(2.0 * lam[c], old_lam_of(c) - lam[c], more);
+        parts[tree_of(sides_of(c).x)].x += dot(by, drift);
+        // The own motion of what whirls is no force that gives energy.
+        if bounces(c) && !whirls(c) { parts[tree_of(sides_of(c).x)].x -= by.x * lead(c); }
+    }
+}
+/// Bodies that bounce in several places at once, each as fast as it should, may gain energy. Then prepare to solve
+/// them once more without bounces, for `blend`. As `tame_bounces` on the CPU.
+fn gains_energy() -> bool {
+    for (var t = 0u; t < NTREE; t++) { parts[t] = vec2f(); tied[t] = t; }
+    more_energy();
+    base_work(false);
+    for (var c = 0u; c < nc; c++) { tie(c); }
+    sum_groups();
+    var any_gains = false;
+    for (var t = 0u; t < NTREE; t++) {
+        if tied[t] != t { continue; }
+        gains[t] = parts[t].x > 1e-5 * parts[t].y;
+        any_gains |= gains[t];
+    }
+    if !any_gains { return false; }
+    keep_bounced();
+    for (var c = 0u; c < nc; c++) {
+        set_old_lam(c, lam[c]);
+        let pair = PAIRS + 8u * cpair_of(c);
+        let aim = goal(cgap_of(c)) - dot(base_drift(ti[pair + 2u], ti[pair + 3u], cp_of(c)), cn_of(c));
+        set_want(c, vec4f(aim, want_of(c).yzw));
+    }
+    return true;
+}
+/// `w` holds the velocities without bounces, and `aside` those with them: go as far towards them as the energy allows.
+fn blend() {
+    for (var t = 0u; t < NTREE; t++) { parts[t] = vec2f(); tied[t] = t; }
+    more_energy();
+    base_work(false);
+    for (var c = 0u; c < nc; c++) { tie(c); }  // `weaken` leaves out contacts without impulses.
+    sum_groups();
+    for (var t = 0u; t < NTREE; t++) { room[t] = max(-parts[t].x, 0.0); parts[t] = vec2f(); }
+    to_bounced();
+    base_work(true);
+    sum_groups();
+    for (var t = 0u; t < NTREE; t++) {
+        if tied[t] != t { parts[t] = parts[tied[t]]; continue; }
+        let across = parts[t].x; let square = parts[t].y;
+        // The root without the difference of two large numbers.
+        let root = sqrt(across * across + square * room[t]);
+        let share = select((root - across) / square, room[t] / (root + across), across > 0.0);
+        parts[t].x = select(1.0, select(0.0, clamp(share, 0.0, 1.0), square > 0.0 && share >= 0.0), gains[t]);
+    }
+    mix_bounced();
+    for (var c = 0u; c < nc; c++) { lam[c] += parts[tree_of(sides_of(c).x)].x * (old_lam_of(c) - lam[c]); }
 }
 
 /// Find how bodies that sank into each other move apart: the smallest motion that opens each contact and
@@ -578,8 +705,8 @@ fn move_apart() {
     var largest = need_limits();
     // What `change_of` holds here: the impulse, its last change, and the search direction.
     for (var c = 0u; c < nc; c++) {
-        need[c] -= velocity(c).x;
-        largest = max(largest, need[c]);
+        set_need(c, need_of(c) - velocity(c).x);
+        largest = max(largest, need_of(c));
         change_of[c] = vec3f();
     }
     let tolerance = max(PUSH_ERROR * largest, PUSH_LEAST / DT);
@@ -593,13 +720,13 @@ fn move_apart() {
         var energy = r.x; var change = r.y;
         for (var c = 0u; c < nc; c++) {
             let old = change_of[c].x;
-            let next = max(old + (need[c] - velocity(c).x) * want[c].w, 0.0);
+            let next = max(old + (need_of(c) - velocity(c).x) * want_of(c).w, 0.0);
             let d = next - old;
             change_of[c].x = next; change_of[c].y = d;
             if d != 0.0 {
                 push(c, vec3f(d, 0.0, 0.0));
-                energy += d * d / want[c].w;
-                change = max(change, abs(d / want[c].w));
+                energy += d * d / want_of(c).w;
+                change = max(change, abs(d / want_of(c).w));
             }
         }
         if change <= tolerance || it + 1u == PUSH_ITERATIONS { break; }
@@ -612,40 +739,226 @@ fn move_apart() {
             change_of[c].x += jump;
             change_of[c].z = keep * (jump + change_of[c].y);
         }
-        jump_limits(beta, keep);
-        leap(beta, keep);
+        jump_limits(beta, keep, 0.0);
+        leap(beta, keep, 0.0);
     }
+    if CHAINED { rein(largest); }
 }
 
-fn advance() {
-    dynamics();
+/// How a geom goes on in this step if nothing touches it: the center of mass of its body, and how far turning takes any of
+/// its points beyond that. `loose` is the number of its flight plus one, or 0 for what stands still. Behind the NSPIN loose
+/// bodies come those on joints.
+fn going(g: u32, loose: u32, ball: bool) -> vec4f {
+    if loose == 0u { return vec4f(); }
+    let f = flights[loose - 1u];
+    let arm = length(gp[g] - f.com + DT * f.speed);
+    var turned = arm + select(tf[GEOMS + 4u * g + 3u], 0.0, ball);
+    if loose > NSPIN { turned += DT * length(f.speed); }
+    return vec4f(DT * f.speed, DT * length(f.w) * turned);
+}
+fn go_on(g: u32, loose: u32, p: vec3f, r: vec4f, t: f32) {
+    if loose == 0u { return; }
+    let f = flights[loose - 1u];
+    let com = f.com - DT * f.speed;
+    let turned = rotvec(t * DT * f.w);
+    var way = t * DT * f.speed;
+    // Joints lead it along an arc.
+    if loose > NSPIN { way += 0.5 * t * DT * cross(f.w, way); }
+    gp[g] = com + way + rot(turned, p - com);
+    gq[g] = qmul(turned, r);
+}
+/// Contacts of one pair. What is fast may be past a thin thing at the end of the step, or deep in a thick one. So fast
+/// pairs without contacts now go on, never further than they may without touching, until they touch. Those contacts act
+/// from then on: see take_back().
+fn look_ahead(i: u32, a: u32, b: u32, go: vec4f, both: vec2u) {
+    let head = nc; let missed = lost;
+    let pa = gp[a]; let qa = gq[a]; let pb = gp[b]; let qb = gq[b];
+    let far = length(go.xyz) + go.w;
+    // What bounces would rise too high if it did so from the start of the step, also where it is slow.
+    let springy = BOUNCY && far > TOUCH && (ti[PAIRS + 8u * i + 7u] & (1u << 26u)) == 0u && tf[PAIRF + 2u * i + 1u] > 0.0;
+    let fast = far > MARGIN || springy;
+    var t = 0.0;
+    margin = MARGIN;
+    for (var look = 0u; look < LOOKS; look++) {
+        nc = head; lost = missed;
+        between_them = vec4f(0.0, 0.0, 0.0, 1e30);
+        collide(ti[PAIRS + 8u * i + 5u], a, b);
+        if !fast || margin > MARGIN { break; }
+        if HILLS && (ti[PAIRS + 8u * i + 7u] & (1u << 26u)) != 0u {
+            // The ground has no other side: how deep a body is in it at the end tells about when it got there.
+            let gap = between_them.w;
+            if (look == 0u && nc > head) || (t > 0.0 && t < 1.0 && gap >= 0.0 && gap < TOUCH) {
+                margin = max((1.0 - t) * far, 1.001 * MARGIN);
+                continue;
+            }
+            if t == 1.0 && !(gap < 0.0) { nc = head; lost = missed; t = 0.0; break; }
+            if look > 6u { break; }
+            if look == 0u { t = 1.0; } else { t = clamp(t - (gap - 0.5 * TOUCH) / min(dot(between_them.xyz, go.xyz), -1e-9), 0.0, 1.0); }
+            go_on(a, both.x, pa, qa, t);
+            go_on(b, both.y, pb, qb, t);
+            continue;
+        }
+        if nc > head && ((look == 0u && !springy) || between_them.w < TOUCH) {
+            // Other corners may get there in the rest of the step.
+            margin = max((1.0 - t) * far, 1.001 * MARGIN);
+            continue;
+        }
+        let closer = go.w - dot(between_them.xyz, go.xyz);
+        let next = t + max(between_them.w, TOUCH) / max(closer, 1e-9);
+        if !(next < 1.0) {
+            if look > 0u { nc = head; lost = missed; }
+            break;
+        }
+        t = next;
+        go_on(a, both.x, pa, qa, t);
+        go_on(b, both.y, pb, qb, t);
+    }
+    if t > 0.0 { gp[a] = pa; gq[a] = qa; gp[b] = pb; gq[b] = qb; }
+    if !any_late {
+        if t == 0.0 || nc == head { return; }
+        any_late = true;
+        for (var c = 0u; c < head; c++) { set_late(c, 0.0); }
+    }
+    for (var c = head; c < nc; c++) {
+        set_late(c, t);
+        // What is not there yet has only the rest of the step to come.
+        if t > 0.0 && cgap_of(c) > 0.0 { set_cgap(c, cgap_of(c) / max(1.0 - t, 1e-3)); }
+    }
+}
+/// Is this a contact of a robot with joints that turn so far in this step that ways do not add up any more?
+fn whirls(c: u32) -> bool {
+    if !COASTS || !hurried { return false; }
+    let both = flown(c);
+    return max(both.x, both.y) > NSPIN && (both.x == 0u || both.x > NSPIN) && (both.y == 0u || both.y > NSPIN);
+}
+fn flown(c: u32) -> vec2u { let k = ti[PAIRS + 8u * cpair_of(c) + 7u]; return vec2u(k, k >> 12u) & vec2u(4095u); }
+/// Velocity of what is at `p` after the part `t` of the step.
+fn going_at(p: vec3f, loose: u32, t: f32) -> vec3f {
+    if loose == 0u { return vec3f(); }
+    let f = flights[loose - 1u];
+    return f.speed + cross(f.w, p - f.com + (1.0 - t) * DT * f.speed);
+}
+/// Are two bodies the same, or joined?
+fn tied_to(a: u32, b: u32) -> bool {
+    return a == b || (ti[CHAIN + 2u * a + 1u] != 0u && ti[CHAIN + 2u * b + 1u] != 0u && tree_of(a) == tree_of(b));
+}
+/// Only two that touch nothing else can take their impulse from the moment on that they touch. What is caught between
+/// others gets large ones that cancel out, and would jump if they acted at different times. For those the gap is what it
+/// has to be now for them to touch at the end of the step.
+fn part_company() {
+    for (var c = 0u; c < nc; c++) {
+        let t = late_of(c);
+        if t == 0.0 { continue; }
+        let mine = flown(c);
+        var alone = !(BOUNCY && tf[PAIRF + 2u * cpair_of(c) + 1u] > 0.0 && whirls(c));
+        for (var d = 0u; d < nc && alone; d++) {
+            if cpair_of(d) == cpair_of(c) { continue; }
+            let pair = PAIRS + 8u * cpair_of(d);
+            let own = PAIRS + 8u * cpair_of(c);
+            // Bodies by their number: the other pair may be one that is never looked at on the way.
+            alone = !((mine.x != 0u && (tied_to(ti[pair + 2u], ti[own + 2u]) || tied_to(ti[pair + 3u], ti[own + 2u])))
+                || (mine.y != 0u && (tied_to(ti[pair + 2u], ti[own + 3u]) || tied_to(ti[pair + 3u], ti[own + 3u]))));
+        }
+        if alone { continue; }
+        let p = cp_of(c);
+        var gap = cgap_of(c);
+        if gap > 0.0 { gap *= max(1.0 - t, 1e-3); }
+        set_cgap(c, gap - t * DT * dot(cn_of(c), going_at(p, mine.y, t) - going_at(p, mine.x, t)));
+        var back = vec3f();
+        if mine.x > NSPIN { back += going_at(p, mine.x, t); } else if mine.x != 0u { back += flights[mine.x - 1u].speed; }
+        if mine.y > NSPIN { back += going_at(p, mine.y, t); } else if mine.y != 0u { back += flights[mine.y - 1u].speed; }
+        if mine.x != 0u && mine.y != 0u { back *= 0.5; }
+        set_cp(c, p - t * DT * back);
+        set_late(c, 0.0);
+    }
+}
+/// Where a contact is, seen from a body as it is now: until they touched, the body went on without turning much. One on
+/// joints turned about them instead, and they hardly moved.
+fn seen_from(c: u32, loose: u32) -> vec3f {
+    if loose == 0u || loose > NSPIN { return cp_of(c); }
+    return cp_of(c) - late_of(c) * DT * flights[loose - 1u].speed;
+}
+/// Angular velocity of a body that is turned by `by` and keeps the direction of its angular momentum, and its energy. `q` is how it lies
+/// before, `inertia` and `inverse` are in its own axes.
+fn turned_spin(q: vec4f, by: vec4f, w: vec3f, inertia: mat3x3f, inverse: mat3x3f) -> vec3f {
+    let momentum = rot(q, inertia * unrot(q, w));
+    let now = qmul(by, q);
+    let next = rot(now, inverse * unrot(now, momentum));
+    let had = dot(momentum, w); let has = dot(momentum, next);
+    return next * sqrt(had / max(has, 1e-30));
+}
+/// Did any body touch another one on the way?
+var<private> taken: bool;
+/// Impulses of bodies that touched on the way act from then on only.
+fn take_back() {
+    var first = true;
+    for (var t = 0u; t < NTREE; t++) { parts[t] = vec2f(); }
+    for (var c = 0u; c < nc; c++) {
+        let late = late_of(c);
+        if late == 0.0 || all(lam[c] == vec3f()) { continue; }
+        if first && !pushed { set_aside(); }
+        first = false;
+        taken = true;
+        pushed = true;
+        push(c, -late * lam[c]);
+        let both = flown(c); let pair = PAIRS + 8u * cpair_of(c);
+        if both.x > NSPIN { parts[tree_of(ti[pair + 2u])].x = late; }
+        if both.y > NSPIN { parts[tree_of(ti[pair + 3u])].x = late; }
+    }
+    if taken { take_back_limits(); }
+}
+
+/// The rest of a step after dynamics(). `coasting`: coast() was needed.
+fn advance(coasting: bool) {
+    var fastest = 0.0;
+    if LOOKS > 1u { for (var k = 0u; k < NFLIGHT; k++) { fastest = max(fastest, length(flights[k].speed) + SPAN * length(flights[k].w)); } }
     old_n = nc;
-    for (var c = 0u; c < nc; c++) { old_key[c] = ckey[c]; old_lam[c] = lam[c]; }
-    nc = 0u; old_at = 0u;
+    for (var c = 0u; c < nc; c++) { set_old_key(c, ckey_of(c)); set_old_lam(c, lam[c]); }
+    nc = 0u; old_at = 0u; any_late = false;
     for (var i = 0u; i < NPAIRS; i++) {
         let a = ti[PAIRS + 8u * i]; let b = ti[PAIRS + 8u * i + 1u];
-        let reach = tf[GEOMS + 4u * a + 3u] + tf[GEOMS + 4u * b + 3u] + MARGIN;
+        let loose = ti[PAIRS + 8u * i + 7u];
+        let both = vec2u(loose, loose >> 12u) & vec2u(4095u);
+        var go = vec4f();
+        if loose != 0u && (BOUNCY || 2.0 * DT * fastest > MARGIN) {
+            let ga = going(a, both.x, (loose & (1u << 24u)) != 0u); let gb = going(b, both.y, (loose & (1u << 25u)) != 0u);
+            go = vec4f(gb.xyz - ga.xyz, ga.w + gb.w);
+        }
+        let reach = tf[GEOMS + 4u * a + 3u] + tf[GEOMS + 4u * b + 3u] + max(MARGIN, length(go.xyz) + go.w);
         let d = gp[a] - gp[b];
         if dot(d, d) > reach * reach { continue; }
-        while old_at < old_n && (old_key[old_at] >> 20u) < i { old_at += 1u; }
+        while old_at < old_n && (old_key_of(old_at) >> 20u) < i { old_at += 1u; }
         now_pair = i;
         now_flip = 1.0;
         let head = nc;
-        collide(ti[PAIRS + 8u * i + 5u], a, b);
+        look_ahead(i, a, b, go, both);
         recall(head);
     }
+    if LOOKS > 1u && any_late { part_company(); }
     build_rows();
     solve_contacts();
+    if LOOKS > 1u && any_late { keep_limits(); }
     if pushed { move_apart(); }
+    if LOOKS > 1u { taken = false; if any_late { take_back(); } }
     for (var c = 0u; c < nc; c++) {
         if lam[c].x > 0.0 {
-            let n = cn[c]; let t1 = tangent(n);
-            let k = ti[PAIRS + 8u * cpair[c] + 6u];
+            let n = cn_of(c); let t1 = tangent(n);
+            let k = ti[PAIRS + 8u * cpair_of(c) + 6u];
             let sum = touch[k];
-            touch[k] = vec4f(sum.xyz + mat3x3f(n, t1, cross(n, t1)) * lam[c], max(sum.w, approach[c]));
+            touch[k] = vec4f(sum.xyz + mat3x3f(n, t1, cross(n, t1)) * lam[c], max(sum.w, approach_of(c)));
         }
     }
-    finish();
+    finish(coasting);
+}
+
+/// Go on with the sums of an earlier part of the control step.
+fn recall_sums() {
+    for (var k = 0u; k < NTOUCH; k++) {
+        let at = (TOUCHES + 4u * k) * par.n + env;
+        touch[k] = vec4f(outp[at], outp[at + par.n], outp[at + 2u * par.n], outp[at + 3u * par.n]);
+    }
+    lost = u32(outp[(TOUCHES + 4u * NTOUCH) * par.n + env]);
+    iterations = u32(outp[(TOUCHES + 4u * NTOUCH + 1u) * par.n + env]);
 }
 
 @compute @workgroup_size(64)
@@ -653,17 +966,28 @@ fn main_step(@builtin(global_invocation_id) id: vec3u) {
     env = id.x;
     if env >= par.n { return; }
     load();
-    if par.more == 1u { // The control step goes on: keep adding up its contacts.
-        for (var k = 0u; k < NTOUCH; k++) {
-            let at = (TOUCHES + 4u * k) * par.n + env;
-            touch[k] = vec4f(outp[at], outp[at + par.n], outp[at + 2u * par.n], outp[at + 3u * par.n]);
-        }
-        lost = u32(outp[(TOUCHES + 4u * NTOUCH) * par.n + env]);
-        iterations = u32(outp[(TOUCHES + 4u * NTOUCH + 1u) * par.n + env]);
+    if par.more == 1u { recall_sums(); }
+    var left = par.steps;
+    for (; left > 0u; left--) {
+        // A step that needs coast(), and the ones after it, are left to main_coast. That code would slow down this program by
+        // a fifth on Apple M1 even where it never runs.
+        if COASTS {
+            let before = v;
+            dynamics(false);
+            if hasty { v = before; break; }
+            if WATCHED { if look_out() { v = before; break; } }
+        } else { dynamics(false); }
+        advance(false);
+        if COASTS && (struck > 0.0 || flies) { left -= 1u; break; }
+        if COASTS && NFLOAT > 0u { settle_flight(); }
     }
-    for (var i = 0u; i < par.steps; i++) { advance(); }
     store();
     outputs();
+    // Half a step more stands for chains that were struck, or fly with fast joints.
+    let hit = COASTS && (struck > 0.0 || flies);
+    if hit { for (var k = 0u; k < 3u * NFLOAT; k++) { outp[(FLIGHTS + k) * par.n + env] = flight[k / 3u][k % 3u]; } }
+    outp[STRUCK * par.n + env] = select(0.0, struck, hit);
+    outp[LEFT * par.n + env] = f32(left) + select(0.0, 0.5, hit);
 }
 
 /// Overwrite the copies whose first input is not zero: q, v, then poses and velocities of bases.
