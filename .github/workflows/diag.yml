@@ -2,24 +2,22 @@ name: diag
 on: {push: {branches: [diag-windows]}}
 jobs:
   windows:
-    strategy: {fail-fast: false, matrix: {commit: ["v0.1.7", "86c3aaf","6d1ad0b","3a1eebe","8f2247a","780c824","24a371a","c47ec84","9c3f3d8","2931b97","92d2c6e","df61aef","6f5185b","e8a0866","e16ed86","4a24105","7a1d7fc","7136890","a461818","d5d2f15","5e1f44f","2ba61fe","338ac86","b3b8fab","174cb35","ae044b1","d098199","13987e8","da0d7eb","bc1721f","fac0826","def1188","d4939cd"]}}
+    strategy: {fail-fast: false, matrix: {part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]}}
     runs-on: windows-latest
     timeout-minutes: 60
     env: {BOURBON_GPU_SOFTWARE: 1, PYTHONUTF8: 1}
     steps:
       - uses: actions/checkout@v5
-        with: {fetch-depth: 0}
-      - shell: bash
-        run: cp python/tests/test_gpu.py ../new_gpu.py && git checkout -q ${{ matrix.commit }} && cp ../new_gpu.py python/tests/test_new_gpu.py
       - uses: actions/setup-python@v6
         with: {python-version: "3.12"}
       - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: choco install ffmpeg -y --no-progress
       - run: cargo build --release --workspace
       - run: cargo build --release -p bourbon-gpu
       - run: pip install -q pytest gymnasium numpy ./python
       - shell: bash --noprofile --norc {0}
         run: |
           cd python
-          for t in "test_an_undamped_pendulum_with_two_links_does_not_run_away" "test_fast_chains_keep_their_energy[True]" "test_every_pair_of_shapes_collides_the_same[stone-capsule]" "test_a_tower_stands_and_presses_with_its_weight"; do
-            s=$(date +%s); timeout 900 python -m pytest -q "tests/test_new_gpu.py::$t" > out 2>&1 < /dev/null; e=$?; n=$(date +%s)
-            echo "RESULT ${{ matrix.commit }} $((n - s)) s exit $e $t $(tail -1 out | cut -c1-60) $(grep -m1 -oE "error X[0-9]+: [^,]*" out) $(grep -m1 -E "^E  +(assert|AssertionError)" out | cut -c1-120)"; done
+          python -m pytest --collect-only -q tests/test_gpu.py | tr -d '\r' | grep "::" | grep -v "cpu\]" | awk 'NR % 16 == ${{ matrix.part }}' > list
+          while read -r t; do s=$(date +%s); timeout 1200 python -m pytest -q "$t" > out 2>&1 < /dev/null; e=$?; n=$(date +%s)
+            echo "RESULT $((n - s)) s exit $e $t $(tail -1 out | cut -c1-60) $(grep -m1 -oE "error X[0-9]+: [^,]*" out) $(grep -m1 -E "^E  +(assert|AssertionError|bourbon)" out | cut -c1-150)"; done < list

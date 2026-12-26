@@ -9,7 +9,17 @@ fn unrot(q: vec4f, v: vec3f) -> vec3f { return rot(vec4f(-q.xyz, q.w), v); }
 fn qmul(a: vec4f, b: vec4f) -> vec4f {
     return vec4f(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
 }
-fn turn(axis: vec3f, angle: f32) -> vec4f { return vec4f(axis * sin(0.5 * angle), cos(0.5 * angle)); }
+// Drivers may be off by up to 8e-4 in sin() and cos(), which adds energy in every step. This is off by 2e-7.
+fn turn(axis: vec3f, angle: f32) -> vec4f {
+    let quarters = round(angle * 0.31830988);
+    let x = ((0.5 * angle - quarters * 1.5703125) - quarters * 4.8375130e-4) - quarters * 7.5497900e-8;
+    let z = x * x;
+    let s = x + x * z * (-0.16666654 + z * (0.008332161 - z * 0.00019515296));
+    let c = 1.0 - 0.5 * z + z * z * (0.041666646 + z * (-0.0013887316 + z * 2.4433157e-5));
+    let k = i32(quarters);
+    let sc = select(vec2f(s, c), vec2f(c, -s), (k & 1) != 0) * select(1.0, -1.0, (k & 2) != 0);
+    return vec4f(axis * sc.x, sc.y);
+}
 fn rotvec(r: vec3f) -> vec4f {
     let angle = length(r);
     if angle < 1e-6 { return normalize(vec4f(0.5 * r, 1.0)); }
@@ -779,39 +789,46 @@ fn look_ahead(i: u32, a: u32, b: u32, go: vec4f, both: vec2u) {
     let fast = far > MARGIN || springy;
     var t = 0.0;
     margin = MARGIN;
-    for (var look = 0u; look < LOOKS; look++) {
+    // Without `continue` and `break`: the compiler of Direct3D 12 refuses this loop with them, or gets it wrong.
+    var on = true;
+    for (var look = 0u; look < LOOKS && on; look++) {
         nc = head; lost = missed;
         between_them = vec4f(0.0, 0.0, 0.0, 1e30);
         collide(ti[PAIRS + 8u * i + 5u], a, b);
-        if !fast || margin > MARGIN { break; }
-        if HILLS && (ti[PAIRS + 8u * i + 7u] & (1u << 26u)) != 0u {
+        let gap = between_them.w;
+        var go_there = false;
+        if !fast || margin > MARGIN {
+            on = false;
+        } else if HILLS && (ti[PAIRS + 8u * i + 7u] & (1u << 26u)) != 0u {
             // The ground has no other side: how deep a body is in it at the end tells about when it got there.
-            let gap = between_them.w;
             if (look == 0u && nc > head) || (t > 0.0 && t < 1.0 && gap >= 0.0 && gap < TOUCH) {
                 margin = max((1.0 - t) * far, 1.001 * MARGIN);
-                continue;
+            } else if t == 1.0 && !(gap < 0.0) {
+                nc = head; lost = missed; t = 0.0; on = false;
+            } else if look > 6u {
+                on = false;
+            } else {
+                if look == 0u { t = 1.0; } else { t = clamp(t - (gap - 0.5 * TOUCH) / min(dot(between_them.xyz, go.xyz), -1e-9), 0.0, 1.0); }
+                go_there = true;
             }
-            if t == 1.0 && !(gap < 0.0) { nc = head; lost = missed; t = 0.0; break; }
-            if look > 6u { break; }
-            if look == 0u { t = 1.0; } else { t = clamp(t - (gap - 0.5 * TOUCH) / min(dot(between_them.xyz, go.xyz), -1e-9), 0.0, 1.0); }
-            go_on(a, both.x, pa, qa, t);
-            go_on(b, both.y, pb, qb, t);
-            continue;
-        }
-        if nc > head && ((look == 0u && !springy) || between_them.w < TOUCH) {
+        } else if nc > head && ((look == 0u && !springy) || gap < TOUCH) {
             // Other corners may get there in the rest of the step.
             margin = max((1.0 - t) * far, 1.001 * MARGIN);
-            continue;
+        } else {
+            let closer = go.w - dot(between_them.xyz, go.xyz);
+            let next = t + max(gap, TOUCH) / max(closer, 1e-9);
+            if next < 1.0 {
+                t = next;
+                go_there = true;
+            } else {
+                if look > 0u { nc = head; lost = missed; }
+                on = false;
+            }
         }
-        let closer = go.w - dot(between_them.xyz, go.xyz);
-        let next = t + max(between_them.w, TOUCH) / max(closer, 1e-9);
-        if !(next < 1.0) {
-            if look > 0u { nc = head; lost = missed; }
-            break;
+        if go_there {
+            go_on(a, both.x, pa, qa, t);
+            go_on(b, both.y, pb, qb, t);
         }
-        t = next;
-        go_on(a, both.x, pa, qa, t);
-        go_on(b, both.y, pb, qb, t);
     }
     if t > 0.0 { gp[a] = pa; gq[a] = qa; gp[b] = pb; gq[b] = qb; }
     if !any_late {
