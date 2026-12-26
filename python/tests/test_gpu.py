@@ -568,7 +568,13 @@ def test_heaps_larger_than_the_memory_of_a_thread():
         w.fixed.box((.2, 2, 9), at=((d + .1) * np.cos(a), (d + .1) * np.sin(a), 4.5), rotation=bb.euler(0, 0, a))
     for i in range(48):
         w.body(f"b{i}", at=((i % 2 - .5) * .3, (i // 2 % 2 - .5) * .3, .085 + .165 * (i // 4)), free=True).box((.16,) * 3, mass=1)
-    sim = bb.Sim(w, 32, device="gpu")
+    try:
+        sim = bb.Sim(w, 32, device="gpu")
+    except bb.Error as e:
+        # The chip of a virtual Mac: its driver gives no reason. Real ones build it.
+        if "Paravirtual" in bb.gpu_name() and "could not build the program" in str(e):
+            pytest.skip("the driver of virtual Macs does not build this program")
+        raise
     v = np.random.default_rng(2).normal(0, .5, (32, sim.nv))
     sim.write(np.ones(32, bool), np.tile(sim.q0, (32, 1)), v)
     for _ in range(60):
