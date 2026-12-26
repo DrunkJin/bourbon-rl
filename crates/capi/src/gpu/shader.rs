@@ -1005,15 +1005,15 @@ impl Writer<'_> {
             }
         };
         to_then(s, &|_| "1.0".into());
-        writeln!(s, "    let old = loaded();\n    q = q_now;\n    for (var again = 0u; again < 3u; again++) {{\n    let now = loaded();\n    var back: array<f32, {n}>;\n    var moved = false;").unwrap();
+        writeln!(s, "    let old = loaded();\n    q = q_now;\n    // Without `break`: see look_ahead().\n    var on = true;\n    for (var again = 0u; again < 3u && on; again++) {{\n    let now = loaded();\n    var back: array<f32, {n}>;\n    var moved = false;").unwrap();
         each(s, "    {\n        let over = -left_of[t] - half_of[t] * half_of[t] / max(own_of[t], 1e-30);\n        let gain = now[t] - old[t];\n\
                         if wary[t] && over > 1e-6 * abs(budget[t]) && gain > 0.0 {\n            let x = select(min(over / gain, 1.0), 1.0, again == 2u);\n\
                             back[t] = x * (1.0 + (1.0 - x) * own_of[t] / (gain + own_of[t]));\n            moved = true;\n        }\n    }\n");
-        s.push_str("    if !moved { break; }\n");
+        s.push_str("    on = moved;\n    if moved {\n");
         to_then(s, &|t| format!("back[{t}]"));
-        s.push_str("    if NFLOAT > 0u { settle_flight(); }\n    weigh(0u);\n    }\n");
+        s.push_str("    if NFLOAT > 0u { settle_flight(); }\n    weigh(0u);\n    }\n    }\n");
         // The largest share that keeps to the energy. Where even none of it is not enough, all joints give.
-        writeln!(s, "    for (var level = 0u; level < 3u; level++) {{\n    var share: array<f32, {n}>;\n    var short = false;").unwrap();
+        writeln!(s, "    on = true;\n    for (var level = 0u; level < 3u && on; level++) {{\n    var share: array<f32, {n}>;\n    var short = false;").unwrap();
         each(s, "    share[t] = 1.0;\n    if wary[t] {\n        let k = own_of[t]; let c = half_of[t];\n        if k > 0.0 && k - 2.0 * c > left_of[t] {\n\
                             share[t] = clamp((c + sqrt(max(c * c + k * left_of[t], 0.0))) / k, -1.0, 1.0);\n        }\n\
                         wary[t] = left_of[t] + c * c / max(k, 1e-30) < -1e-5 * abs(budget[t]);\n        short = short || wary[t];\n    }\n");
@@ -1022,7 +1022,7 @@ impl Writer<'_> {
                 writeln!(s, "    v[{d}] -= (1.0 - share[{t}]) * part[{d}];").unwrap();
             }
         }
-        s.push_str("    if !short || level == 2u { break; }\n    weigh(level + 1u);\n    }\n");
+        s.push_str("    on = short && level < 2u;\n    if on { weigh(level + 1u); }\n    }\n");
         s.push_str("}\n");
     }
 

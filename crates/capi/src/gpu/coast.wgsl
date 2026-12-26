@@ -17,47 +17,44 @@ fn coast() {
     var good = false;
     // Zero parts stand for the look at the middle.
     var parts = 0u;
-    loop {
+    // Without `break` and `continue`: see look_ahead().
+    for (var trying = true; trying; ) {
         let dt = DT / f32(max(parts, 1u));
         let looks = select(4u * parts, 2u, parts == 0u);
         q = origin; v = first; begin = q; start = v;
-        for (var i = 0u; i <= looks; i++) {
+        var on = true;
+        for (var i = 0u; i <= looks && on; i++) {
             own_motion();
             if i == looks {
                 good = abs(energy - had) <= CLOSE * DT * had;
-                break;
-            }
-            if parts == 0u {
-                if i == 0u {
-                    had = energy;
-                    move_on(0.5 * DT);
-                    for (var d = 0u; d < NV; d++) { v[d] = first[d] + 0.5 * DT * gone[d]; }
-                } else {
-                    way = v;
-                    move_on(DT);
-                    for (var d = 0u; d < NV; d++) { change[d] = DT * gone[d]; v[d] = first[d] + change[d]; }
-                    if !much { good = true; break; }
-                }
-                continue;
-            }
-            let stage = i & 3u;
-            if stage == 0u { way = array<f32, NW>(); change = way; ahead = way; }
-            let weight = select(1.0, 2.0, stage == 1u || stage == 2u) / 6.0;
-            let next = select(0.5, 1.0, stage == 2u) * dt;
-            straighten();
-            for (var d = 0u; d < NV; d++) { way[d] += weight * v[d]; change[d] += weight * dt * gone[d]; ahead[d] = next * v[d]; }
-            if stage < 3u {
-                move_on(next);
-                for (var d = 0u; d < NV; d++) { v[d] = start[d] + next * gone[d]; }
+            } else if parts == 0u && i == 0u {
+                had = energy;
+                move_on(0.5 * DT);
+                for (var d = 0u; d < NV; d++) { v[d] = first[d] + 0.5 * DT * gone[d]; }
+            } else if parts == 0u {
+                way = v;
+                move_on(DT);
+                for (var d = 0u; d < NV; d++) { change[d] = DT * gone[d]; v[d] = first[d] + change[d]; }
+                if !much { good = true; on = false; }
             } else {
-                v = way;
-                move_on(dt);
-                for (var d = 0u; d < NV; d++) { v[d] = start[d] + change[d]; }
-                begin = q; start = v;
+                let stage = i & 3u;
+                if stage == 0u { way = array<f32, NW>(); change = way; ahead = way; }
+                let weight = select(1.0, 2.0, stage == 1u || stage == 2u) / 6.0;
+                let next = select(0.5, 1.0, stage == 2u) * dt;
+                straighten();
+                for (var d = 0u; d < NV; d++) { way[d] += weight * v[d]; change[d] += weight * dt * gone[d]; ahead[d] = next * v[d]; }
+                if stage < 3u {
+                    move_on(next);
+                    for (var d = 0u; d < NV; d++) { v[d] = start[d] + next * gone[d]; }
+                } else {
+                    v = way;
+                    move_on(dt);
+                    for (var d = 0u; d < NV; d++) { v[d] = start[d] + change[d]; }
+                    begin = q; start = v;
+                }
             }
         }
-        if good || parts == 16u { break; }
-        parts = max(4u * parts, 1u);
+        if good || parts == 16u { trying = false; } else { parts = max(4u * parts, 1u); }
     }
     // What cannot be followed at all goes on with the velocities of its joints, scaled to the energy from before: in another
     // pose they have another one.
