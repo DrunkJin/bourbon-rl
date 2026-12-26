@@ -261,3 +261,93 @@ fn a_ball_bounces_to_the_right_height() {
         assert!(s.v.iter().all(|v| v.abs() < 1e-3), "bounce {e} never comes to rest");
     }
 }
+
+fn sprung_arm(hit: bool) -> Sim {
+    let mut m = Model::new();
+    m.dt = 0.01;
+    m.gravity = V3::ZERO;
+    let root = m.body(WORLD, V3::ZERO);
+    m.joint(root, Joint::hinge(V3::X));
+    m.geom(root, Geom::new(Shape::Sphere { r: 0.04 }, 0.04));
+    let arm = m.body(root, v3(0.0, -0.15, -0.15));
+    m.joint(arm, Joint::hinge(V3::Y).stiffness(1e6));
+    m.geom(arm, Geom::capsule_between(V3::ZERO, v3(0.25, 0.0, 0.0), 0.03, 0.8));
+    if hit {
+        m.geom(WORLD, Geom::new(Shape::Sphere { r: 0.09 }, 0.0).at(v3(0.21, -0.19, -0.19)));
+    }
+    sim(m)
+}
+
+#[test]
+fn fast_turns_do_not_load_springs_without_end() {
+    // In one step the energy may change: what the method keeps is another quantity close to it. It must not add up.
+    let mut s = sprung_arm(false);
+    s.v.copy_from_slice(&[30.0, -20.0]);
+    s.forward();
+    let before = s.energy();
+    for _ in 0..2000 {
+        s.step();
+        let now = s.energy() + 0.5e6 * s.q[1].powi(2);
+        assert!(now > 0.0 && now < 4.0 * before, "{now} after {before}");
+    }
+}
+
+/// Three links on springs without damping.
+fn sprung_chain(ball: bool, dt: f64) -> Sim {
+    let mut m = Model::new();
+    m.dt = dt;
+    m.gravity = V3::ZERO;
+    let mut b = WORLD;
+    for i in 0..3 {
+        b = m.body(b, if i == 0 { V3::ZERO } else { v3(0.0, 0.0, -0.4) });
+        m.joint(b, Joint::hinge(if i == 1 && !ball { V3::X } else { V3::Y }).stiffness(3e3));
+        m.geom(b, Geom::capsule_between(V3::ZERO, v3(0.0, 0.0, -0.4), 0.05, 1.0));
+    }
+    if ball {
+        let b = m.body(WORLD, v3(-0.4, 0.0, -1.1));
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Sphere { r: 0.1 }, 3.0));
+    }
+    sim(m)
+}
+
+#[test]
+fn sprung_chains_swing_on_and_do_not_run_away() {
+    for v in [[20.0, -10.0, 15.0], [-25.0, 5.0, 30.0], [10.0, 20.0, -20.0]] {
+        let mut s = sprung_chain(false, 0.002);
+        s.v.copy_from_slice(&v);
+        s.forward();
+        let energy = |s: &Sim| s.energy() + 1.5e3 * s.q.iter().map(|q| q * q).sum::<f64>();
+        let (before, mut top) = (energy(&s), 0.0f64);
+        for i in 0..2000 {
+            s.step();
+            top = top.max(if i < 1800 { 0.0 } else { energy(&s) });
+        }
+        assert!(top > 0.5 * before && top < 2.0 * before, "{} of the energy after 4 s", top / before);
+    }
+}
+
+#[test]
+fn sprung_chains_take_the_energy_of_what_hits_them() {
+    let after = |dt: f64| {
+        let mut s = sprung_chain(true, dt);
+        s.v[3] = 30.0;
+        s.forward();
+        let mut top = 0.0f64;
+        while s.time < 0.1 {
+            s.step();
+            top = top.max(1.5e3 * s.q[..3].iter().map(|q| q * q).sum::<f64>());
+        }
+        top / (0.5 * 3.0 * 900.0)
+    };
+    let (coarse, fine) = (after(0.004), after(0.0002));
+    assert!(fine > 0.1 && (coarse / fine - 1.0).abs() < 0.3, "{coarse} of the energy in the springs, {fine} with fine steps");
+}
+
+#[test]
+fn separating_an_overlap_cannot_wind_up_a_stiff_spring_at_rest() {
+    let mut s = sprung_arm(true);
+    s.step();
+    assert_ne!(s.q[0], 0.0);
+    assert_eq!(s.q[1], 0.0);
+}

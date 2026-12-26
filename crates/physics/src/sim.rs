@@ -173,6 +173,8 @@ pub struct Sim {
     surge: Vec<(V3, V3)>,
     /// Twice the energy of each tree after the impulses of this step, if any joint is fast then.
     struck: Vec<f64>,
+    /// Twice the work of all impulses of this step on each tree, for `Tree::limit`. Empty if there were none.
+    work: Vec<f64>,
     /// Is any of those nonzero?
     gliding: bool,
     pub contacts: Vec<Contact>,
@@ -593,6 +595,7 @@ impl Sim {
             glide_next: vec![(V3::ZERO, V3::ZERO); nb],
             surge: vec![(V3::ZERO, V3::ZERO); nb],
             struck: vec![],
+            work: vec![],
             gliding: false,
             contacts: vec![],
             near: vec![],
@@ -898,6 +901,7 @@ impl Sim {
             self.tree.prepare(model);
             self.settle(|_| ());
         } else {
+            self.work.clear();
             self.shifted = false;
             self.again = false;
             self.touches.clear();
@@ -917,6 +921,9 @@ impl Sim {
         self.advance_bases(dt);
         self.time += dt;
         self.forward();
+        if self.tree.budgeting && self.tree.limit(model, |t| self.work.get(t).copied().unwrap_or(0.0)) {
+            self.forward();
+        }
     }
 
     /// Find the pairs that `detect` has to look at.
@@ -1410,9 +1417,24 @@ impl Sim {
     /// `flights` fills `Tree::flights`, if that was not done before.
     fn settle(&mut self, flights: impl Fn(&mut Tree)) {
         let free = self.tree.coasting.then(|| self.tree.v.clone());
-        self.settle_all(flights);
-        self.struck.clear();
         let model = self.shared_model();
+        let energy = |s: &mut Self, sign: f64| {
+            let mut w = std::mem::take(&mut s.search_w);
+            w.clone_from(&s.tree.v);
+            s.whiten(&mut w);
+            w.iter().zip(&model.dof_tree).for_each(|(w, &t)| s.work[t as usize] += sign * w * w);
+            s.search_w = w;
+        };
+        self.work.clear();
+        if self.tree.budgeting {
+            self.work.resize(model.trees, 0.0);
+            energy(self, -1.0);
+        }
+        self.settle_all(flights);
+        if self.tree.budgeting {
+            energy(self, 1.0);
+        }
+        self.struck.clear();
         // Impulses change the velocities of a chain in the pose at the start of the step. In the one at its end the same
         // velocities have another energy, and fast light links up to many times as much: see `keep_struck`.
         if model.chained && !self.gliding && model.turning.iter().any(|&d| self.tree.v[d] * self.tree.v[d] > model.hurry) {
@@ -3631,8 +3653,11 @@ impl Team {
                     if t.coasting {
                         scatter(&mut s.tree.own, &t.own, |x| x.lane(i));
                     }
+                    s.tree.budgeting = t.budgeting;
                     s.settle(|tree| if !known[i] { scatter(&mut tree.flights, &t.flights, |f| f.lane(i)) });
+                    s.tree.budgeting = false;
                 } else {
+                    s.work.clear();
                     s.joint_held.fill(Default::default());
                 }
                 s.time += model.dt;
@@ -3654,6 +3679,9 @@ impl Team {
                 t.v.iter_mut().zip(&s.tree.v).for_each(|(to, x)| to.set_lane(i, *x));
             }
             t.forward(model, None);
+            if t.budgeting && t.limit(model, |k| Lanes::from_lanes(|i| sims.get(i).and_then(|s| s.work.get(k)).copied().unwrap_or(0.0))) {
+                t.forward(model, None);
+            }
         }
         for (i, s) in sims.iter_mut().enumerate() {
             let to = &mut s.tree;
