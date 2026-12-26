@@ -122,12 +122,14 @@ which include the Ant, Half Cheetah, Hopper, Walker, and Humanoid files of Gymna
 - Meshes collide as their convex hulls, as in MuJoCo, with up to 64 corners. Those that are only looks are not drawn.
 - What bourbon does not have, such as tendons, ball joints, and equality constraints, raises one error that lists
   all of it. `strict=False` leaves those things out.
-- Contacts are rigid here and soft in MuJoCo, so motion with contacts is similar, not equal. A policy trained there
-  is not certain to work here. Cylinders collide as capsules, or as prisms if they
+- Contacts are rigid here and soft in MuJoCo, so motion with contacts is similar, not equal, and policies carry over only in part.
+  Policies trained here on Gymnasium's tasks scored 52% (Half Cheetah), 18% (Hopper), and 15% (Walker) of their return in MuJoCo; train where
+  the policy has to work. Cylinders collide as capsules, or as prisms if they
   are wider than long, and torsional friction is not used.
 - A file without a floor gets one with `ground=True`.
 - Joint positions count from the pose in the file. MuJoCo adds the `ref` of a joint: `rootz` of its Hopper starts at 1.25
   there and at 0 here. Add it in `observe` if a policy has to run in both.
+- The integrator that a file asks for is not taken over. `world.integrator = "rk4"` gives fourth order (CPU only).
 
 ### Save, continue, compare
 

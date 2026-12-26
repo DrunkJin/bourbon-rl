@@ -81,7 +81,8 @@ run = bb.train(Balance, live=True)
   전체이고, 0이면 서보가 시작 자세를 지킵니다. Gymnasium의 Ant, Half Cheetah, Hopper, Walker, Humanoid 파일로 질량, 자세, 관절 가속도,
   부딪히는 도형 쌍이 MuJoCo와 같은지 시험했습니다. 메시는 MuJoCo처럼 볼록 껍질로 부딪힙니다. 텐던, 볼 관절, equality처럼 지원하지 않는 요소는 한 번에 모아 오류로
   알려 주고, `strict=False`면 빼고 불러옵니다. 접촉은 여기서는 단단하고 MuJoCo에서는 무르므로, 접촉이 있는 움직임은 비슷하지만 같지는
-  않습니다. 바닥이 없는 파일에는 `ground=True`로 바닥을 깝니다. 관절 위치는 파일의 자세를 0으로 셉니다. MuJoCo는 관절의 `ref`를 더하므로
+  않고, 정책은 일부만 옮겨집니다. Gymnasium 과제를 여기서 학습한 정책이 MuJoCo에서 낸 점수는 여기 점수의 52 %(Half Cheetah), 18 %(Hopper),
+  15 %(Walker)였으니, 정책을 쓸 곳에서 학습하세요. 파일의 `integrator`는 읽지 않습니다. 4차 방법은 `world.integrator = "rk4"`입니다(CPU만). 바닥이 없는 파일에는 `ground=True`로 바닥을 깝니다. 관절 위치는 파일의 자세를 0으로 셉니다. MuJoCo는 관절의 `ref`를 더하므로
   (Hopper의 `rootz`는 거기서 1.25로 시작합니다) 양쪽에서 쓸 정책이면 `observe`에서 더하세요. 예제: [examples/hound.py](examples/hound.py)
 - **관절의 마찰과 스프링**: `.hinge("knee", friction=.1, stiffness=20, rest=.3)`. `friction`보다 작은 토크로는 관절이 움직이지 않습니다.
 - **매번 다른 자리의 고정 발판**: 관절 없이 `world.body("pad").box((2, 1, .2))`로 만들고 `reset`에서 `s.place("pad", 위치)`를 부릅니다. 무엇이 부딪혀도 움직이지 않습니다.
