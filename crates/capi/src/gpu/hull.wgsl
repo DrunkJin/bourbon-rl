@@ -201,7 +201,10 @@ fn hull_hull(ga: u32, gb: u32) {
     let of_a = fb.x <= fa.x + 1e-6;
     let least = select(fb.x, fa.x, of_a);
     let face = u32(select(fb.y, fa.y, of_a));
-    between_them = vec4f(now_flip * select(-(rb * plane(b, face).xyz), ra * plane(a, face).xyz, of_a), least);
+    // Not with select(), which would look for that face in the table of the other solid as well.
+    var apart: vec3f;
+    if of_a { apart = ra * plane(a, face).xyz; } else { apart = -(rb * plane(b, face).xyz); }
+    between_them = vec4f(now_flip * apart, least);
 
     // Pairs of edges, in the frame of b.
     var many = 0u;
