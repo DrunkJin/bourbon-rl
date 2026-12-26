@@ -752,16 +752,20 @@ def test_a_struck_arm_with_a_long_slide_stays_finite():
 
 
 @pytest.mark.parametrize("bounce", [.5, 1])
-def test_balls_in_2d_rise_as_high_as_they_should(bounce):
-    w, n = bb.World(dt=.01), 16
+@pytest.mark.parametrize("dt", [.002, .01])
+@pytest.mark.parametrize("floor", ["plane", "box"])
+def test_balls_in_2d_rise_as_high_as_they_should(bounce, floor, dt):
+    w, n = bb.World(dt=dt, ground=floor == "plane"), 16
+    if floor == "box":
+        w.fixed.box((2, 2, .2), at=(0, 0, -.1))
     w.body("ball", at=(0, 0, 1.05), planar=True).sphere(.05, mass=1, bounce=bounce)
     s, top, start = bb.Sim(w, n, device="gpu"), np.zeros(n), np.linspace(0, .05, n)
     q = np.tile(s.q0, (n, 1))
     q[:, 1] += start
     s.write(np.ones(n, bool), q, np.zeros((n, s.nv)))
-    for i in range(95):
+    for i in range(round(.95 / dt)):
         s.step()
-        if i > 50:
+        if i * dt > .5:
             top = np.maximum(top, s.read("q")[:, 1] - s.q0[1] + 1)
     np.testing.assert_allclose(top / (1 + start), bounce**2, atol=4e-3)
 

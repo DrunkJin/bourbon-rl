@@ -756,12 +756,20 @@ impl Model {
     /// Does the second geom, one on joints, bounce off the first one, a plane?
     pub fn robot_bounces(&self, a: usize, b: usize) -> bool {
         let (ga, gb) = (&self.geoms[a], &self.geoms[b]);
-        matches!(ga.shape, Shape::Plane) && ga.bounce.max(gb.bounce) > 0.0 && !self.spinning[gb.body] && !self.stays_level(a, gb.body)
+        matches!(ga.shape, Shape::Plane) && ga.bounce.max(gb.bounce) > 0.0 && !self.spinning[gb.body] && !(ga.body == WORLD && self.stays_level(gb.body, ga.local.q.rotate(V3::Z)))
     }
 
-    /// Does a body only slide along a plane, so that its height above it never changes?
-    fn stays_level(&self, plane: usize, body: usize) -> bool {
-        let up = self.geoms[plane].local.q.rotate(V3::Z);
+    /// The same for anything that stands still. Where gravity gives a body no speed, there is none to take back.
+    pub fn robot_bounces_off(&self, a: usize, b: usize) -> bool {
+        let (ga, gb) = (&self.geoms[a], &self.geoms[b]);
+        let solid = !matches!(ga.shape, Shape::Plane | Shape::Terrain);
+        self.robot_bounces(a, b)
+            || solid && ga.bounce.max(gb.bounce) > 0.0 && self.body_last_dof[ga.body].is_none()
+                && self.body_last_dof[gb.body].is_some() && !self.spinning[gb.body] && !self.stays_level(gb.body, self.gravity)
+    }
+
+    /// Does a body only slide across this direction, so that its height never changes?
+    fn stays_level(&self, body: usize, up: V3) -> bool {
         // From the body to the world: each axis turns with the poses of the bodies that it hangs on.
         let (mut axes, mut b) = (vec![], body);
         while b != WORLD {
@@ -774,7 +782,7 @@ impl Model {
             axes.iter_mut().for_each(|x| *x = self.bodies[b].local.q.rotate(*x));
             b = self.bodies[b].parent;
         }
-        self.geoms[plane].body == WORLD && axes.iter().all(|x| x.dot(up).abs() < 1e-9)
+        axes.iter().all(|x| x.dot(up).abs() < 1e-9)
     }
 
     /// See `Tree::coast`.

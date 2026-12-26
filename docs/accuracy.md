@@ -148,7 +148,7 @@ These are CPU values. On the graphics chip the last three are now 1.00, 0.99, an
 
 - Single boxes still end between 0.4 and 1.2 times their energy: after one corner bounced, another may touch in the same step.
 - This holds for a loose body that touches one other thing. It also holds for bodies on joints, such as those in 2D (`planar=True`), when they
-  bounce off the ground. It does not where a joint turns by more than 0.25 rad in a step or, on the CPU, is at its limit. What touches several things at once
+  bounce off something that stands still. It does not where a joint turns by more than 0.25 rad in a step or, on the CPU, is at its limit. What touches several things at once
   bounces at the start of the step. On the graphics chip this makes scenes in which bodies on joints bounce slower: by 40% for a single 2D ball,
   by 15-30% for a bouncing leg with two joints.
 - A heavy ball that bounces on a light one on the ground loses energy, as both hits fall into one step: with 100 times the mass,
