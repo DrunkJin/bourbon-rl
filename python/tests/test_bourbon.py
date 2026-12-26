@@ -1159,17 +1159,18 @@ def test_the_damping_of_a_servo_stays_within_its_force(device):
 
 
 def test_copies_with_stiff_springs_are_the_same_alone():
-    w = bb.World(dt=.004)
-    b = w
-    for i in range(3):
-        b = b.body(f"l{i}", at=(0, 0, 1) if i == 0 else (.3, 0, 0)).hinge(f"j{i}", axis="y", stiffness=10.**(5 - i))
-        b.capsule((0, 0, 0), (.3, 0, 0), radius=.03, mass=.3, bounce=.5)
-        w.servo(f"j{i}", stiffness=2e4, damping=3, force=30)
-    w.body("floor").box((4, 4, .1), at=(0, 0, .8))
-    s, one = bb.Sim(w, 5), bb.Sim(w, 1)
-    v = np.random.default_rng(0).normal(0, 150, (5, 3))
-    s.write(np.ones(5, bool), np.zeros((5, 3)), v)
-    one.write([True], np.zeros((1, 3)), v[:1])
-    s.step(np.zeros((5, 3)), 200)
-    one.step(np.zeros((1, 3)), 200)
-    assert (s.read("q")[0] == one.read("q")[0]).all()
+    for seed in range(60):
+        r = np.random.default_rng(seed)
+        w = bb.World(dt=.01)
+        b = w
+        for i in range(3):
+            b = b.body(f"l{i}", at=(0, 0, .5) if i == 0 else (.2, 0, 0)).hinge(f"j{i}", axis="yxz"[i], stiffness=10**r.uniform(1, 6))
+            b.capsule((0, 0, 0), (.2, 0, 0), radius=.03, mass=10**r.uniform(-1, 1), bounce=.5)
+        w.fixed.box((.5, .5, .3), at=(.4, 0, .1))
+        s, one = bb.Sim(w, 5), bb.Sim(w, 1)
+        v = r.normal(0, 30, (5, 3))
+        s.write(np.ones(5, bool), np.zeros((5, 3)), v)
+        one.write([True], np.zeros((1, 3)), v[:1])
+        s.step(substeps=90)
+        one.step(substeps=90)
+        assert (s.read("q")[0] == one.read("q")[0]).all(), seed

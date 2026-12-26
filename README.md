@@ -87,7 +87,7 @@ run.record("balance.html")              # a 3D replay in one file; .mp4 makes a 
 | Hills | `world.terrain(heights, cell=0.1)`: `heights[y, x]`, centered on (0, 0) |
 | Still, but somewhere new in every episode | `world.body("pad").box((2, 1, .2))` without joints, then `s.place("pad", position)` in `reset` |
 | Lifts, ferries, turntables | the same body, moved in `control`: `s.move("pad", position=path(s.time + s.dt))` or `velocity=v`. It keeps to its path and carries what lies on it |
-| Motors | `world.motor("x", force=20)`, `world.servo("knee", stiffness=50, force=30)` |
+| Motors | `world.motor("x", force=20)`, `world.servo("knee", stiffness=50, damping=2, force=30)` |
 | Friction and springs in a joint | `.hinge("knee", friction=.1, damping=.5, stiffness=20, rest=.3)`: `friction` holds the joint against less than that torque |
 | MuJoCo file | `robot = bb.load_mjcf("robot.xml", keyframe="home")` brings its motors along, see [below](#mujoco-files) |
 | URDF file | `robot = bb.load_urdf("robot.urdf")`, then `robot.motor(joint, force=effort)` for each of `robot.efforts.items()`. Meshes work, also with `package://`. Unsupported parts raise an error instead of being ignored |
