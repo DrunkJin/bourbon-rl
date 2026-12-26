@@ -81,6 +81,8 @@ struct Budget<T> {
     pull: Vec<T>,
     /// For each coordinate the force of motors and from outside.
     outer: Vec<T>,
+    /// The same of gravity.
+    weight: Vec<T>,
     /// The trees and lanes that moved fast, and those that forces make fast unless contacts stop them.
     fast: Vec<u32>,
     soon: Vec<u32>,
@@ -753,14 +755,19 @@ impl<T: Real> Tree<T> {
     fn potential(&self, model: &Model, e: &mut [T], pull: &mut Vec<T>) {
         pull.clear();
         pull.resize(model.nv, T::of(0.0));
+        self.springs(model, &self.q, e, pull);
         for (b, inertia) in self.inertia.iter().enumerate().skip(1) {
             if let Some(d) = model.body_last_dof[b] {
                 e[model.tree_of(d)] -= T::of(2.0) * inertia.mc.dot(model.gravity.all());
             }
         }
+    }
+
+    /// The part of springs and servos in that.
+    fn springs(&self, model: &Model, q: &[T], e: &mut [T], pull: &mut [T]) {
         for s in &model.shaky {
             let j = &model.joints[s.joint];
-            let x = self.q[j.qadr] - T::of(j.rest);
+            let x = q[j.qadr] - T::of(j.rest);
             e[s.tree] += T::of(j.stiffness) * x * x;
             pull[j.vadr] += T::of(j.stiffness) * x;
         }
@@ -769,7 +776,7 @@ impl<T: Real> Tree<T> {
                 if kp > 0.0 {
                     // Beyond the largest force it grows linearly.
                     let j = &model.joints[a.joint];
-                    let x = self.q[j.qadr] - ctrl;
+                    let x = q[j.qadr] - ctrl;
                     let y = x.clamp(T::of(-a.max_force / kp), T::of(a.max_force / kp));
                     e[model.tree_of(j.vadr)] += T::of(kp) * y * (T::of(2.0) * x - y);
                     pull[j.vadr] += T::of(kp) * y;
@@ -778,11 +785,12 @@ impl<T: Real> Tree<T> {
         }
     }
 
-    /// The part of the pull of springs that does not look ahead, times the time step.
+    /// The part of the force on each coordinate of springs that does not look ahead, times the time step.
     fn slack(&self, model: &Model, pull: &mut [T]) {
+        pull.iter_mut().for_each(|p| *p = *p * T::of(model.dt));
         for s in &model.shaky {
             let p = &mut pull[model.joints[s.joint].vadr];
-            *p = *p * T::of(model.dt) * (T::of(1.0) - self.looks[s.joint]);
+            *p = *p * (T::of(1.0) - self.looks[s.joint]);
         }
     }
 
@@ -833,12 +841,15 @@ impl<T: Real> Tree<T> {
         self.energy_of_trees(model, &mut b.kinetic);
         b.energy.clone_from(&b.kinetic);
         self.potential(model, &mut b.energy, &mut b.pull);
-        self.slack(model, &mut b.pull);
         b.outer = self.outer(model, true);
-        // Gravity and forces from outside pull as springs do.
-        for (p, f) in b.pull.iter_mut().zip(&self.outer(model, false)) {
-            *p -= T::of(model.dt) * *f;
+        // Gravity and forces from outside pull as springs do. A spring that looks ahead swings about where it balances them,
+        // so they count as far as its own pull does.
+        b.weight = self.outer(model, false);
+        for (d, w) in b.weight.iter_mut().enumerate() {
+            b.pull[d] -= *w;
+            *w -= b.outer[d];
         }
+        self.slack(model, &mut b.pull);
         // Steps like these do not keep the energy but that less half the work of a step: with the energy itself every swing
         // would lose some.
         for (d, p) in b.pull.iter().enumerate() {
@@ -850,11 +861,12 @@ impl<T: Real> Tree<T> {
 
     /// Chains with stiff springs gain no energy but by the work of forces and impulses. `hold` finds springs that are
     /// stable in the pose at the start of the step. What `coast` adds to the way of a fast chain, and what moves bodies out of
-    /// each other, can wind them up without any work. `work` tells twice that of the impulses on a tree.
+    /// each other, can wind them up without any work. `work` tells twice that of the impulses on a tree, and `push` how far
+    /// each coordinate was moved out of an overlap, which may load springs.
     /// Only trees that were fast, or that forces made fast, are looked at: others may be moved out of what they overlap, against a spring.
     /// Expects `forward` of the state at the end of the step, and tells whether it changed that.
     #[inline(never)]
-    pub(crate) fn limit(&mut self, model: &Model, work: impl Fn(usize) -> T) -> bool {
+    pub(crate) fn limit(&mut self, model: &Model, work: impl Fn(usize) -> T, push: Option<Vec<T>>) -> bool {
         let mut b = self.budget.take().unwrap();
         self.budgeting = false;
         let mut active = b.fast.clone();
@@ -872,6 +884,22 @@ impl<T: Real> Tree<T> {
             b.kinetic[t] += work(t);
         }
         let dt = T::of(model.dt);
+        if let Some(push) = push {
+            let zero = vec![T::of(0.0); model.trees];
+            let (mut then, mut now, mut pull) = (zero.clone(), zero, vec![T::of(0.0); model.nv]);
+            self.springs(model, &self.q, &mut now, &mut pull);
+            let mut q = self.q.clone();
+            for s in &model.shaky {
+                q[model.joints[s.joint].qadr] -= push[model.joints[s.joint].vadr];
+            }
+            self.springs(model, &q, &mut then, &mut pull);
+            for (d, way) in push.iter().enumerate() {
+                now[model.tree_of(d)] -= T::of(2.0) * b.weight[d] * *way;
+            }
+            for t in 0..model.trees {
+                b.energy[t] += T::from_lanes(|i| (now[t] - then[t]).lane(i).max(0.0));
+            }
+        }
         for (d, p) in b.pull.iter().enumerate() {
             b.energy[model.tree_of(d)] += *p * (self.v[d] - b.free[d]) + T::of(2.0) * dt * b.outer[d] * self.v[d];
         }
@@ -880,9 +908,14 @@ impl<T: Real> Tree<T> {
             let (mut kinetic, mut potential, mut cross, mut pull) = (zero.clone(), zero.clone(), zero, vec![]);
             tree.energy_of_trees(model, &mut kinetic);
             tree.potential(model, &mut potential, &mut pull);
+            pull.iter_mut().zip(&b.outer).for_each(|(p, f)| *p -= *f);
             tree.slack(model, &mut pull);
-            for (d, f) in b.outer.iter().enumerate() {
-                cross[model.tree_of(d)] += (pull[d] - dt * *f) * tree.v[d];
+            for (d, p) in pull.iter().enumerate() {
+                cross[model.tree_of(d)] += *p * tree.v[d];
+            }
+            for s in &model.shaky {
+                let d = model.joints[s.joint].vadr;
+                cross[s.tree] += dt * tree.looks[s.joint] * b.weight[d] * tree.v[d];
             }
             for (body, inertia) in tree.inertia.iter().enumerate().skip(1) {
                 if let Some(d) = model.body_last_dof[body] {

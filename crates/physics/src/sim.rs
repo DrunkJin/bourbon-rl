@@ -921,7 +921,8 @@ impl Sim {
         self.advance_bases(dt);
         self.time += dt;
         self.forward();
-        if self.tree.budgeting && self.tree.limit(model, |t| self.work.get(t).copied().unwrap_or(0.0)) {
+        let push = (self.tree.budgeting && self.shifted).then(|| self.shift.iter().map(|x| x * dt).collect());
+        if self.tree.budgeting && self.tree.limit(model, |t| self.work.get(t).copied().unwrap_or(0.0), push) {
             self.forward();
         }
     }
@@ -3679,7 +3680,11 @@ impl Team {
                 t.v.iter_mut().zip(&s.tree.v).for_each(|(to, x)| to.set_lane(i, *x));
             }
             t.forward(model, None);
-            if t.budgeting && t.limit(model, |k| Lanes::from_lanes(|i| sims.get(i).and_then(|s| s.work.get(k)).copied().unwrap_or(0.0))) {
+            let push = (t.budgeting && sims.iter().any(|s| s.shifted)).then(|| {
+                let of = |s: &Sim, d: usize| if s.shifted { s.shift[d] * model.dt } else { 0.0 };
+                (0..model.nv).map(|d| Lanes::from_lanes(|i| sims.get(i).map_or(0.0, |s| of(s, d)))).collect()
+            });
+            if t.budgeting && t.limit(model, |k| Lanes::from_lanes(|i| sims.get(i).and_then(|s| s.work.get(k)).copied().unwrap_or(0.0)), push) {
                 t.forward(model, None);
             }
         }

@@ -897,8 +897,26 @@ impl Writer<'_> {
         writeln!(s, "var<private> thrust: array<f32, NW>;\nvar<private> weight: array<f32, NW>;\nvar<private> kinetic: array<f32, {n}>;\nvar<private> stored: array<f32, {n}>;\nvar<private> falls: array<f32, {n}>;").unwrap();
         writeln!(s, "var<private> drawn: array<f32, NW>;\nvar<private> had: array<f32, {n}>;\nvar<private> budget: array<f32, {n}>;").unwrap();
         s.push_str("var<private> drew: array<f32, NW>;\nvar<private> q_then: array<f32, NQ>;\nvar<private> v_then: array<f32, NW>;\nvar<private> v_free: array<f32, NW>;\nvar<private> w_free: array<f32, NW>;\n");
+        // The same for springs and servos alone.
+        writeln!(s, "fn springs() -> array<f32, {n}> {{\n    var sum: array<f32, {n}>;").unwrap();
+        for k in &m.shaky {
+            let j = &m.joints[k.joint];
+            let (Some(t), d) = (of(j.vadr), j.vadr) else { continue };
+            writeln!(s, "    let x{d} = q[{}] - {};\n    drawn[{d}] = {} * x{d};\n    sum[{t}] += {} * x{d} * x{d};", j.qadr, f(j.rest), f(j.stiffness), f(j.stiffness)).unwrap();
+        }
+        for (i, a) in m.actuators.iter().enumerate() {
+            let j = &m.joints[a.joint];
+            if let (Drive::Position { kp }, Some(t)) = (a.drive, of(j.vadr)) {
+                if kp > 0.0 {
+                    let reach = f((a.max_force / kp).min(1e30));
+                    writeln!(s, "    let far{i} = q[{}] - inp[{i}u * par.n + env];\n    let near{i} = clamp(far{i}, -{reach}, {reach});", j.qadr).unwrap();
+                    writeln!(s, "    sum[{t}] += {0} * near{i} * (2.0 * far{i} - near{i});\n    drawn[{1}] += {0} * near{i};", f(kp), j.vadr).unwrap();
+                }
+            }
+        }
+        s.push_str("    return sum;\n}\n");
         // Twice the kinetic and the potential energy of each tree, and the pull of springs times the time step.
-        s.push_str("fn measure() {\n");
+        s.push_str("fn measure() {\n    let of_springs = springs();\n");
         self.kinematics(s, false);
         (0..n).for_each(|t| writeln!(s, "    kinetic[{t}] = 0.0; stored[{t}] = 0.0; falls[{t}] = 0.0;").unwrap());
         for b in (1..m.bodies.len()).filter(|&b| !m.spinning[b]) {
@@ -918,21 +936,7 @@ impl Writer<'_> {
                 }
             }
         }
-        for k in &m.shaky {
-            let j = &m.joints[k.joint];
-            let (Some(t), d) = (of(j.vadr), j.vadr) else { continue };
-            writeln!(s, "    let x{d} = q[{}] - {};\n    drawn[{d}] = {} * x{d};\n    stored[{t}] += {} * x{d} * x{d};", j.qadr, f(j.rest), f(j.stiffness), f(j.stiffness)).unwrap();
-        }
-        for (i, a) in m.actuators.iter().enumerate() {
-            let j = &m.joints[a.joint];
-            if let (Drive::Position { kp }, Some(t)) = (a.drive, of(j.vadr)) {
-                if kp > 0.0 {
-                    let reach = f((a.max_force / kp).min(1e30));
-                    writeln!(s, "    let far{i} = q[{}] - inp[{i}u * par.n + env];\n    let near{i} = clamp(far{i}, -{reach}, {reach});", j.qadr).unwrap();
-                    writeln!(s, "    stored[{t}] += {0} * near{i} * (2.0 * far{i} - near{i});\n    drawn[{1}] += {0} * near{i};", f(kp), j.vadr).unwrap();
-                }
-            }
-        }
+        (0..n).for_each(|t| writeln!(s, "    stored[{t}] += of_springs[{t}];").unwrap());
         // Looks at what `hold` found in this step.
         s.push_str("}\nfn draw(at: array<f32, NW>) -> array<f32, NW> {\n    var slack: array<f32, NW>;\n");
         let springs: Vec<(usize, usize, usize)> = m.shaky.iter().filter_map(|k| {
@@ -945,19 +949,31 @@ impl Writer<'_> {
         (0..n).for_each(|t| writeln!(s, "    budget[{t}] = kinetic[{t}] + stored[{t}];").unwrap());
         // Velocities without impulses.
         s.push_str("}\nfn unhit() {\n    let now = v;\n    velocities();\n    v_free = v;\n    v = now;\n    w_free = w;\n}\n");
+        let rest = |d: usize| springs.iter().find(|x| x.1 == d).map_or("1.0".to_string(), |x| format!("(1.0 - look{})", x.0));
         s.push_str("fn limit() {\n    let first = draw(drew);\n    let fast = fast_now();\n");
+        // What moved bodies out of each other may load springs.
+        s.push_str("    if pushed {\n        let at = q;\n        let now = springs();\n");
+        springs.iter().for_each(|(j, d, _)| writeln!(s, "        q[{}] -= DT * aside[{d}];", m.joints[*j].qadr).unwrap());
+        writeln!(s, "        var gain = springs();\n        for (var t = 0u; t < {n}u; t++) {{ gain[t] = now[t] - gain[t]; }}\n        q = at;").unwrap();
+        for d in 0..m.nv {
+            if let Some(t) = of(d) {
+                writeln!(s, "        gain[{t}] -= 2.0 * DT * weight[{d}] * aside[{d}];").unwrap();
+            }
+        }
+        writeln!(s, "        for (var t = 0u; t < {n}u; t++) {{ budget[t] += max(gain[t], 0.0); }}\n    }}").unwrap();
         (0..n).for_each(|t| writeln!(s, "    wary[{t}] = wary[{t}] || (soon[{t}] && fast[{t}]);").unwrap());
         for d in 0..m.nv {
             if let Some(t) = of(d) {
                 writeln!(s, "    {{ let hit = (w[{d}] - w_free[{d}]) * (w[{d}] + w_free[{d}]); had[{t}] += hit;").unwrap();
-                writeln!(s, "    let pulls = first[{d}] - DT * (thrust[{d}] + weight[{d}]);").unwrap();
+                writeln!(s, "    let pulls = first[{d}] - DT * {} * (thrust[{d}] + weight[{d}]);", rest(d)).unwrap();
                 writeln!(s, "    budget[{t}] += hit + pulls * (v[{d}] - v_free[{d}] - v_then[{d}]) + 2.0 * DT * thrust[{d}] * v[{d}]; }}").unwrap();
             }
         }
         writeln!(s, "    var cross_of: array<f32, {n}>;\n    var moved = false;\n    measure();\n    var pull = draw(drawn);").unwrap();
         let cross = |s: &mut String| {
             (0..n).for_each(|t| writeln!(s, "    cross_of[{t}] = -DT * falls[{t}];").unwrap());
-            (0..m.nv).for_each(|d| if let Some(t) = of(d) { writeln!(s, "    cross_of[{t}] -= DT * thrust[{d}] * v[{d}];").unwrap() });
+            (0..m.nv).for_each(|d| if let Some(t) = of(d) { writeln!(s, "    cross_of[{t}] -= DT * {} * thrust[{d}] * v[{d}];", rest(d)).unwrap() });
+            springs.iter().for_each(|(j, d, t)| writeln!(s, "    cross_of[{t}] += DT * look{j} * weight[{d}] * v[{d}];").unwrap());
             springs.iter().for_each(|(_, d, t)| writeln!(s, "    cross_of[{t}] += pull[{d}] * v[{d}];").unwrap());
         };
         cross(s);

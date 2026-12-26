@@ -352,9 +352,12 @@ fn a_spring_does_not_keep_bodies_inside_each_other() {
         m.joint(b, Joint::hinge(V3::Z));
         m.geom(b, Geom::new(Shape::Sphere { r: 0.2 }, 1.0));
         m.geom(WORLD, Geom::new(Shape::Plane, 0.0));
-        let mut s = sim(m);
-        (0..100).for_each(|_| s.step());
-        assert!(s.q[0] > 0.17, "stiffness {k}: {}", s.q[0]);
+        for spin in [0.0, 2.0, 4.0] {
+            let mut s = sim(m.clone());
+            s.v[1] = spin;
+            (0..100).for_each(|_| s.step());
+            assert!(s.q[0] > 0.17, "stiffness {k}, spin {spin}: {}", s.q[0]);
+        }
     }
 }
 
@@ -374,3 +377,23 @@ fn springs_in_balance_leave_a_spin_alone() {
     assert!((s.v[1] - 4.0).abs() < 1e-3, "{}", s.v[1]);
 }
 
+
+/// The same where the spring is so stiff that it looks ahead.
+#[test]
+fn stiff_springs_in_balance_leave_a_spin_alone() {
+    for (gravity, outside) in [(-10.0, 0.0), (0.0, -10.0)] {
+        let mut m = Model::new();
+        m.dt = 0.01;
+        m.gravity = v3(0.0, 0.0, gravity);
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::slide(V3::Z).stiffness(1e5));
+        m.joint(b, Joint::hinge(V3::Z));
+        m.geom(b, Geom::new(Shape::Sphere { r: 0.02 }, 1.0));
+        let mut s = sim(m);
+        s.q[0] = -1e-4;
+        s.v.copy_from_slice(&[0.01, 4.0]);
+        s.qfrc[0] = outside;
+        (0..100).for_each(|_| s.step());
+        assert!((s.v[1] - 4.0).abs() < 1e-9, "{}", s.v[1]);
+    }
+}
