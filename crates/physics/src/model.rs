@@ -35,6 +35,8 @@ pub struct Joint {
     pub armature: f64,
     pub qadr: usize,
     pub vadr: usize,
+    /// How far into the step the spring looks: see `Tree::spring_looks`.
+    pub(crate) look: f64,
 }
 
 impl Joint {
@@ -52,6 +54,7 @@ impl Joint {
             armature: 0.0,
             qadr: 0,
             vadr: 0,
+            look: 1.0,
         }
     }
     pub fn free() -> Joint {
@@ -74,6 +77,10 @@ impl Joint {
     pub fn damping(mut self, d: f64) -> Joint {
         self.damping = d;
         self
+    }
+    /// What damping and the spring add to the inertia of a coordinate in a step.
+    pub fn drag(&self, dt: f64) -> f64 {
+        dt * (self.damping + self.look * dt * self.stiffness)
     }
     pub fn stiffness(mut self, k: f64) -> Joint {
         self.stiffness = k;
@@ -659,6 +666,9 @@ impl Model {
         for j in &self.joints {
             let ok = subtree[j.body] > 0.0 || (j.armature > 0.0 && j.kind != JointKind::Free);
             assert!(ok, "body {} moves but has no mass; give a geom mass or call set_mass", j.body);
+        }
+        for (j, look) in Tree::<f64>::spring_looks(&self).into_iter().enumerate() {
+            self.joints[j].look = look;
         }
         if let Some(d) = Tree::<f64>::idle_coordinate(&self) {
             panic!(

@@ -708,7 +708,7 @@ impl Writer<'_> {
                     writeln!(s, "    var m{d}_{i} = dot(sa[{i}], fn{d}) + dot(sl[{i}], ff{d});").unwrap();
                     k = m.dof_parent[i];
                 }
-                let damp = dt * (j.damping + dt * j.stiffness);
+                let damp = j.drag(dt);
                 writeln!(s, "    m{d}_{d} += {};", f(j.armature + damp)).unwrap();
                 if !still {
                     writeln!(s, "    var o{d} = -(dot(sa[{d}], fa{b}) + dot(sl[{d}], fl{b}));").unwrap();
@@ -1174,7 +1174,7 @@ impl Writer<'_> {
             own.iter().for_each(|d| writeln!(s, "    struck += w[{d}] * w[{d}];").unwrap());
             for j in m.joints.iter().filter(|j| !m.spinning[j.body]) {
                 // The solver counts damping as mass.
-                let drag = m.dt * (j.damping + m.dt * j.stiffness);
+                let drag = j.drag(m.dt);
                 if drag != 0.0 {
                     (j.vadr..j.vadr + j.nv()).for_each(|d| writeln!(s, "    struck -= {} * v[{d}] * v[{d}];", f(drag)).unwrap());
                 }

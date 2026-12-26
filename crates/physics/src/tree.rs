@@ -488,7 +488,7 @@ impl<T: Real> Tree<T> {
             t.compute_mass(model);
             for j in &model.joints {
                 for d in j.vadr..j.vadr + j.nv() {
-                    t.mass[model.row_at[d + 1] - 1] += model.dt * (j.damping + model.dt * j.stiffness);
+                    t.mass[model.row_at[d + 1] - 1] += j.drag(model.dt);
                 }
             }
             let whole: Vec<f64> = (0..model.nv).map(|d| t.mass[model.row_at[d + 1] - 1]).collect();
@@ -500,6 +500,45 @@ impl<T: Real> Tree<T> {
             found?;
         }
         found
+    }
+
+    /// How far into the step each spring looks, as a share of it. One that acts with its force at the end of the step is
+    /// stable however stiff it is, but damps the motion: a swing with the angular frequency f fades with f^2 dt / 2. One
+    /// that acts with its force at the start (and moves with the new velocity) damps nothing, and is unstable for
+    /// z = (f dt)^2 > 4. With the share a of the way, steps are stable while the sum of (1 - 2 a) z over the springs is at
+    /// most 4, where z = k dt^2 times the diagonal of the inverse mass matrix: a = z / (4 + z) does little to soft springs and
+    /// all to stiff ones.
+    pub(crate) fn spring_looks(model: &Model) -> Vec<f64> {
+        let mut z = vec![0.0f64; model.joints.len()];
+        if model.joints.iter().all(|j| j.stiffness == 0.0) {
+            return vec![1.0; z.len()];
+        }
+        for pose in 0..5 {
+            let mut t = Tree::<f64>::new(model);
+            for j in model.joints.iter().filter(|j| j.kind == JointKind::Free) {
+                t.q[j.qadr + 3] = 1.0;
+            }
+            for (b, body) in model.bodies.iter().enumerate() {
+                t.local[b] = body.local;
+            }
+            let turn: Vec<f64> = (0..model.nv).map(|d| pose as f64 * (0.3 + 0.17 * (d % 7) as f64)).collect();
+            Tree::advance(&mut t.q, &turn, model, 1.0);
+            t.forward(model, None);
+            t.compute_mass(model);
+            t.factor(model);
+            for (z, j) in z.iter_mut().zip(&model.joints).filter(|(_, j)| j.stiffness > 0.0) {
+                let mut x = vec![0.0; model.nv];
+                x[j.vadr] = 1.0;
+                t.solve(model, &mut x);
+                let own = j.stiffness * model.dt * model.dt * x[j.vadr];
+                // Without inertia of its own: as stiff as can be.
+                *z = z.max(if own >= 0.0 { own } else { f64::INFINITY });
+            }
+        }
+        // Other poses may have less inertia than those above.
+        let share = |z: f64| if z.is_finite() { z / (4.0 + z) } else { 1.0 };
+        let left: f64 = z.iter().map(|&z| 1.5 * z).filter(|z| z.is_finite()).map(|z| ((1.0 - 2.0 * share(z)) * z).max(0.0)).sum();
+        z.iter().map(|&z| share(1.5 * z * (left / 2.0).max(1.0))).collect()
     }
 
     /// Solve M x = f with the factored mass matrix, in place.
@@ -525,7 +564,7 @@ impl<T: Real> Tree<T> {
             *f = (self.qfrc[d] - *f) * T::of(dt);
         }
         for j in &model.joints {
-            let drag = dt * (j.damping + dt * j.stiffness);
+            let drag = j.drag(dt);
             if drag != 0.0 {
                 for d in j.vadr..j.vadr + j.nv() {
                     self.mass[model.row_at[d + 1] - 1] += T::of(drag);

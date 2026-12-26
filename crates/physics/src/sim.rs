@@ -1419,7 +1419,7 @@ impl Sim {
             self.struck.resize(model.trees, 0.0);
             for j in model.joints.iter().filter(|j| !model.spinning[j.body]) {
                 // The solver counts damping as mass.
-                let drag = model.dt * (j.damping + model.dt * j.stiffness);
+                let drag = j.drag(model.dt);
                 (j.vadr..j.vadr + j.nv()).for_each(|d| self.struck[model.dof_tree[d] as usize] -= drag * self.tree.v[d] * self.tree.v[d]);
             }
             let mut w = std::mem::take(&mut self.search_w);
