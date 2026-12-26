@@ -194,6 +194,13 @@ friction, gravity, or contacts (median, 1 at the start):
   energy after 60 s with 2 ms on the CPU. Worlds with a joint that has neither damping nor friction now follow the motion more closely: at most 4.2 times, with
   medians of 1.1-1.6, and 0.7-1.2 with four links. That costs up to a third of the speed of such pendulums. For long swings without damping use
   `World(integrator="rk4")` on the CPU: there the median stays within 4% in the same tests, at about a tenth of the speed.
+- **Springs in joints** (`stiffness`) used to act with their force at the end of the step. That is stable however stiff they are, but
+  damps the motion: a mass that swings at 25 rad/s without damping kept 0.7% of its swing after 5 s with 4 ms. Now a spring looks only
+  as far into the step as its stiffness needs, and the mass keeps 98%. Swings faster than about 0.3 / `dt` still fade: take
+  a smaller `dt` for those. 1,500 random chains with up to seven springs stayed stable.
+- **Servos** act with the force at the start of the step. If `stiffness` times `dt` squared was above about four times the inertia that the joint moves,
+  the joint shook without end. Such servos now look ahead as well, as long as the motor is strong enough, and come to rest. Softer ones act
+  as before.
 - Worlds with moving bases, and `rk4`, do without this.
 - On the graphics chip, copies that need it wait for a second program, which takes some seconds to build the first time.
   If you call `step` many times without reading results, each call waits for the chip: use `substeps` instead.
