@@ -17,5 +17,7 @@ jobs:
       - run: pip install -q pytest gymnasium numpy ./python
       - shell: bash --noprofile --norc {0}
         run: |
-          python -m pytest --collect-only -q python/tests/test_gpu.py | tr -d '\r' | grep "::" | awk 'NR % 10 == ${{ matrix.part }}' > list
-          while read -r t; do s=$(date +%s); timeout 2400 python -m pytest -q "$t" > out 2>&1 < /dev/null; echo "RESULT $(( $(date +%s) - s )) s exit $? $t $(tail -1 out | cut -c1-110)"; done < list
+          cd python
+          python -m pytest --collect-only -q tests/test_gpu.py | tr -d '\r' | grep "::" | awk 'NR % 10 == ${{ matrix.part }}' > list
+          while read -r t; do s=$(date +%s); timeout 2400 python -m pytest -q "$t" > out 2>&1 < /dev/null; e=$?; n=$(date +%s)
+            echo "RESULT $((n - s)) s exit $e $t $(tail -1 out | cut -c1-110)"; grep -q "1 passed\|1 skipped" out || tail -15 out; done < list
