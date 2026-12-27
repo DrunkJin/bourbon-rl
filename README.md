@@ -276,8 +276,8 @@ Physics and learning then run on the graphics chip.
 | Chip | Runs through |
 |---|---|
 | Apple | Metal |
-| NVIDIA | CUDA, when `pip install "bourbon-rl[cuda]"` or the CUDA toolkit is there; otherwise Vulkan or Direct3D 12 |
-| AMD, Intel | Vulkan or Direct3D 12 |
+| NVIDIA | CUDA, when `pip install "bourbon-rl[cuda]"` or the CUDA toolkit is there; otherwise Vulkan |
+| AMD, Intel | Vulkan, on Windows as well. Direct3D 12, which versions up to 0.1.7 could use, gave wrong numbers in new programs |
 
 Physics steps per second on the same M1, 1,000 steps of 16,384 copies (`benchmarks/speed.py --gpu`), the better of two runs. Earlier versions of
 this table came from runs so short that the chip had not slowed down yet, and showed up to 30 million for the arm. In
@@ -320,8 +320,8 @@ Seconds per training iteration of [hound.py](examples/hound.py) on the M1 (128 x
   run on the CPU.
 - **Tested on an Apple M1 and, through CUDA, on an NVIDIA Tesla T4.** On the T4 only the checks of the
   [Kaggle notebook](https://www.kaggle.com/code/cocoyachi/bourbon-rl-build-train-and-test-a-simulator)
-  ran, not the whole test suite. Vulkan and Direct3D 12 pass the tests on drivers that imitate a chip on the
-  processor, but have not run on a real one. There is no comparison with other GPU simulators yet.
+  ran, not the whole test suite. Vulkan passes the tests on a driver for Linux that
+  imitates a chip on the processor, but has not run on a real one, nor on Windows. There is no comparison with other GPU simulators yet.
 - The virtual chip of a Mac in a virtual machine does not build the program for heaps of many contacts, and an error says so.
   On ARM, Mesa's `llvmpipe` 25.2, which imitates a chip on the processor, can crash; newer versions do not.
 

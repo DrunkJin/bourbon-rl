@@ -1,5 +1,5 @@
 //! Runs the programs that bourbon_core writes on the graphics chip: with CUDA on NVIDIA chips, and
-//! otherwise through Metal, Vulkan, or Direct3D 12. Load this library, and pass `rl_gpu_engine()`
+//! otherwise through Metal or Vulkan. Load this library, and pass `rl_gpu_engine()`
 //! to `rl_sim_create_gpu` or `rl_learner_use_gpu` of the core.
 
 mod cuda;

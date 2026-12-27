@@ -1,6 +1,5 @@
 """The graphics chip must do what the processor does, within single precision."""
 import os
-import sys
 
 import numpy as np
 import pytest
@@ -551,11 +550,7 @@ def test_crowded_copies_get_as_much_room_as_the_chip_has():
     v = np.random.default_rng(2).normal(0, 1.5, (64, sim.nv))
     sim.write(np.ones(64, bool), np.tile(sim.q0, (64, 1)), v)
     for _ in range(300):
-        try:
-            sim.step()
-        except bb.Error as e:  # Direct3D 12 allows 4096 registers for one copy, which is less than this heap needs.
-            assert sys.platform == "win32" and "contacts at a time" in str(e) and "fewer bodies" in str(e), e
-            return
+        sim.step()
         q = sim.read("q")
     assert np.isfinite(q).all() and (q[:, 2::7] > 0).all() and (np.abs(q[:, 0::7]) < d).all()
 
@@ -578,11 +573,7 @@ def test_heaps_larger_than_the_memory_of_a_thread():
     v = np.random.default_rng(2).normal(0, .5, (32, sim.nv))
     sim.write(np.ones(32, bool), np.tile(sim.q0, (32, 1)), v)
     for _ in range(60):
-        try:
-            sim.step()
-        except bb.Error as e:
-            assert sys.platform == "win32" and "contacts at a time" in str(e), e
-            return
+        sim.step()
         q = sim.read("q")
     assert np.isfinite(q).all() and (q[:, 2::7] > .05).all() and (np.abs(q[:, 0::7]) < d).all()
 
