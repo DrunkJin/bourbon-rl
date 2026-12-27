@@ -1,6 +1,6 @@
 [package]
 name = "bourbon-gpu"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
@@ -9,7 +9,8 @@ name = "bourbon_gpu"
 crate-type = ["cdylib"]
 
 [dependencies]
-wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12"] }
+# Without dx12: with either of its compilers and on its software driver some programs gave wrong numbers or were refused.
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "metal", "vulkan"] }
 pollster = "1"
 bytemuck = "1"
 libloading = "0.8"

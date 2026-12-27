@@ -15,6 +15,9 @@ pub struct Hit {
     pub feature: u32,
 }
 
+/// Closer than this, balls and capsules touch (m).
+const TOUCH: f64 = 2e-5;
+
 /// Where two shapes were at the start of the time step, and how far any of their points can have come since.
 #[derive(Clone, Copy)]
 pub struct Before {
@@ -49,7 +52,7 @@ pub fn collide(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, margin: f64, out: &mu
             capsule_capsule(a, *ra, *ha, b, *rb, *hb, out)
         }
         (Sphere { r }, Box { half }) => point_box(a.p, *r, b, *half, 0, out),
-        (Capsule { r, half: h }, Box { half }) => capsule_box(a, *r, *h, b, *half, margin, out),
+        (Capsule { r, half: h }, Box { half }) => return capsule_box(a, *r, *h, b, *half, margin, out),
         (Box { half: ha }, Box { half: hb }) => return box_box(a, *ha, b, *hb, None, margin, out),
         (Plane, Hull(h)) => convex::plane_hull(a, h, b, margin, out),
         (Sphere { r }, Hull(h)) => convex::ball_hull(a.p, *r, h, b, 0, out),
@@ -65,12 +68,16 @@ pub fn collide(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, margin: f64, out: &mu
         (Plane | Terrain, Plane | Terrain) | (Terrain, _) | (_, Terrain) => {}
         // Remaining cases are the mirrored pairs.
         _ => {
-            collide(sb, b, sa, a, margin, out);
+            let apart = collide(sb, b, sa, a, margin, out);
             for h in &mut out[start..] {
                 h.n = -h.n;
             }
+            return apart;
         }
     }
+    // Balls and capsules without edges between them: their contacts come in any case, and tell how far they are apart.
+    let round = matches!((sa, sb), (Sphere { .. }, _) | (Capsule { .. }, Capsule { .. }));
+    let apart = if round { out[start..].iter().fold(f64::INFINITY, |least, h| least.min(h.gap)) } else { 0.0 };
     let mut i = start;
     while i < out.len() {
         if out[i].gap < margin {
@@ -79,7 +86,7 @@ pub fn collide(sa: &Shape, a: &Pose, sb: &Shape, b: &Pose, margin: f64, out: &mu
             out.swap_remove(i);
         }
     }
-    0.0
+    apart
 }
 
 fn segment(pose: &Pose, half: f64) -> (V3, V3) {
@@ -234,13 +241,13 @@ fn nearest_to_box(p: V3, q: V3, h: V3) -> Option<f64> {
     (e.dot(e) > 1e-20).then_some(t)
 }
 
-fn capsule_box(a: &Pose, r: f64, half: f64, b: &Pose, h: V3, margin: f64, out: &mut Vec<Hit>) {
+fn capsule_box(a: &Pose, r: f64, half: f64, b: &Pose, h: V3, margin: f64, out: &mut Vec<Hit>) -> f64 {
     // In the axes of the box, does even a box around the capsule stay away?
     let (center, d) = (b.inverse_apply(a.p), b.q.conj().rotate(a.q.rotate(V3::Z)) * half);
     let away = |c: f64, d: f64, h: f64| (c.abs() - d.abs() - h).max(0.0);
     let away = v3(away(center.x, d.x, h.x), away(center.y, d.y, h.y), away(center.z, d.z, h.z));
     if away.dot(away) > (r + margin) * (r + margin) {
-        return;
+        return away.norm() - r;
     }
     let (lp, lq) = (center - d, center + d);
     let Some(t) = nearest_to_box(lp, lq, h) else {
@@ -256,7 +263,7 @@ fn capsule_box(a: &Pose, r: f64, half: f64, b: &Pose, h: V3, margin: f64, out: &
             }
         }
         deep_capsule_box(lp, lq, r, 0.5 * (lo + hi), b, h, out);
-        return;
+        return 0.0;
     };
     let mut point = |t: f64, feature: u32| {
         let local = lp + (lq - lp) * t;
@@ -273,6 +280,7 @@ fn capsule_box(a: &Pose, r: f64, half: f64, b: &Pose, h: V3, margin: f64, out: &
     if gap < ends - 1e-9 && (t > 0.02 && t < 0.98 || gap < ends - 1e-4) {
         point(t, 2);
     }
+    gap
 }
 
 /// The capsule core pierces the box. Per-point normals could oppose each other here,
@@ -547,6 +555,35 @@ fn ahead(s: &Shape, pose: &Pose, n: V3) -> f64 {
         Shape::Capsule { r, half } => r + half * n.z.abs(),
         Shape::Plane | Shape::Terrain => 0.0,
     }
+}
+
+/// The part of the way after which a ball or a capsule touches another shape, and the contacts there, if they are apart
+/// at its start. Their centers come closer by `way`, and turning brings any of their points closer by `turn` at most.
+pub fn first_touch(sa: &Shape, sb: &Shape, at: impl Fn(f64) -> (Pose, Pose), way: V3, turn: f64, margin: f64, out: &mut Vec<Hit>) -> Option<f64> {
+    let from = out.len();
+    let mut t = 0.0;
+    // They stay on their sides of a plane between them until it is used up. That is exact for a flat side.
+    for _ in 0..64 {
+        out.truncate(from);
+        let (a, b) = at(t);
+        collide(sa, &a, sb, &b, f64::INFINITY, out);
+        let near = *out[from..].iter().min_by(|x, y| x.gap.total_cmp(&y.gap))?;
+        if near.gap <= TOUCH {
+            break;
+        }
+        let closing = turn - near.n.dot(way);
+        // Aim a little deeper, or the last bit takes many looks.
+        if closing <= 0.0 || near.gap + 0.5 * TOUCH > closing * (1.0 - t) {
+            out.truncate(from);
+            return None;
+        }
+        t = (t + (near.gap + 0.5 * TOUCH) / closing).min(1.0);
+    }
+    let mut i = from;
+    while i < out.len() {
+        if out[i].gap < margin { i += 1 } else { out.swap_remove(i); }
+    }
+    Some(t)
 }
 
 /// Contacts of two shapes that met on the way and left each other again before its end. `at` tells where they are

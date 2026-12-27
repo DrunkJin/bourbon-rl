@@ -1,5 +1,6 @@
 """ctypes binding of the C interface (crates/capi/include/bourbon.h)."""
 import ctypes as C
+import operator
 import os
 import sys
 from pathlib import Path
@@ -83,6 +84,7 @@ _SIGNATURES = {
     "rl_model_hull": [_P, _S, _P, _S, _S, _P, _P, _D, _D, _D, _P, _I, _P],
     "rl_model_terrain": [_P, _S, _S, _D, _D, _D, _P, _S],
     "rl_model_actuator": [_P, _S, _I, _D, _D, _P],
+    "rl_model_actuator_damping": [_P, _S, _D],
     "rl_sim_create": [_P, _S, _S, _P],
     "rl_sim_create_gpu": [_P, _S, _P, _P],
     "rl_sim_step": [_P, _P, _S, _S],
@@ -112,6 +114,7 @@ _SIGNATURES = {
     "rl_train": [_T, _P, Report, _P, _P, _S],
     "rl_recorder_create": [_P, _D, _T, _D, _P],
     "rl_recorder_create_env": [_P, _T, _P],
+    "rl_recorder_look": [_P, _D, _D, _D],
     "rl_recorder_push": [_P, _P, _S, _P, _P],
     "rl_recorder_push_env": [_P, _P, _S],
     "rl_recorder_save_html": [_P, _T],
@@ -130,7 +133,10 @@ def _check(code, _function, _arguments):
 
 
 for _name, _args in _SIGNATURES.items():
-    _f = getattr(lib, _name)
+    _f = getattr(lib, _name, None)
+    if _f is None:
+        raise ImportError(f"{lib._name} is older than this package: it has no {_name}. Build it again with "
+                          "`cargo build --release`, or unset BOURBON_LIBRARY if that names it")
     _f.argtypes, _f.restype, _f.errcheck = _args, C.c_int, _check
 lib.rl_last_error.restype = lib.rl_task_name.restype = C.c_char_p
 lib.rl_task_name.argtypes = [_S]
@@ -198,8 +204,21 @@ class Handle:
             self.pointer = None
 
 
+def whole(x, what):
+    """A whole number of at least 1, or a readable error."""
+    try:
+        n = operator.index(x)
+    except TypeError:
+        n = 0
+    if n < 1:
+        raise ValueError(f"{what} must be a whole number of at least 1, not {x!r}")
+    return n
+
+
 def array(x, dtype, shape, what):
     """Contiguous array of exactly `shape`, or a readable error."""
+    if x is None:
+        raise ValueError(f"{what} must have shape {tuple(shape)}, got None")
     a = np.ascontiguousarray(x, dtype=dtype)
     if a.shape != tuple(shape):
         raise ValueError(f"{what} must have shape {tuple(shape)}, got {a.shape}")

@@ -15,8 +15,10 @@ pub struct Recording {
     pub goals: Vec<Option<V3>>,
     /// Point of interest per frame, already smoothed.
     pub focus: Vec<V3>,
-    /// Camera distance a viewer should start with (m).
+    /// Camera distance a viewer should start with (m), and its angles (rad).
     pub distance: f64,
+    pub yaw: f64,
+    pub pitch: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -54,7 +56,10 @@ impl Recording {
             fps,
             frames: vec![],
             goals: vec![],
-            focus: vec![], distance: 2.6,
+            focus: vec![],
+            distance: 2.6,
+            yaw: -1.0,
+            pitch: 0.3,
         }
     }
 

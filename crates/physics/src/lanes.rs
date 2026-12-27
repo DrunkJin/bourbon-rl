@@ -141,7 +141,14 @@ impl Real for f64 {
     }
     #[inline(always)]
     fn clamp(self, low: f64, high: f64) -> f64 {
-        f64::clamp(self, low, high)
+        // Unlike the one of the standard library, this goes on with worlds that hold no numbers any more.
+        if self < low {
+            low
+        } else if self > high {
+            high
+        } else {
+            self
+        }
     }
     #[inline(always)]
     fn above(self, other: f64) -> u32 {

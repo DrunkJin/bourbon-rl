@@ -79,7 +79,7 @@ impl<'a> Scene<'a> {
         Scene { rec, has_plane, max_height, peaks, peaks_nx, gamma }
     }
 
-    fn items(&self, frame: usize) -> Items {
+    fn items(&self, frame: usize, eye: V3) -> Items {
         let mut items = vec![];
         let mut add = |shape: &Shape, pose: Pose, color: [f32; 3]| {
             items.push(Item {
@@ -96,7 +96,9 @@ impl<'a> Scene<'a> {
             }
         }
         if let Some(p) = self.rec.goals[frame] {
-            add(&Shape::Sphere { r: 0.03 }, Pose { p, q: Quat::IDENTITY }, [0.2, 0.9, 0.35]);
+            // Not too small to see from afar.
+            let r = (0.01 * (p - eye).norm()).max(0.03);
+            add(&Shape::Sphere { r }, Pose { p, q: Quat::IDENTITY }, [0.2, 0.9, 0.35]);
         }
         let n = items.len().max(1) as f64;
         let center = items.iter().fold(V3::ZERO, |s, i| s + i.pose.p) * (1.0 / n);
@@ -108,12 +110,12 @@ impl<'a> Scene<'a> {
     /// One frame as packed RGB rows.
     pub fn draw(&self, frame: usize, o: &VideoOptions) -> Vec<u8> {
         let (w, h) = (o.width, o.height);
-        let items = self.items(frame);
         let target = self.rec.focus[frame];
         let (sp, cp) = o.pitch.sin_cos();
         let (sy, cy) = o.yaw.sin_cos();
         let mut eye = target + v3(cp * cy, cp * sy, sp) * o.distance;
         eye.z = eye.z.max(self.ground_height(eye) + 0.1);
+        let items = self.items(frame, eye);
         let f = (target - eye).unit_or(V3::X);
         let r = f.cross(V3::Z).unit_or(V3::Y);
         let u = r.cross(f);

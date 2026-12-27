@@ -7,7 +7,7 @@
 use std::borrow::BorrowMut;
 use std::sync::Arc;
 
-use crate::collide::{collide, collide_between, collide_sunk, Path, apart_for, gap_between, Before, Hit, Sunk};
+use crate::collide::{first_touch, collide, collide_between, collide_sunk, Path, apart_for, gap_between, Before, Hit, Sunk};
 use crate::math::*;
 use crate::model::*;
 use crate::lanes::{Lanes, Real, WIDTH};
@@ -17,6 +17,10 @@ use crate::tree::{Landed, row, Tree, unit_impulse, SPIN_SPARE};
 const ERP: f64 = 0.2;
 /// Slower impacts do not bounce (m/s).
 const BOUNCE_SPEED: f64 = 0.2;
+/// Sweeps that still change a speed by more than this many tolerances, without getting closer, go in circles.
+const ROUND: f64 = 100.0;
+/// At most as many sweeps with a part of their way then.
+const PARTS: usize = 40;
 /// Penetration left uncorrected so resting contacts persist.
 const SLOP: f64 = 5e-4;
 /// Cap on the separation speed used to correct penetration (m/s).
@@ -25,6 +29,9 @@ const MAX_PUSH: f64 = 1.0;
 /// this part of the largest one, or moves nothing further than this (m).
 pub const PUSH_ERROR: f64 = 0.01;
 pub const PUSH_LEAST: f64 = SLOP / 100.0;
+/// So far may joints turn in a step for that (rad), and slides move, in units of the largest overlap to undo.
+pub const PUSH_TURN: f64 = 0.1;
+pub const PUSH_SLIDE: f64 = 4.0;
 /// Contacts are solved once a pass changes no contact speed by more than this part of what gravity
 /// adds in a step.
 const SOLVED: f64 = 1e-5;
@@ -151,6 +158,7 @@ struct Best {
     joint_held: Vec<[Held<1>; 3]>,
     shift: Vec<f64>,
     shifted: bool,
+    late: bool,
     too_deep: bool,
 }
 
@@ -166,6 +174,10 @@ pub struct Sim {
     glide_next: Vec<(V3, V3)>,
     /// Their acceleration during the current step.
     surge: Vec<(V3, V3)>,
+    /// Twice the energy of each tree after the impulses of this step, if any joint is fast then.
+    struck: Vec<f64>,
+    /// Twice the work of all impulses of this step on each tree, for `Tree::limit`. Empty if there were none.
+    work: Vec<f64>,
     /// Is any of those nonzero?
     gliding: bool,
     pub contacts: Vec<Contact>,
@@ -173,10 +185,12 @@ pub struct Sim {
     /// Entries of `Model::pairs` that are close enough to look at.
     near: Vec<u32>,
     hits: Vec<Hit>,
-    /// Contacts that bounce in this step, and their target speeds without that.
-    bounces: Vec<(usize, f64)>,
+    /// Contacts that bounce in this step, their target speeds without that, and how fast the wall seems to move: see `solve_constraints`.
+    bounces: Vec<(usize, f64, f64)>,
     /// Near pairs of `Model::pair_flies` that move fast.
     fast: Vec<u32>,
+    /// How far each of them was apart at least at the start of the step.
+    fast_apart: Vec<f64>,
     /// Those of them whose contacts `forget_missed` dropped.
     missed: Vec<u32>,
     /// Do geoms of moving bases have a `way` from the last step?
@@ -185,6 +199,8 @@ pub struct Sim {
     start: (Vec<f64>, Vec<f64>),
     /// How far each geom of a free body goes, as far as that is known now.
     goes: Vec<f64>,
+    /// The same in two parts: the way of the center of mass, and how much further turning takes any point of the geom.
+    course: Vec<(V3, f64)>,
     /// Contacts that `find_sunk` found, and the best solution so far while a step is solved again.
     found: Vec<Contact>,
     best: Best,
@@ -212,6 +228,8 @@ pub struct Sim {
     /// Velocities that moved the bodies out of each other in the last step, if any did.
     shift: Vec<f64>,
     shifted: bool,
+    /// Is that because a body bounced within the step? See `take_back`.
+    late: bool,
     /// Groups of trees, and sums over each: room for `weaken`.
     groups: Vec<u32>,
     sums: Vec<[f64; 2]>,
@@ -565,6 +583,10 @@ struct Row {
     known: Option<usize>,
 }
 
+fn is_round(s: &Shape) -> bool {
+    matches!(s, Shape::Sphere { .. } | Shape::Capsule { .. })
+}
+
 impl Sim {
     pub fn new(model: Arc<Model>) -> Sim {
         assert!(!model.body_joints.is_empty(), "call Model::finalize before simulating");
@@ -575,16 +597,20 @@ impl Sim {
             glide: vec![(V3::ZERO, V3::ZERO); nb],
             glide_next: vec![(V3::ZERO, V3::ZERO); nb],
             surge: vec![(V3::ZERO, V3::ZERO); nb],
+            struck: vec![],
+            work: vec![],
             gliding: false,
             contacts: vec![],
             near: vec![],
             hits: vec![],
             bounces: vec![],
             fast: vec![],
+            fast_apart: vec![],
             missed: vec![],
             carried: false,
             start: (vec![], vec![]),
             goes: vec![0.0; model.geoms.len()],
+            course: vec![(V3::ZERO, 0.0); model.geoms.len()],
             found: vec![],
             best: Best::default(),
             landed: vec![Default::default(); model.spins.len()],
@@ -607,6 +633,7 @@ impl Sim {
             sums: vec![],
             too_deep: false,
             shifted: false,
+            late: false,
             again: false,
             anchor: (0, V3::ZERO),
             joint_held: vec![Default::default(); model.joints.len()],
@@ -655,6 +682,7 @@ impl Sim {
         (self.gliding, self.carried) = (false, false);
         self.tree.way.fill(0.0);
         self.goes.fill(0.0);
+        self.course.fill((V3::ZERO, 0.0));
         for j in &model.joints {
             if j.kind == JointKind::Free {
                 let local = model.bodies[j.body].local;
@@ -710,6 +738,9 @@ impl Sim {
     /// Velocities of a geom of a moving base.
     fn base_twist(&self, geom: usize) -> Sv {
         let body = self.model.geoms[geom].body;
+        if self.is_link(geom) {
+            return self.tree.twists[body];
+        }
         if !self.gliding || body == WORLD {
             return Sv::default();
         }
@@ -721,6 +752,9 @@ impl Sim {
     /// Pose of a geom of the world or a moving base after the part `t` of the step.
     fn carried_pose(&self, geom: usize, t: f64) -> Pose {
         let (body, at) = (self.model.geoms[geom].body, self.tree.geom_pose[geom]);
+        if self.is_link(geom) {
+            return self.along_arc(body, at, t);
+        }
         if !self.gliding || body == WORLD {
             return at;
         }
@@ -731,8 +765,56 @@ impl Sim {
         Pose { p: from + linear * dt + turn.rotate(at.p - from), q: turn * at.q }
     }
 
-    /// Where a pose comes to that a moving base carries along from the part `from` of the step to the part `to`.
-    fn carry(&self, root: usize, pose: Pose, from: f64, to: f64) -> Pose {
+    /// Is this geom on a body with joints, but not loose?
+    fn is_link(&self, geom: usize) -> bool {
+        self.model.geom_flight[geom].is_none() && !self.model.chain(self.model.geoms[geom].body).is_empty()
+    }
+
+    /// Velocities of the bodies on joints as the solver left them. See `Tree::find_twists`.
+    fn find_twists(&mut self) {
+        let model = self.shared_model();
+        if !self.gliding {
+            return self.tree.find_twists(model, |_, _| Sv::default());
+        }
+        let (glide, pose) = (&self.glide, self.tree.pose.clone());
+        self.tree.find_twists(model, |b, _| {
+            let (linear, angular) = glide[model.root_of(b)];
+            Sv { a: angular, l: linear - angular.cross(pose[model.root_of(b)].p) }
+        });
+    }
+
+    /// The motion of a body on joints over a step, as if its velocities stayed the same: it turns about an axis and goes
+    /// along it. That is exact for a single joint, and good to second order for a chain of them. Returns a point of the
+    /// axis, and the way and the turn in a whole step.
+    fn screw(&self, body: usize, near: V3) -> (V3, V3, V3) {
+        let (Sv { a: w, l }, dt) = (self.tree.twists[body], self.model.dt);
+        let square = w.dot(w);
+        if square * dt * dt < 1e-18 {
+            return (near, self.tree.twists[body].velocity_at(near) * dt, V3::ZERO);
+        }
+        (w.cross(l) * (1.0 / square), w * (w.dot(l) / square * dt), w * dt)
+    }
+
+    /// Where a pose comes to that moves with a body on joints for the part `t` of the step.
+    fn along_arc(&self, body: usize, pose: Pose, t: f64) -> Pose {
+        let (center, way, turn) = self.screw(body, pose.p);
+        let q = Quat::from_rotvec(turn * t);
+        Pose { p: center + way * t + q.rotate(pose.p - center), q: q * pose.q }
+    }
+
+    /// Velocity of a point of a geom that is not loose: of a base as contacts feel it, or of a body on joints.
+    fn point_velocity(&self, geom: usize, p: V3) -> V3 {
+        if self.is_link(geom) { self.tree.twists[self.model.geoms[geom].body].velocity_at(p) } else { self.base_velocity(self.model.geoms[geom].body, p) }
+    }
+
+    /// Where a pose comes to that a geom carries along from the part `from` of the step to the part `to`: one of a moving
+    /// base or of a body on joints.
+    fn carry(&self, geom: usize, pose: Pose, from: f64, to: f64) -> Pose {
+        let body = self.model.geoms[geom].body;
+        if self.is_link(geom) {
+            return self.along_arc(body, pose, to - from);
+        }
+        let root = self.model.root_of(body);
         let (linear, angular) = self.glide[root];
         let (at, dt) = (self.tree.pose[root].p, self.model.dt);
         let turn = Quat::from_rotvec(angular * (dt * (to - from)));
@@ -791,9 +873,9 @@ impl Sim {
         if model.integrator == Integrator::Rk4 && steady {
             let limits = self.near_limit();
             // `detect` asks how far free bodies fly in this step.
-            let v = (!model.flying.is_empty()).then(|| self.tree.v.clone());
+            let v = model.any_fast().then(|| self.tree.v.clone());
             if v.is_some() {
-                self.tree.predict(model);
+                self.tree.predict(model, false);
             }
             self.look_around();
             self.detect();
@@ -809,7 +891,7 @@ impl Sim {
         // The mean velocity used there would lag behind a turning base.
         let turning = self.gliding && self.glide.iter().any(|g| g.1 != V3::ZERO);
         let start = (model.integrator == Integrator::Rk4 && steady && !turning).then(|| self.tree.v.clone());
-        self.tree.predict(model);
+        self.tree.predict(model, model.integrator == Integrator::SemiImplicit && !self.gliding);
         if !steady {
             self.glide.copy_from_slice(&self.glide_next);
             self.surge.fill((V3::ZERO, V3::ZERO));
@@ -822,6 +904,7 @@ impl Sim {
             self.tree.prepare(model);
             self.settle(|_| ());
         } else {
+            self.work.clear();
             self.shifted = false;
             self.again = false;
             self.touches.clear();
@@ -835,9 +918,18 @@ impl Sim {
         if self.shifted {
             self.shift_bodies();
         }
+        if !self.struck.is_empty() {
+            self.keep_struck();
+        }
         self.advance_bases(dt);
         self.time += dt;
         self.forward();
+        self.tree.restore_flight(model, u32::MAX);
+        self.seen.1.clone_from(&self.tree.v);
+        let push = (self.tree.budgeting && self.shifted).then(|| self.shift.iter().map(|x| x * dt).collect());
+        if self.tree.budgeting && self.tree.limit(model, |t| self.work.get(t).copied().unwrap_or(0.0), push) {
+            self.forward();
+        }
     }
 
     /// Find the pairs that `detect` has to look at.
@@ -846,7 +938,7 @@ impl Sim {
             self.carried = self.gliding;
             let model = self.shared_model();
             for (g, geom) in model.geoms.iter().enumerate() {
-                if model.geom_flight[g].is_none() && !matches!(geom.shape, Shape::Plane) {
+                if model.geom_flight[g].is_none() && !matches!(geom.shape, Shape::Plane) && !self.is_link(g) {
                     let way = if self.glides(g) {
                         // Along the arc, not straight to its end: a turn may take back what a glide does.
                         let root = model.root_of(geom.body);
@@ -856,7 +948,7 @@ impl Sim {
                     } else {
                         0.0
                     };
-                    (self.tree.way[g], self.goes[g]) = (way, way);
+                    (self.tree.way[g], self.goes[g], self.course[g]) = (way, way, (V3::ZERO, way));
                 }
             }
         }
@@ -888,7 +980,7 @@ impl Sim {
     /// Constraint-free acceleration at the current state. Expects fresh kinematics.
     fn acceleration(&mut self) -> Vec<f64> {
         let model = self.shared_model();
-        self.tree.compute_bias(model, false);
+        self.tree.compute_bias(model, false, true);
         self.tree.compute_mass(model);
         let mut f: Vec<f64> = self.tree.qfrc.iter().zip(&self.tree.bias).map(|(a, b)| a - b).collect();
         for j in &self.model.joints {
@@ -979,6 +1071,7 @@ impl Sim {
         std::mem::swap(&mut self.contacts, &mut self.old_contacts);
         self.contacts.clear();
         self.fast.clear();
+        self.fast_apart.clear();
         self.missed.clear();
         let mut old = 0; // Both lists follow the order of `pairs`.
         for &pair in &self.near {
@@ -997,16 +1090,22 @@ impl Sim {
                 // A plane has no edge that something could get past: look as far ahead as it falls in this step.
                 (_, Shape::Plane, _) if self.tree.way[b] > MARGIN && still => {
                     collide(&ga.shape, pa, &gb.shape, pb, self.tree.way[b], &mut self.hits);
-                    let (k, _) = model.geom_flight[b].expect("only free bodies have a way");
-                    let (at, f) = (&self.tree.q[model.joints[model.spins[k].joint].qadr..], &self.tree.flights[k]);
-                    let com = v3(at[0], at[1], at[2]) + f.arm;
-                    self.hits.retain(|h| h.gap + h.n.dot(f.speed + f.w.cross(h.p - com)) * model.dt < MARGIN);
+                    if let Some((k, _)) = model.geom_flight[b] {
+                        let (at, f) = (&self.tree.q[model.joints[model.spins[k].joint].qadr..], &self.tree.flights[k]);
+                        let com = v3(at[0], at[1], at[2]) + f.arm;
+                        self.hits.retain(|h| h.gap + h.n.dot(f.speed + f.w.cross(h.p - com)) * model.dt < MARGIN);
+                    }
                 }
                 _ => apart = collide(&ga.shape, pa, &gb.shape, pb, MARGIN, &mut self.hits),
             }
             let way = self.tree.way[a] + self.tree.way[b];
-            if way >= STILL.max(apart) && model.pair_flies[pair as usize] == Flies::Yes {
+            // Balls and capsules stay on their side of the contacts that they have within the margin.
+            // So does what is slow of two robots, or at least it did not get far.
+            let robots = model.geom_flight[a].is_none() && model.geom_flight[b].is_none();
+            let slow = if robots || is_round(&ga.shape) || is_round(&gb.shape) { MARGIN } else { STILL };
+            if way >= slow.max(apart) && model.pair_flies[pair as usize] == Flies::Yes {
                 self.fast.push(pair);
+                self.fast_apart.push(apart);
             }
             if self.hits.is_empty() {
                 continue;
@@ -1210,8 +1309,17 @@ impl Sim {
     }
 
     /// May a free body reach another one that is not near enough for a contact? Says so rather too often.
-    fn may_be_fast(&self) -> bool {
-        let model = &*self.model;
+    fn may_be_fast(&mut self) -> bool {
+        let model = self.shared_model();
+        // No part is faster than all the energy could make it. Moving bases add speed of their own.
+        let square = self.w.iter().map(|w| w * w).sum::<f64>() * model.links_agile * model.dt * model.dt;
+        if !model.links.is_empty() && (self.gliding || !(square < 0.5 * MARGIN * MARGIN)) {
+            self.find_twists();
+            // Found already unless something made it faster.
+            if model.links.iter().any(|&(g, radius)| self.tree.link_course(model, g, radius).0 > MARGIN.max(self.tree.way[g] + 1e-9)) {
+                return true;
+            }
+        }
         model.flying.iter().any(|&(_, k, radius)| {
             let spin = &model.spins[k];
             let v = &self.tree.v[model.joints[spin.joint].vadr..];
@@ -1226,6 +1334,16 @@ impl Sim {
     /// step that it may reach others than those `detect` looked at, add these pairs.
     fn find_ways(&mut self) {
         let model = self.shared_model();
+        if !model.links.is_empty() {
+            self.find_twists();
+        }
+        for &(g, radius) in &model.links {
+            let (way, course) = self.tree.link_course(model, g, radius);
+            (self.goes[g], self.course[g]) = (way, course);
+            if way > MARGIN.max(self.tree.way[g] + 1e-9) {
+                self.meet_more(g, way);
+            }
+        }
         for &(g, k, radius) in &model.flying {
             let j = &model.joints[model.spins[k].joint];
             let v = &self.tree.v[j.vadr..j.vadr + 6];
@@ -1235,6 +1353,9 @@ impl Sim {
             let spin = w.dot(w).max(start.dot(start)).sqrt();
             let way = (speed.norm() + spin * SPIN_SPARE * radius) * model.dt;
             self.goes[g] = way;
+            // Balls look the same however they turn.
+            let wide = if let Shape::Sphere { r } = model.geoms[g].shape { radius - r } else { radius };
+            self.course[g] = (speed * model.dt, spin * SPIN_SPARE * wide * model.dt);
             // Everything within the margin is among the contacts already.
             if way <= MARGIN {
                 continue;
@@ -1252,24 +1373,33 @@ impl Sim {
                     // The middle of the geom goes along an arc.
                     if down < 0.5 * (spin * model.dt).powi(2) * (pb.p - from - f.arm).norm() - SUNK {
                         self.fast.push(i);
+                        self.fast_apart.push(0.0);
                     }
                 }
                 continue;
             }
-            self.tree.way[g] = way;
-            for (i, &(a, b)) in model.pairs.iter().enumerate() {
-                if a != g && b != g || model.pair_flies[i] == Flies::No || self.fast.contains(&(i as u32)) {
-                    continue;
-                }
-                let (pa, pb) = (self.geom_at_start(a), self.geom_at_start(b));
-                let reach = self.tree.way[a] + self.tree.way[b] + model.pair_reach[i];
-                let near = match model.geoms[a].shape {
-                    Shape::Plane => pa.q.rotate(V3::Z).dot(pb.p - pa.p) < model.geoms[b].shape.bounding_radius() + way,
-                    _ => (pb.p - pa.p).norm() < reach,
-                };
-                if near {
-                    self.fast.push(i as u32);
-                }
+            self.meet_more(g, way);
+        }
+    }
+
+    /// Add the pairs of a geom that goes further than it was thought to.
+    fn meet_more(&mut self, g: usize, way: f64) {
+        let model = self.shared_model();
+        self.tree.way[g] = way;
+        for &i in &model.pairs_of[g] {
+            let (a, b) = model.pairs[i as usize];
+            if self.fast.contains(&i) {
+                continue;
+            }
+            let (pa, pb) = (self.geom_at_start(a), self.geom_at_start(b));
+            let reach = self.tree.way[a] + self.tree.way[b] + model.pair_reach[i as usize];
+            let near = match model.geoms[a].shape {
+                Shape::Plane => pa.q.rotate(V3::Z).dot(pb.p - pa.p) < model.geoms[b].shape.bounding_radius() + way,
+                _ => (pb.p - pa.p).norm() < reach,
+            };
+            if near {
+                self.fast.push(i);
+                self.fast_apart.push(0.0);
             }
         }
     }
@@ -1292,11 +1422,88 @@ impl Sim {
     ///
     /// `flights` fills `Tree::flights`, if that was not done before.
     fn settle(&mut self, flights: impl Fn(&mut Tree)) {
+        let free = self.tree.coasting.then(|| self.tree.v.clone());
+        let model = self.shared_model();
+        let energy = |s: &mut Self, sign: f64| {
+            let mut w = std::mem::take(&mut s.search_w);
+            w.clone_from(&s.tree.v);
+            s.whiten(&mut w);
+            w.iter().zip(&model.dof_tree).for_each(|(w, &t)| s.work[t as usize] += sign * w * w);
+            s.search_w = w;
+        };
+        self.work.clear();
+        if self.tree.budgeting {
+            self.work.resize(model.trees, 0.0);
+            energy(self, -1.0);
+        }
+        self.settle_all(flights);
+        if self.tree.budgeting {
+            energy(self, 1.0);
+        }
+        self.struck.clear();
+        // Impulses change the velocities of a chain in the pose at the start of the step. In the one at its end the same
+        // velocities have another energy, and fast light links up to many times as much: see `keep_struck`.
+        if model.chained && !self.gliding && model.turning.iter().any(|&d| self.tree.v[d] * self.tree.v[d] > model.hurry) {
+            self.struck.resize(model.trees, 0.0);
+            for j in model.joints.iter().filter(|j| !model.spinning[j.body]) {
+                // The solver counts damping as mass.
+                let drag = model.dt * j.damping;
+                (j.vadr..j.vadr + j.nv()).for_each(|d| self.struck[model.dof_tree[d] as usize] -= drag * self.tree.v[d] * self.tree.v[d]);
+            }
+            for (d, held) in self.tree.held.iter().enumerate().filter(|(d, _)| !model.spinning[model.dof_body[*d]]) {
+                self.struck[model.dof_tree[d] as usize] -= held * self.tree.v[d] * self.tree.v[d];
+            }
+            let mut w = std::mem::take(&mut self.search_w);
+            w.clone_from(&self.tree.v);
+            self.whiten(&mut w);
+            w.iter().zip(&model.dof_tree).for_each(|(w, &t)| self.struck[t as usize] += w * w);
+            if let Some(mut free) = free {
+                // What the motion by itself changes is no change of the energy.
+                w.clone_from(&self.tree.own);
+                self.whiten(&mut w);
+                self.whiten(&mut free);
+                for ((own, free), &t) in w.iter().zip(&free).zip(&model.dof_tree) {
+                    self.struck[t as usize] += own * (own - 2.0 * free);
+                }
+                // Where that is most of the energy it may leave less than nothing. Then no more than without impulses.
+                for t in 0..model.trees {
+                    if self.struck[t] <= 0.0 {
+                        let of = w.iter().zip(&free).zip(&model.dof_tree).filter(|(_, d)| **d as usize == t);
+                        self.struck[t] = of.map(|((own, free), _)| (free - own) * (free - own)).sum();
+                    }
+                }
+            }
+            self.search_w = w;
+        }
+    }
+
+    /// Chains that were struck keep the energy that they had then. Expects the pose at the end of the step.
+    fn keep_struck(&mut self) {
+        let model = self.shared_model();
+        self.forward();
+        self.tree.restore_flight(model, u32::MAX);
+        let mut has = vec![0.0; model.trees];
+        self.tree.energy_of_trees(model, &mut has);
+        if (0..model.trees).any(|t| self.struck[t] > 0.0 && has[t] > self.struck[t]) {
+            let (part, own) = self.tree.part_about_center(model, &has);
+            for (d, part) in part.iter().enumerate() {
+                let t = model.dof_tree[d] as usize;
+                if self.struck[t] > 0.0 && has[t] > self.struck[t] {
+                    // A chain that only flies has nothing to give, but may seem to by the last bit.
+                    let keep = ((self.struck[t] - (has[t] - own[t])).max(0.0) / own[t].max(1e-300)).min(1.0).sqrt();
+                    self.tree.v[d] -= (1.0 - keep) * part;
+                }
+            }
+        }
+        self.struck.clear();
+    }
+
+    fn settle_all(&mut self, flights: impl Fn(&mut Tree)) {
         self.shifted = false;
         self.again = false;
         self.cut.clear();
         let model = self.shared_model();
-        if model.flying.is_empty() {
+        if !model.any_fast() {
             return self.solve_constraints();
         }
         self.start.0.clone_from(&self.tree.v);
@@ -1340,7 +1547,7 @@ impl Sim {
                 self.best.contacts.clone_from(&self.contacts);
                 self.best.joint_held.clone_from(&self.joint_held);
                 self.best.shift.clone_from(&self.shift);
-                self.best.shifted = self.shifted;
+                (self.best.shifted, self.best.late) = (self.shifted, self.late);
             }
             self.again = true;
             self.add_found();
@@ -1366,7 +1573,7 @@ impl Sim {
         }
         let mut hits = std::mem::take(&mut self.hits);
         let mut parts = vec![1.0f64; model.spins.len()];
-        // The moving bases that carry along what stopped at them.
+        // The geoms of moving bases and of bodies on joints that carry along what stopped at them.
         let mut rides = vec![None; model.spins.len()];
         // What stops may be in the way of others, and those of others again.
         for _ in 0..model.spins.len().clamp(4, 256) {
@@ -1383,7 +1590,7 @@ impl Sim {
                 let ride = flies.map(|k| k.and_then(|k| rides[k]));
                 let pose = |sim: &Sim, i: usize, t: f64| {
                     let stopped = sim.flown_pose([a, b][i], t.min(part[i]));
-                    ride[i].map_or(stopped, |root| if t > part[i] { sim.carry(root, stopped, part[i], t) } else { stopped })
+                    ride[i].map_or(stopped, |on| if t > part[i] { sim.carry(on, stopped, part[i], t) } else { stopped })
                 };
                 let mut deep = |t: f64| {
                     let (pa, pb) = (pose(self, 0, t), pose(self, 1, t));
@@ -1408,7 +1615,7 @@ impl Sim {
                     if deep(t) > before + SUNK { hi = t } else { lo = t }
                 }
                 let lo = lo.max(GO_ON);
-                let base = [a, b].into_iter().find(|&g| self.glides(g)).map(|g| model.root_of(model.geoms[g].body));
+                let base = [a, b].into_iter().find(|&g| self.glides(g) || self.is_link(g));
                 let base = base.or_else(|| (0..2).find(|&i| part[i] <= lo).and_then(|i| ride[i]));
                 for k in flies.into_iter().flatten() {
                     if parts[k] > lo {
@@ -1423,9 +1630,9 @@ impl Sim {
         self.hits = hits;
         for (k, &t) in parts.iter().enumerate().filter(|(_, t)| **t < 1.0) {
             let (mut q, v) = self.tree.stopped(model, k, t);
-            if let Some(root) = rides[k] {
+            if let Some(on) = rides[k] {
                 let pose = Pose { p: v3(q[0], q[1], q[2]), q: Quat { w: q[3], v: v3(q[4], q[5], q[6]) } };
-                let Pose { p, q: turn } = self.carry(root, pose, t, 1.0);
+                let Pose { p, q: turn } = self.carry(on, pose, t, 1.0);
                 q = [p.x, p.y, p.z, turn.w, turn.v.x, turn.v.y, turn.v.z];
             }
             self.cut.push((k, (q, v)));
@@ -1447,8 +1654,55 @@ impl Sim {
         std::mem::swap(&mut self.contacts, &mut best.contacts);
         std::mem::swap(&mut self.joint_held, &mut best.joint_held);
         std::mem::swap(&mut self.shift, &mut best.shift);
-        self.shifted = best.shifted;
+        (self.shifted, self.late) = (best.shifted, best.late);
         self.too_deep = best.too_deep;
+    }
+
+    /// How far a loose body sinks into the height map until the end of the step. That is never past it: the ground has no
+    /// other side.
+    fn find_sunk_ground(&mut self, pair: usize, hits: &mut Vec<Hit>) -> f64 {
+        let model = self.shared_model();
+        let (a, b) = model.pairs[pair];
+        let (g, side) = if matches!(model.geoms[a].shape, Shape::Terrain) { (b, 1.0) } else { (a, -1.0) };
+        let (Some(ground), Some((k, local))) = (&model.terrain, model.geom_flight[g]) else { return 0.0 };
+        let mut deep = |pose: &Pose| {
+            hits.clear();
+            ground.collide(&model.geoms[g].shape, pose, MARGIN, hits);
+            hits.iter().fold(0.0f64, |deep, h| deep.max(-h.gap))
+        };
+        if self.landed[k].0 != self.look {
+            self.landed[k] = (self.look, self.tree.landed(model, k));
+        }
+        let end = self.landed[k].1;
+        let there = end.pose * local;
+        // What is in the ground already may stay so.
+        if deep(&there) <= SUNK {
+            return 0.0;
+        }
+        let before = deep(&self.geom_at_start(g));
+        let sunk = deep(&there) - before;
+        if sunk <= SUNK {
+            return 0.0;
+        }
+        for h in hits {
+            // As in `find_sunk_hits`: seen from where the body is now.
+            let p = h.p - end.way;
+            self.found.push(Contact {
+                geom_a: a,
+                geom_b: b,
+                p,
+                n: h.n * side,
+                gap: h.gap - h.n.dot(end.v.velocity_at(p)) * model.dt,
+                friction: model.pair_friction[pair],
+                bounce: model.geoms[a].bounce.max(model.geoms[b].bounce),
+                impulse: [0.0; 3],
+                approach: 0.0,
+                held: Held::default(),
+                lasting: false,
+                feature: h.feature,
+            });
+        }
+        sunk
     }
 
     /// Put the contacts that `find_sunk` found among the others.
@@ -1486,7 +1740,7 @@ impl Sim {
             let at = self.contacts.partition_point(|c| (c.geom_a, c.geom_b) < (a, b));
             let n = self.contacts[at..].iter().take_while(|c| (c.geom_a, c.geom_b) == (a, b)).count();
             // Planes have no side. What touches already or does not come near needs no look.
-            if n == 0 || matches!(model.geoms[a].shape, Shape::Plane) || self.contacts[at..at + n].iter().any(|c| c.gap <= SUNK) {
+            if n == 0 || [a, b].iter().any(|g| matches!(model.geoms[*g].shape, Shape::Plane | Shape::Terrain)) || self.contacts[at..at + n].iter().any(|c| c.gap <= SUNK) {
                 continue;
             }
             let v = [a, b].map(|g| model.geom_flight[g].map_or_else(|| self.base_twist(g), |(k, _)| {
@@ -1500,7 +1754,8 @@ impl Sim {
                 continue;
             }
             self.found.clear();
-            if self.find_sunk_pair(i) <= SUNK && !self.just_meet(at..at + n, v) {
+            let round = is_round(&model.geoms[a].shape) || is_round(&model.geoms[b].shape);
+            if self.find_sunk_pair(i) <= SUNK && (round || !self.just_meet(at..at + n, v)) {
                 self.contacts.drain(at..at + n);
                 self.missed.push(self.fast[i]);
             }
@@ -1583,6 +1838,10 @@ impl Sim {
             return Path { from, start, center: flight.from + flight.way * from, way: flight.way, turn };
         }
         let (body, start) = (self.model.geoms[geom].body, self.carried_pose(geom, from));
+        if self.is_link(geom) {
+            let (center, way, turn) = self.screw(body, self.tree.geom_pose[geom].p);
+            return Path { from, start, center: center + way * from, way, turn };
+        }
         if !self.gliding || body == WORLD {
             return Path { from, start, center: start.p, way: V3::ZERO, turn: V3::ZERO };
         }
@@ -1633,8 +1892,19 @@ impl Sim {
         let mut sunk = 0.0f64;
         let pair = self.fast[i] as usize;
         let (a, b) = model.pairs[pair];
+        let round = is_round(&model.geoms[a].shape) || is_round(&model.geoms[b].shape);
         // What stopped may have done so where it still touches something that it would have left behind.
-        if self.goes[a] + self.goes[b] < STILL && !self.missed.contains(&self.fast[i]) {
+        let robots = model.geom_flight[a].is_none() && model.geom_flight[b].is_none();
+        if self.goes[a] + self.goes[b] < if robots || round { MARGIN } else { STILL } && !self.missed.contains(&self.fast[i]) {
+            return 0.0;
+        }
+        if [a, b].iter().any(|g| matches!(model.geoms[*g].shape, Shape::Terrain)) {
+            return self.find_sunk_ground(pair, hits);
+        }
+        // Balls and capsules stay on their side of the contacts that they have within the margin.
+        let closer = self.course[b].0 - self.course[a].0;
+        let least = MARGIN.max(self.fast_apart[i]) - self.course[a].1 - self.course[b].1;
+        if round && least > 0.0 && closer.dot(closer) < least * least && !self.missed.contains(&self.fast[i]) {
             return 0.0;
         }
         let (ga, gb) = (&model.geoms[a], &model.geoms[b]);
@@ -1647,17 +1917,26 @@ impl Sim {
                 }
                 Landed { pose: to.1.pose * local, ..to.1 }
             }
-            None => Landed { pose: self.carried_pose(g, 1.0), v: self.base_twist(g), ..Landed::default() },
+            None => {
+                let pose = self.carried_pose(g, 1.0);
+                let (from, way) = if self.is_link(g) { (self.tree.geom_pose[g].p, pose.p - self.tree.geom_pose[g].p) } else { (V3::ZERO, V3::ZERO) };
+                Landed { pose, v: self.base_twist(g), from, way }
+            }
         });
         let between = |i: usize, t: f64| self.flown_pose([a, b][i], t);
         // How much further a corner may be in the middle of its turn than on the straight line.
-        let bulge = |i: usize| 0.125 * (end[i].v.a * model.dt).norm().powi(2) * model.geoms[[a, b][i]].shape.bounding_radius();
+        let bulge = |i: usize| {
+            let (turn, radius) = ((end[i].v.a * model.dt).norm(), model.geoms[[a, b][i]].shape.bounding_radius());
+            // Bodies on joints go along an arc themselves.
+            let arc = if model.geom_flight[[a, b][i]].is_none() { end[i].way.norm() } else { 0.0 };
+            0.125 * turn * (turn * radius + arc)
+        };
         let way = self.tree.way[a] + self.tree.way[b];
         let radii = ga.shape.bounding_radius() + gb.shape.bounding_radius();
         let far = (end[1].pose.p - end[0].pose.p).norm() > radii;
         let before = Before { a: start[0], b: start[1], way };
         hits.clear();
-        let found = if far { Sunk::No } else { collide_sunk(&ga.shape, &end[0].pose, &gb.shape, &end[1].pose, before, SUNK, MARGIN, hits) };
+        let found = if far || round { Sunk::No } else { collide_sunk(&ga.shape, &end[0].pose, &gb.shape, &end[1].pose, before, SUNK, MARGIN, hits) };
         // The part of the way after which the contacts are what was found.
         let part = match found {
             // What turns far may reach further in between than at both ends.
@@ -1669,6 +1948,92 @@ impl Sim {
             Sunk::Through => {
                 sunk = sunk.max(way);
                 0.0
+            }
+            // The gap between a ball or a capsule and another shape is known everywhere on the way.
+            _ if round => {
+                let turn = self.course[a].1 + self.course[b].1;
+                let thin = ga.shape.inner_radius().min(gb.shape.inner_radius());
+                let poses = |t: f64| match t {
+                    0.0 => (start[0], start[1]),
+                    1.0 => (end[0].pose, end[1].pose),
+                    _ => (between(0, t), between(1, t)),
+                };
+                let least = |t: f64, hits: &mut Vec<Hit>| {
+                    hits.clear();
+                    let (a, b) = poses(t);
+                    collide(&ga.shape, &a, &gb.shape, &b, MARGIN, hits);
+                    hits.iter().fold(0.0f64, |least, h| least.min(h.gap))
+                };
+                // Nearly all go so little that the end tells everything.
+                if 2.0 * (closer.norm() + turn) <= thin {
+                    let last = least(1.0, hits);
+                    // Unless they were closer to each other on the way, and part again.
+                    let parting = !hits.is_empty() && hits.iter().all(|h| h.n.dot(closer) > 0.0);
+                    if (last >= -SUNK || last >= least(0.0, hits) - SUNK)
+                        && !(parting && self.fast_apart[i] > SUNK && least(1.0 - 1e-3, hits) < last)
+                    {
+                        return 0.0;
+                    }
+                }
+                hits.clear();
+                let Some(t) = first_touch(&ga.shape, &gb.shape, poses, closer, turn, MARGIN, hits) else { return 0.0 };
+                let rest = 1.0 - t;
+                // How much deeper than there do they get into each other, in steps that no thin part can hide in?
+                let old = least(t, hits);
+                let parts = (2.0 * rest * (closer.norm() + turn) / thin).ceil().clamp(1.0, 256.0);
+                let at = |i: usize| if i as f64 == parts { 1.0 } else { t + rest * i as f64 / parts };
+                let most = (1..=parts as usize).map(|i| least(at(i), hits)).fold(old, f64::min);
+                let mut deep = old - most;
+                let mut until = None;
+                if deep <= SUNK {
+                    // They may graze each other between two looks. On a straight way the gap of convex shapes has one valley.
+                    // A ball of radius r that another surface cuts along x reaches x^2 / 8r into it at most.
+                    let (mut lo, mut hi) = (t, at(1));
+                    let along = (hi - lo) * (closer.norm() + turn);
+                    if along * along < 8.0 * thin * SUNK || least(t + 0.01 * (hi - t), hits) >= old {
+                        return 0.0;
+                    }
+                    for _ in 0..10 {
+                        let (x, y) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+                        if least(x, hits) <= least(y, hits) { hi = y } else { lo = x }
+                    }
+                    until = Some(0.5 * (lo + hi));
+                    deep = old - least(0.5 * (lo + hi), hits);
+                    if deep <= SUNK {
+                        return 0.0;
+                    }
+                }
+                sunk = sunk.max(deep);
+                // The contact at the end is good if they were apart across its plane at the start. Else they have passed
+                // each other already, and it would let them go on.
+                let stops = until.is_none() && deep < CUT * thin && least(1.0, hits) == most && {
+                    let v = |i: usize, p: V3| match model.geom_flight[[a, b][i]] {
+                        Some(_) => end[i].v.velocity_at(p),
+                        None => self.point_velocity([a, b][i], p),
+                    };
+                    hits.iter().filter(|h| h.gap < -SUNK).all(|h| h.gap - h.n.dot(v(1, h.p) - v(0, h.p)) * model.dt > -SUNK)
+                };
+                if stops {
+                    1.0
+                } else {
+                    // The side that they meet is clear only soon after they do. Where a capsule turns, a little later tells
+                    // more about where that leads.
+                    let turns = matches!(ga.shape, Shape::Capsule { .. }) || matches!(gb.shape, Shape::Capsule { .. });
+                    let enough = old - if turns { SUNK.max((CUT * thin).min(0.5 * deep)) } else { SUNK };
+                    let (mut lo, mut hi) = match until {
+                        Some(end) => (t, end),
+                        None => {
+                            let i = (1..=parts as usize).find(|&i| least(at(i), hits) < enough).unwrap_or(1);
+                            (at(i - 1), at(i))
+                        }
+                    };
+                    for _ in 0..8 {
+                        let middle = 0.5 * (lo + hi);
+                        if least(middle, hits) < enough { hi = middle } else { lo = middle }
+                    }
+                    least(hi, hits);
+                    hi
+                }
             }
             // Did they pass through each other and come out again?
             Sunk::Never | Sunk::No => {
@@ -1682,8 +2047,9 @@ impl Sim {
                 t
             }
         };
-        let back = match (model.geom_flight[a], model.geom_flight[b]) {
-            (Some(_), Some(_)) => (end[0].way + end[1].way) * 0.5,
+        let moves = [a, b].map(|g| model.geom_flight[g].is_some() || self.is_link(g));
+        let back = match moves {
+            [true, true] => (end[0].way + end[1].way) * 0.5,
             _ => end[0].way + end[1].way,
         };
         for h in hits {
@@ -1692,7 +2058,7 @@ impl Sim {
             let p = h.p - back * part;
             let v = |i: usize| match model.geom_flight[[a, b][i]] {
                 Some(_) => end[i].v.velocity_at(p),
-                None => self.base_velocity(model.geoms[[a, b][i]].body, p),
+                None => self.point_velocity([a, b][i], p),
             };
             let gap = h.gap - h.n.dot(v(1) - v(0)) * (model.dt * part);
             self.found.push(Contact {
@@ -1800,11 +2166,27 @@ impl Sim {
             self.contacts[i].approach = -speed;
             // Hits this step, and fast enough to leave again: resting contacts stay quiet.
             if c.bounce > 0.0 && c.gap + speed * dt < 0.0 && speed < -BOUNCE_SPEED {
-                self.bounces.push((i, t.target[0]));
-                t.target[0] = t.target[0].max(-c.bounce * speed - drift);
+                if self.bounces.is_empty() {
+                    let mut gain = std::mem::take(&mut self.search_w);
+                    gain.clone_from(&self.tree.bias);
+                    self.whiten(&mut gain);
+                    self.search_w = gain;
+                }
+                // Velocities are those in the middle of a step. A body that touches after the part t of it has gained only
+                // what forces give until then, and gets the rest after the bounce: as if the wall moved at this speed.
+                // But the own motion of what whirls is no force that gives energy.
+                let trees = [a, b].map(|b| model.body_last_dof[b].map(|d| model.dof_tree[d]));
+                let whirls = model.chained && self.whirls(&trees);
+                let t = &mut self.touches[i];
+                let lead = (0.5 - (c.gap / (-speed * dt)).max(0.0)) * t.velocity(&self.packed, &self.packed_dof, &self.search_w)[0];
+                self.bounces.push((i, t.target[0], if whirls { 0.0 } else { lead }));
+                t.target[0] = t.target[0].max(-c.bounce * speed + (1.0 + c.bounce) * lead - drift);
             }
         }
 
+        if !self.bounces.is_empty() {
+            self.leave_the_rest();
+        }
         let mut first = self.solve_from_last();
         if !self.bounces.is_empty() {
             first = first.max(self.tame_bounces());
@@ -1831,6 +2213,125 @@ impl Sim {
         self.shifted = false;
         if pushed {
             self.part();
+        }
+        self.late = false;
+        if !self.shifted && !self.bounces.is_empty() {
+            self.take_back();
+        }
+    }
+
+    /// The pairs of geoms with contacts that bounce: the range of their contacts, the part of the step after which the first
+    /// one touches, and the trees that move. Not those on moving bases, which go on while something bounces off.
+    fn bouncing_pairs(&self) -> Vec<(std::ops::Range<usize>, f64, [Option<u32>; 2])> {
+        let (model, dt) = (&self.model, self.model.dt);
+        let pair = |c: &Contact| (c.geom_a, c.geom_b);
+        let mut out: Vec<(std::ops::Range<usize>, f64, [Option<u32>; 2])> = vec![];
+        for &(i, ..) in &self.bounces {
+            let c = &self.contacts[i];
+            let t = (c.gap / (c.approach * dt)).max(0.0);
+            if let Some(last) = out.last_mut().filter(|x| x.0.contains(&i)) {
+                last.1 = last.1.min(t);
+                continue;
+            }
+            let bodies = [c.geom_a, c.geom_b].map(|g| model.geoms[g].body);
+            let trees = bodies.map(|b| model.body_last_dof[b].map(|d| model.dof_tree[d]));
+            let loose = |b: usize| model.body_last_dof[b].is_none() || model.spinning[b];
+            if bodies.iter().all(|&b| loose(b)) || !self.gliding && trees[0] != trees[1] {
+                let first = self.contacts.partition_point(|x| pair(x) < pair(c));
+                out.push((first..first + self.contacts[first..].iter().take_while(|x| pair(x) == pair(c)).count(), t, trees));
+            }
+        }
+        out
+    }
+
+    /// Does contact `i`, not one of these, touch one of these trees?
+    fn meets(&self, i: usize, own: &std::ops::Range<usize>, trees: &[Option<u32>; 2]) -> bool {
+        let (c, model) = (&self.contacts[i], &self.model);
+        let tree = |g: usize| model.body_last_dof[model.geoms[g].body].map(|d| model.dof_tree[d]);
+        !own.contains(&i) && [c.geom_a, c.geom_b].iter().any(|&g| tree(g).is_some_and(|t| trees.contains(&Some(t))))
+    }
+
+    /// Does a joint of these trees turn so far in this step that ways do not add up any more? Loose bodies may.
+    fn whirls(&self, trees: &[Option<u32>; 2]) -> bool {
+        let model = &self.model;
+        model.turning.iter().any(|&d| self.tree.v[d] * self.tree.v[d] > model.hurry && trees.contains(&Some(model.dof_tree[d])))
+    }
+
+    /// Does a limit or dry friction hold a joint of these trees?
+    fn holds(&self, trees: &[Option<u32>; 2]) -> bool {
+        self.limits.iter().any(|r| r.lambda != 0.0 && trees.contains(&Some(self.model.dof_tree[self.column_dof[r.at] as usize])))
+    }
+
+    /// A corner that bounces turns the body, and others come down. They have only the rest of the step for that, from where
+    /// they are when the first one touches: see `take_back`.
+    fn leave_the_rest(&mut self) {
+        let dt = self.model.dt;
+        let rest_gap = REST_GAP * SOLVED * (self.model.gravity.norm() * dt).max(1e-3) * dt;
+        let closing = |gap: f64| (gap - rest_gap).max(0.0);
+        for (own, t, trees) in self.bouncing_pairs() {
+            if own.len() == 1 || (0..self.contacts.len()).any(|i| self.meets(i, &own, &trees)) {
+                continue;
+            }
+            for i in own {
+                let c = &self.contacts[i];
+                let gap = c.gap - t * dt * c.approach;
+                if gap > 0.0 && !self.bounces.iter().any(|b| b.0 == i) {
+                    let x = &mut self.touches[i].target[0];
+                    // The start of the target is the drift of moving bases.
+                    *x = x.min(*x + closing(c.gap) / dt - closing(gap) / ((1.0 - t).max(1e-3) * dt));
+                }
+            }
+        }
+    }
+
+    /// What bounces does so when it touches, within the step, and not from the start of it: it would rise too high by that.
+    /// Take back the way that its impulses add before. Only for a body or a robot that touches one other thing: impulses of
+    /// several that cancel out would no longer do so if they acted at different times.
+    fn take_back(&mut self) {
+        let model = self.shared_model();
+        let dt = model.dt;
+        self.shift.clear();
+        self.shift.resize(model.nv, 0.0);
+        for (own, mut t, trees) in self.bouncing_pairs() {
+            if t == 0.0 || self.holds(&trees) || self.whirls(&trees) || (0..self.contacts.len()).any(|i| self.contacts[i].impulse[0] != 0.0 && self.meets(i, &own, &trees)) {
+                continue;
+            }
+            let mut back = std::mem::take(&mut self.search_w);
+            back.clear();
+            back.resize(model.nv, 0.0);
+            for t in &self.touches[own.clone()] {
+                t.push(t.lambda, &self.packed, &self.packed_dof, &mut back);
+            }
+            // No other corner may sink in by that.
+            for k in own {
+                let speed = |w: &[f64]| self.touches[k].velocity(&self.packed, &self.packed_dof, w)[0];
+                let c = &self.contacts[k];
+                let drift = if self.gliding {
+                    let [a, b] = [c.geom_a, c.geom_b].map(|g| self.base_velocity(model.geoms[g].body, c.p));
+                    c.n.dot(b - a)
+                } else {
+                    0.0
+                };
+                let (room, takes) = (c.gap + dt * (speed(&self.w) + drift), dt * speed(&back));
+                if takes > 0.0 && takes * t > room.max(0.0) {
+                    t = room.max(0.0) / takes;
+                }
+            }
+            self.shift.iter_mut().zip(&back).for_each(|(x, b)| *x -= t * b);
+            self.search_w = back;
+            self.late = true;
+        }
+        self.shifted = self.late;
+        if self.late {
+            self.unwhiten_shift();
+        }
+    }
+
+    /// From what the solver keeps to velocities of the coordinates.
+    fn unwhiten_shift(&mut self) {
+        for i in 0..self.shift.len() {
+            let x = self.shift[i] * self.tree.inv_root[i];
+            self.shift[i] = row(&self.tree.mass, &self.model, i).fold(x, |x, (l, j)| madd(-l, self.shift[j], x));
         }
     }
 
@@ -1906,13 +2407,19 @@ impl Sim {
                     sum[of(sim.packed_dof[t.at] as usize)] += 2.0 * (c.n * l[0] + t1 * l[1] + t2 * l[2]).dot(a - b);
                 }
             }
+            for &(i, _, lead) in &sim.bounces {
+                let t = &sim.touches[i];
+                if t.len > 0 {
+                    sum[of(sim.packed_dof[t.at] as usize)] += 2.0 * t.lambda[0] * lead;
+                }
+            }
             sum
         };
         let given = work(self);
         let more = |g: usize| full[g] - free[g] - given[g] > 1e-6 * (free[g] + given[g].abs());
         let mut bad: Vec<bool> = (0..model.trees).map(|g| more(g) || full[g].is_nan()).collect();
         let mut unsolved = vec![false; model.trees];
-        for &(i, plain) in &self.bounces {
+        for &(i, plain, _) in &self.bounces {
             let t = &self.touches[i];
             let speed = t.velocity(&self.packed, &self.packed_dof, &self.w)[0];
             if t.len > 0 && !(speed >= plain - 0.01 * t.target[0].abs()) {
@@ -1932,11 +2439,11 @@ impl Sim {
             }
         }
         let bounced = |i: usize| of(self.packed_dof[self.touches[i].at] as usize);
-        if !self.bounces.iter().any(|&(i, _)| self.touches[i].len > 0 && bad[bounced(i)]) {
+        if !self.bounces.iter().any(|&(i, ..)| self.touches[i].len > 0 && bad[bounced(i)]) {
             return 0.0;
         }
         let bouncing = (self.w.clone(), self.touches.iter().map(|t| t.lambda).collect::<Vec<_>>(), self.limits.iter().map(|r| r.lambda).collect::<Vec<_>>());
-        for &(i, target) in &self.bounces {
+        for &(i, target, _) in &self.bounces {
             self.touches[i].target[0] = target;
         }
         for (c, t) in self.contacts.iter().zip(&mut self.touches) {
@@ -2176,8 +2683,32 @@ impl Sim {
                 *old = *v;
             }
         }
-        for i in 0..n {
-            u[i] = row(&self.tree.mass, model, i).fold(u[i] * self.tree.inv_root[i], |x, (l, j)| madd(-l, u[j], x));
+        self.unwhiten_shift();
+        self.bound_shift(largest);
+    }
+
+    /// A contact with hardly any lever on a joint opens only by turns that its slope at the start of the step says
+    /// nothing about. Trees move apart by no more than what holds for their joints: the rest is left to the next steps.
+    fn bound_shift(&mut self, largest: f64) {
+        let model = &self.model;
+        self.sums.clear();
+        self.sums.resize(model.trees, [0.0; 2]);
+        for j in model.joints.iter().filter(|j| !model.spinning[j.body]) {
+            let most = &mut self.sums[model.dof_tree[j.vadr] as usize][0];
+            match j.kind {
+                JointKind::Hinge => *most = most.max(self.shift[j.vadr].abs() * model.dt / PUSH_TURN),
+                JointKind::Slide => *most = most.max(self.shift[j.vadr].abs() / (PUSH_SLIDE * largest)),
+                JointKind::Free => {
+                    let turn = v3(self.shift[j.vadr + 3], self.shift[j.vadr + 4], self.shift[j.vadr + 5]);
+                    *most = most.max(turn.norm() * model.dt / PUSH_TURN);
+                }
+            }
+        }
+        for (u, &tree) in self.shift.iter_mut().zip(&model.dof_tree) {
+            let most = self.sums[tree as usize][0];
+            if most > 1.0 {
+                *u /= most;
+            }
         }
     }
 
@@ -2196,10 +2727,23 @@ impl Sim {
                 continue;
             }
             let turn = Quat::from_rotvec(turn * dt);
-            let out = w.cross(Quat { w: q[0], v: at(q, 1) }.rotate(*com));
-            let v = at(&self.tree.v, a) + out - turn.rotate(out);
+            let arm = Quat { w: q[0], v: at(q, 1) }.rotate(*com);
+            let out = w.cross(arm);
+            let mut spin = turn.rotate(w);
+            if self.late {
+                // After a hit it is the direction of the angular momentum that stays, and the energy.
+                let now = Quat { w: q[0], v: at(q, 1) };
+                let (axes, moments) = model.bodies[j.body].inertia.principal();
+                let (now, then) = (now * axes, turn * now * axes);
+                let x = now.conj().rotate(w);
+                let momentum = now.rotate(v3(x.x * moments.x, x.y * moments.y, x.z * moments.z));
+                let x = then.conj().rotate(momentum);
+                let next = then.rotate(v3(x.x / moments.x, x.y / moments.y, x.z / moments.z));
+                spin = next * (momentum.dot(w) / momentum.dot(next)).sqrt();
+            }
+            let v = at(&self.tree.v, a) + out - spin.cross(turn.rotate(arm));
             self.tree.v[a..a + 3].copy_from_slice(&v.array());
-            self.tree.v[a + 3..a + 6].copy_from_slice(&turn.rotate(w).array());
+            self.tree.v[a + 3..a + 6].copy_from_slice(&spin.array());
         }
         let shift = std::mem::take(&mut self.shift);
         self.advance(&shift, dt);
@@ -2243,7 +2787,7 @@ impl Sim {
         self.search_w.clear();
         self.search_w.resize(self.w.len(), 0.0);
         self.start_w.clone_from(&self.w);
-        let mut first = 0.0;
+        let (mut first, mut most) = (0.0, 0.0);
         // Bodies that hit each other in a heap need not come out as exact as bodies at rest: a hundredth of
         // the first change will do, and at most 40 um/s for 4 ms steps on earth. The time is better spent on
         // the few time steps that are far from solved.
@@ -2277,6 +2821,7 @@ impl Sim {
             };
             if k == 0 {
                 first = change / tolerance;
+                most = energy;
                 if !by_influence && !faces {
                     goal = (0.01 * change).clamp(tolerance, SMALL * tolerance);
                 }
@@ -2304,6 +2849,9 @@ impl Sim {
             // The last operation must be a sweep, which leaves every impulse in its cone.
             let enough = change <= if k < past.len() { tolerance } else { goal };
             if enough || k + 1 == sweeps || stuck == 3 || idle {
+                if !enough && !idle && change > ROUND * tolerance && energy > 1e-4 * most {
+                    self.go_slowly(by_influence, tolerance);
+                }
                 if last_newton.is_finite() && due != usize::MAX && change <= tolerance {
                     self.newton.failed = 0;
                 }
@@ -2385,6 +2933,40 @@ impl Sim {
             }
         }
         first
+    }
+
+    /// Sweeps go in circles where the friction of one contact presses on another and back, as for a ball that spins in a
+    /// corner with more friction than 1: each one is solved exactly and spoils the other. Then go only a part
+    /// of the way that a sweep leads, which stays in the cones as well: half, and less where that does not help.
+    fn go_slowly(&mut self, by_influence: bool, tolerance: f64) {
+        let (mut part, mut last) = (0.5, f64::INFINITY);
+        let before: Vec<[f64; 4]> = self.touches.iter().map(|t| t.step).collect();
+        for k in 0..PARTS {
+            self.jump.save(&self.touches, &self.limits, &self.w);
+            let (energy, change) = if by_influence { self.sweep_influence() } else { self.sweep() };
+            if k == 0 {
+                // Others get there by themselves, only late: a sweep in a circle takes back what the last one did.
+                let along = |t: &Touch, a: &[f64; 4]| (0..4).map(|k| t.diag[k] * t.step[k] * a[k]).sum::<f64>();
+                let turn: f64 = self.touches.iter().zip(&before).map(|(t, old)| along(t, old)).sum();
+                if turn > -0.5 * energy {
+                    return;
+                }
+            }
+            let (touches, limits, w) = &self.jump.old;
+            if change > 0.9 * last {
+                part *= 0.5;
+            }
+            last = change;
+            let go = |x: &mut f64, old: f64| *x = part * *x + (1.0 - part) * old;
+            for (t, old) in self.touches.iter_mut().zip(touches) {
+                t.lambda.iter_mut().zip(old).for_each(|(x, old)| go(x, *old));
+            }
+            self.limits.iter_mut().zip(limits).for_each(|(r, old)| go(&mut r.lambda, *old));
+            self.w.iter_mut().zip(w).for_each(|(x, old)| go(x, *old));
+            if change <= tolerance {
+                break;
+            }
+        }
     }
 
     /// Do most bodies touch with whole faces, like boxes in a stack? Then sweeps take long, and Newton
@@ -3045,7 +3627,7 @@ impl Team {
         let mut known = [false; WIDTH];
         let bouncy = model.geoms.iter().any(|g| g.bounce > 0.0);
         for _ in 0..steps {
-            t.predict(model);
+            t.predict(model, true);
             sims.iter_mut().for_each(|s| s.near.clear());
             t.near_pairs(model, |i, pair| sims[i].near.push(pair));
             for (i, s) in sims.iter_mut().enumerate() {
@@ -3056,6 +3638,12 @@ impl Team {
                 for &(g, ..) in &model.flying {
                     s.tree.way[g] = t.way[g].lane(i);
                     known[i] |= s.tree.way[g] >= 0.5 * STILL;
+                }
+                for &(g, _) in &model.links {
+                    s.tree.way[g] = t.way[g].lane(i);
+                }
+                if bouncy {
+                    scatter(&mut s.tree.bias, &t.bias, |x| x.lane(i));
                 }
                 if known[i] {
                     scatter(&mut s.tree.flights, &t.flights, |f| f.lane(i));
@@ -3072,6 +3660,10 @@ impl Team {
                 s.detect();
             }
             for (i, s) in sims.iter_mut().enumerate() {
+                if !model.links.is_empty() && !s.fast.is_empty() {
+                    scatter(&mut s.tree.s, &t.s, |x| Sv { a: x.a.lane(i), l: x.l.lane(i) });
+                    model.links.iter().for_each(|&(g, _)| s.tree.geom_pose[g] = t.geom_pose[g].lane(i));
+                }
                 needed[i] = s.needs_solver();
                 s.shifted = false;
             }
@@ -3087,11 +3679,21 @@ impl Team {
                     scatter(&mut s.tree.dry_influence, &t.dry_influence, |x| x.lane(i));
                     scatter(&mut s.tree.mass, &t.mass, |x| x.lane(i));
                     scatter(&mut s.tree.inv_diag, &t.inv_diag, |x| x.lane(i));
-                    if !s.contacts.is_empty() || !model.flying.is_empty() {
+                    if !s.contacts.is_empty() || model.any_fast() {
                         scatter(&mut s.tree.s, &t.s, |x| Sv { a: x.a.lane(i), l: x.l.lane(i) });
+                        model.links.iter().for_each(|&(g, _)| s.tree.geom_pose[g] = t.geom_pose[g].lane(i));
                     }
+                    s.tree.held.resize(t.held.len(), 0.0);
+                    scatter(&mut s.tree.held, &t.held, |x| x.lane(i));
+                    s.tree.coasting = t.coasting;
+                    if t.coasting {
+                        scatter(&mut s.tree.own, &t.own, |x| x.lane(i));
+                    }
+                    s.tree.budgeting = t.budgeting;
                     s.settle(|tree| if !known[i] { scatter(&mut tree.flights, &t.flights, |f| f.lane(i)) });
+                    s.tree.budgeting = false;
                 } else {
+                    s.work.clear();
                     s.joint_held.fill(Default::default());
                 }
                 s.time += model.dt;
@@ -3099,17 +3701,30 @@ impl Team {
             }
             gather(&mut t.v, sims, |s| &s.v);
             t.land(model, None);
-            for (i, s) in sims.iter_mut().enumerate().filter(|(_, s)| s.shifted || !s.cut.is_empty()) {
+            for (i, s) in sims.iter_mut().enumerate().filter(|(_, s)| s.shifted || !s.cut.is_empty() || !s.struck.is_empty()) {
                 scatter(&mut s.tree.q, &t.q, |x| x.lane(i));
                 scatter(&mut s.tree.v, &t.v, |x| x.lane(i));
+                s.tree.flight.resize(t.flight.len(), V3::ZERO);
+                scatter(&mut s.tree.flight, &t.flight, |x| v3(x.x.lane(i), x.y.lane(i), x.z.lane(i)));
                 s.cut_flights();
                 if s.shifted {
                     s.shift_bodies();
+                }
+                if !s.struck.is_empty() {
+                    s.keep_struck();
                 }
                 t.q.iter_mut().zip(&s.tree.q).for_each(|(to, x)| to.set_lane(i, *x));
                 t.v.iter_mut().zip(&s.tree.v).for_each(|(to, x)| to.set_lane(i, *x));
             }
             t.forward(model, None);
+            t.restore_flight(model, u32::MAX);
+            let push = (t.budgeting && sims.iter().any(|s| s.shifted)).then(|| {
+                let of = |s: &Sim, d: usize| if s.shifted { s.shift[d] * model.dt } else { 0.0 };
+                (0..model.nv).map(|d| Lanes::from_lanes(|i| sims.get(i).map_or(0.0, |s| of(s, d)))).collect()
+            });
+            if t.budgeting && t.limit(model, |k| Lanes::from_lanes(|i| sims.get(i).and_then(|s| s.work.get(k)).copied().unwrap_or(0.0)), push) {
+                t.forward(model, None);
+            }
         }
         for (i, s) in sims.iter_mut().enumerate() {
             let to = &mut s.tree;

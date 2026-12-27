@@ -399,7 +399,7 @@ impl Renderer {
             eye: [eye.x as f32, eye.y as f32, eye.z as f32, 1.0],
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
-        let (lists, has_ground) = instances(sim, goal);
+        let (lists, has_ground) = instances(sim, goal, eye);
         if self.meshes.len() < lists.len() {
             let hulls = sim.model.geoms.iter().filter_map(|g| match &g.shape {
                 Shape::Hull(h) => Some(hull_mesh(h)),
@@ -537,7 +537,7 @@ fn upload(device: &wgpu::Device, vertices: &[Vertex], indices: &[u32]) -> Mesh {
 }
 
 /// Instance lists per mesh, and whether the scene has a ground plane.
-fn instances(sim: &Sim, goal: Option<V3>) -> (Vec<Vec<Instance>>, bool) {
+fn instances(sim: &Sim, goal: Option<V3>, eye: V3) -> (Vec<Vec<Instance>>, bool) {
     let hulls = sim.model.geoms.iter().filter(|g| matches!(g.shape, Shape::Hull(_))).count();
     let mut lists: Vec<Vec<Instance>> = (0..3 + hulls).map(|_| vec![]).collect();
     let mut hull = 3;
@@ -575,7 +575,9 @@ fn instances(sim: &Sim, goal: Option<V3>) -> (Vec<Vec<Instance>>, bool) {
         }
     }
     if let Some(p) = goal {
-        add(SPHERE, Pose { p, q: Quat::IDENTITY }, v3(0.03, 0.03, 0.03), [0.2, 0.9, 0.35]);
+        // Not too small to see from afar.
+        let r = (0.01 * (p - eye).norm()).max(0.03);
+        add(SPHERE, Pose { p, q: Quat::IDENTITY }, v3(r, r, r), [0.2, 0.9, 0.35]);
     }
     (lists, has_ground)
 }

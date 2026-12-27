@@ -261,3 +261,346 @@ fn a_ball_bounces_to_the_right_height() {
         assert!(s.v.iter().all(|v| v.abs() < 1e-3), "bounce {e} never comes to rest");
     }
 }
+
+fn sprung_arm() -> Sim {
+    let mut m = Model::new();
+    m.dt = 0.01;
+    m.gravity = V3::ZERO;
+    let root = m.body(WORLD, V3::ZERO);
+    m.joint(root, Joint::hinge(V3::X));
+    m.geom(root, Geom::new(Shape::Sphere { r: 0.04 }, 0.04));
+    let arm = m.body(root, v3(0.0, -0.15, -0.15));
+    m.joint(arm, Joint::hinge(V3::Y).stiffness(1e6));
+    m.geom(arm, Geom::capsule_between(V3::ZERO, v3(0.25, 0.0, 0.0), 0.03, 0.8));
+    sim(m)
+}
+
+#[test]
+fn fast_turns_do_not_load_springs_without_end() {
+    // In one step the energy may change: what the method keeps is another quantity close to it. It must not add up.
+    let mut s = sprung_arm();
+    s.v.copy_from_slice(&[30.0, -20.0]);
+    s.forward();
+    let before = s.energy();
+    for _ in 0..2000 {
+        s.step();
+        let now = s.energy() + 0.5e6 * s.q[1].powi(2);
+        assert!(now > 0.0 && now < 4.0 * before, "{now} after {before}");
+    }
+}
+
+/// Three links on springs without damping.
+fn sprung_chain(ball: bool, dt: f64) -> Sim {
+    let mut m = Model::new();
+    m.dt = dt;
+    m.gravity = V3::ZERO;
+    let mut b = WORLD;
+    for i in 0..3 {
+        b = m.body(b, if i == 0 { V3::ZERO } else { v3(0.0, 0.0, -0.4) });
+        m.joint(b, Joint::hinge(if i == 1 && !ball { V3::X } else { V3::Y }).stiffness(3e3));
+        m.geom(b, Geom::capsule_between(V3::ZERO, v3(0.0, 0.0, -0.4), 0.05, 1.0));
+    }
+    if ball {
+        let b = m.body(WORLD, v3(-0.4, 0.0, -1.1));
+        m.joint(b, Joint::free());
+        m.geom(b, Geom::new(Shape::Sphere { r: 0.1 }, 3.0));
+    }
+    sim(m)
+}
+
+#[test]
+fn sprung_chains_swing_on_and_do_not_run_away() {
+    for v in [[20.0, -10.0, 15.0], [-25.0, 5.0, 30.0], [10.0, 20.0, -20.0]] {
+        let mut s = sprung_chain(false, 0.002);
+        s.v.copy_from_slice(&v);
+        s.forward();
+        let energy = |s: &Sim| s.energy() + 1.5e3 * s.q.iter().map(|q| q * q).sum::<f64>();
+        let (before, mut top) = (energy(&s), 0.0f64);
+        for i in 0..2000 {
+            s.step();
+            top = top.max(if i < 1800 { 0.0 } else { energy(&s) });
+        }
+        assert!(top > 0.5 * before && top < 2.0 * before, "{} of the energy after 4 s", top / before);
+    }
+}
+
+#[test]
+fn sprung_chains_take_the_energy_of_what_hits_them() {
+    let after = |dt: f64| {
+        let mut s = sprung_chain(true, dt);
+        s.v[3] = 30.0;
+        s.forward();
+        let mut top = 0.0f64;
+        while s.time < 0.1 {
+            s.step();
+            top = top.max(1.5e3 * s.q[..3].iter().map(|q| q * q).sum::<f64>());
+        }
+        top / (0.5 * 3.0 * 900.0)
+    };
+    let (coarse, fine) = (after(0.004), after(0.0002));
+    assert!(fine > 0.1 && (coarse / fine - 1.0).abs() < 0.3, "{coarse} of the energy in the springs, {fine} with fine steps");
+}
+
+#[test]
+fn a_spring_does_not_keep_bodies_inside_each_other() {
+    for k in [0.0, 1.0, 100.0] {
+        let mut m = Model::new();
+        m.dt = 0.04;
+        m.gravity = V3::ZERO;
+        let b = m.body(WORLD, v3(0.0, 0.0, 0.02));
+        m.joint(b, Joint::slide(V3::Z).stiffness(k));
+        m.joint(b, Joint::hinge(V3::Z));
+        m.geom(b, Geom::new(Shape::Sphere { r: 0.2 }, 1.0));
+        m.geom(WORLD, Geom::new(Shape::Plane, 0.0));
+        for spin in [0.0, 2.0, 4.0] {
+            let mut s = sim(m.clone());
+            s.v[1] = spin;
+            (0..100).for_each(|_| s.step());
+            assert!(s.q[0] > 0.17, "stiffness {k}, spin {spin}: {}", s.q[0]);
+        }
+    }
+}
+
+#[test]
+fn springs_in_balance_leave_a_spin_alone() {
+    let mut m = Model::new();
+    m.dt = 0.01;
+    m.gravity = v3(0.0, 0.0, -10.0);
+    let b = m.body(WORLD, V3::ZERO);
+    m.joint(b, Joint::slide(V3::Z).stiffness(1e4));
+    m.joint(b, Joint::hinge(V3::Z));
+    m.geom(b, Geom::new(Shape::Sphere { r: 0.02 }, 1.0));
+    let mut s = sim(m);
+    s.q[0] = -0.002;
+    s.v.copy_from_slice(&[-0.1, 4.0]);
+    (0..100).for_each(|_| s.step());
+    assert!((s.v[1] - 4.0).abs() < 1e-3, "{}", s.v[1]);
+}
+
+
+/// The same where the spring is so stiff that it looks ahead.
+#[test]
+fn stiff_springs_in_balance_leave_a_spin_alone() {
+    for (gravity, outside) in [(-10.0, 0.0), (0.0, -10.0)] {
+        let mut m = Model::new();
+        m.dt = 0.01;
+        m.gravity = v3(0.0, 0.0, gravity);
+        let b = m.body(WORLD, V3::ZERO);
+        m.joint(b, Joint::slide(V3::Z).stiffness(1e5));
+        m.joint(b, Joint::hinge(V3::Z));
+        m.geom(b, Geom::new(Shape::Sphere { r: 0.02 }, 1.0));
+        let mut s = sim(m);
+        s.q[0] = -1e-4;
+        s.v.copy_from_slice(&[0.01, 4.0]);
+        s.qfrc[0] = outside;
+        (0..100).for_each(|_| s.step());
+        assert!((s.v[1] - 4.0).abs() < 1e-9, "{}", s.v[1]);
+    }
+}
+
+/// Weights that hang on a spring and fall freely by themselves, an overlap under gravity, and a servo at its limit.
+#[test]
+fn what_no_spring_moves_keeps_its_spin() {
+    for case in 0..4 {
+        let mut m = Model::new();
+        m.dt = 0.01;
+        m.gravity = v3(0.0, 0.0, if case < 2 { -10.0 } else { 0.0 });
+        let ball = |m: &mut Model, b| m.geom(b, Geom::new(Shape::Sphere { r: 0.02 }, 1.0).friction(0.0));
+        let a = m.body(WORLD, V3::ZERO);
+        let z = m.joint(a, Joint::slide(V3::Z).stiffness(if case == 3 { 100.0 } else { 1e5 }));
+        let mut b = a;
+        if case == 0 || case == 2 {
+            ball(&mut m, a);
+            b = m.body(a, V3::ZERO);
+            m.joint(b, Joint::slide(V3::Z));
+        }
+        m.joint(b, Joint::hinge(V3::Z));
+        ball(&mut m, b);
+        if case == 1 {
+            m.geom(WORLD, Geom::new(Shape::Plane, 0.0));
+        }
+        if case == 3 {
+            m.actuator(z, Drive::Position { kp: 20000.0 }, 10.0);
+        }
+        let mut s = sim(m);
+        let last = s.v.len() - 1;
+        s.q[0] = if case == 3 { 0.001 } else { 0.0 };
+        s.v.fill(0.01);
+        s.v[0] = if case == 3 { -1.0 } else { 0.01 };
+        s.v[last] = 4.0;
+        for _ in 0..10 {
+            if case == 2 {
+                s.xfrc[1].0 = v3(0.0, 0.0, -10.0);
+                s.xfrc[2].0 = v3(0.0, 0.0, -10.0);
+            }
+            s.step();
+        }
+        assert!((s.v[last] - 4.0).abs() < 1e-9, "case {case}: {}", s.v[last]);
+    }
+}
+
+/// Springs and servos are inner forces: a hit of a chain that flies keeps the momentum.
+#[test]
+fn hits_of_sprung_chains_in_flight_keep_the_momentum() {
+    let mut m = Model::new();
+    m.dt = 0.01;
+    m.gravity = V3::ZERO;
+    let ball = |r: f64, collide: bool| {
+        let mut g = Geom::new(Shape::Sphere { r }, 1.0).friction(0.0).bounce(1.0);
+        g.collide = collide;
+        g
+    };
+    let a = m.body(WORLD, V3::ZERO);
+    m.joint(a, Joint::free());
+    m.geom(a, ball(0.02, false));
+    let b = m.body(a, V3::ZERO);
+    let x = m.joint(b, Joint::slide(V3::X).stiffness(100.0));
+    m.geom(b, ball(0.05, true));
+    let c = m.body(WORLD, v3(0.101, 0.0, 0.0));
+    m.joint(c, Joint::slide(V3::X));
+    m.geom(c, ball(0.05, true));
+    m.actuator(x, Drive::Position { kp: 20000.0 }, 10.0);
+    let mut s = sim(m);
+    s.q[7] = 0.001;
+    (s.v[0], s.v[6]) = (4.0, 3.0);
+    for _ in 0..50 {
+        s.step();
+        let p = 2.0 * s.v[0] + s.v[6] + s.v[7];
+        assert!((p - 11.0).abs() < 1e-9, "{p}");
+    }
+}
+
+/// Three links with steps that are coarse for their springs, thrown at different speeds. An implicit pull that comes and goes
+/// with the speed drove some up to 32 times their energy.
+#[test]
+fn coarse_steps_do_not_drive_sprung_chains() {
+    let mut fade = vec![];
+    for k in 0..48 {
+        let mut m = Model::new();
+        m.dt = 0.004;
+        m.gravity = V3::ZERO;
+        let mut up = WORLD;
+        for i in 0..3 {
+            up = m.body(up, v3(0.0, 0.0, if i == 0 { 0.0 } else { -0.4 }));
+            m.joint(up, Joint::hinge([V3::Y, V3::X, V3::Y][i]).stiffness(3000.0));
+            let mut g = Geom::new(Shape::Capsule { r: 0.01, half: 0.2 }, 1.0).at(v3(0.0, 0.0, -0.2));
+            g.collide = false;
+            m.geom(up, g);
+        }
+        let mut s = sim(m);
+        let speed = [3.0, 5.0, 8.0, 20.0][k % 4];
+        for d in 0..3 {
+            s.v[d] = speed * (1.7 * (3 * k + d) as f64 + 0.3).sin();
+        }
+        s.forward();
+        let energy = |s: &Sim| s.energy() + 0.5 * 3000.0 * s.q.iter().map(|q| q * q).sum::<f64>();
+        let first = energy(&s);
+        for _ in 0..1000 {
+            s.step();
+        }
+        let mean = (0..100).map(|_| { s.step(); energy(&s) }).sum::<f64>() / 100.0 / first;
+        assert!(mean < 1.1, "start {k}: {mean} times the energy");
+        fade.push(mean);
+    }
+    fade.sort_by(f64::total_cmp);
+    assert!(fade[24] > 0.5, "{fade:?}");
+}
+
+/// A body with four legs of two links, in flight.
+fn flying_robot(dt: f64, stiffness: f64, damping: f64) -> Model {
+    let mut m = Model::new();
+    m.dt = dt;
+    m.gravity = V3::ZERO;
+    let trunk = m.body(WORLD, v3(0.0, 0.0, 0.0));
+    m.joint(trunk, Joint::free());
+    let mut add = |m: &mut Model, body: usize, shape: Shape, mass: f64, at: V3| {
+        let mut g = Geom::new(shape, mass).at(at);
+        g.collide = false;
+        m.geom(body, g);
+    };
+    add(&mut m, trunk, Shape::Box { half: v3(0.2, 0.1, 0.05) }, 5.0, V3::ZERO);
+    for (x, y) in [(-0.2, -0.12), (-0.2, 0.12), (0.2, -0.12), (0.2, 0.12)] {
+        let mut up = trunk;
+        for (at, mass) in [(v3(x, y, 0.0), 0.5), (v3(0.0, 0.0, -0.2), 0.2)] {
+            up = m.body(up, at);
+            m.joint(up, Joint::hinge(V3::Y).stiffness(stiffness).damping(damping));
+            add(&mut m, up, Shape::Capsule { r: 0.02, half: 0.1 }, mass, v3(0.0, 0.0, -0.1));
+        }
+    }
+    m
+}
+
+/// The same velocities of joints have another momentum in another pose. That is no reason to lose or gain any.
+#[test]
+fn robots_in_flight_keep_their_momentum() {
+    for (stiffness, damping) in [(0.0, 0.0), (0.0, 0.02), (20.0, 0.02), (1000.0, 0.0)] {
+        for speed in [8.0, 30.0, 80.0] {
+            let mut end = vec![];
+            for dt in [0.004, 0.0002] {
+                let mut s = sim(flying_robot(dt, stiffness, damping));
+                for d in 0..s.v.len() {
+                    s.v[d] = speed * (1.7 * d as f64 + 0.3).sin() * if d < 6 { 0.2 } else { 1.0 };
+                }
+                s.forward();
+                let (before, size) = (s.momentum().0, 7.8 * speed * 0.1);
+                for _ in 0..(0.4 / dt).round() as usize {
+                    s.step();
+                }
+                let off = (s.momentum().0 - before).norm() / size;
+                assert!(off < if dt > 0.001 { 1e-10 } else { 0.01 }, "k {stiffness} c {damping} speed {speed} dt {dt}: {off}");
+                end.push(s.tree.pose[1].p);
+            }
+            // With the momentum of the wrong pose this was 0.1 at 8 rad/s.
+            assert!(speed > 10.0 || (end[0] - end[1]).norm() < 0.02, "k {stiffness} c {damping}: {end:?}");
+        }
+    }
+}
+
+/// A ball beside its hinge hardly moves sideways when that turns: to open an overlap there took 78 rad in a step.
+#[test]
+fn an_overlap_without_a_lever_turns_no_joint_far() {
+    let mut m = Model::new();
+    m.dt = 0.004;
+    m.gravity = V3::ZERO;
+    m.geom(WORLD, Geom::new(Shape::Box { half: v3(0.5, 0.5, 0.5) }, 0.0).at(v3(0.55, 0.0, 0.0)));
+    let b = m.body(WORLD, V3::ZERO);
+    m.joint(b, Joint::hinge(V3::Y));
+    m.geom(b, Geom::new(Shape::Sphere { r: 0.1 }, 1.0).at(v3(0.0, 0.0, 1e-4)));
+    let mut s = sim(m);
+    for _ in 0..20 {
+        let q = s.q[0];
+        s.step();
+        assert!((s.q[0] - q).abs() < 0.11, "{} rad in a step", s.q[0] - q);
+    }
+}
+
+/// Chains with a stiff spring that tumble over the ground took energy from it, up to thousands of times theirs.
+#[test]
+fn sprung_chains_that_tumble_over_the_ground_gain_no_energy() {
+    let mut most: f64 = 0.0;
+    for k in 0..60 {
+        let mut m = Model::new();
+        m.dt = 0.004;
+        m.gravity = V3::ZERO;
+        m.geom(WORLD, Geom::new(Shape::Plane, 0.0));
+        let a = m.body(WORLD, v3(0.0, 0.0, 0.6));
+        m.joint(a, Joint::free());
+        m.geom(a, Geom::new(Shape::Sphere { r: 0.06 }, 0.6));
+        let b = m.body(a, v3(0.1, 0.05, 0.12));
+        m.joint(b, Joint::hinge(V3::Y).stiffness(1000.0));
+        m.geom(b, Geom::new(Shape::Capsule { r: 0.05, half: 0.1 }, 6.0));
+        let mut s = sim(m);
+        for d in 0..7 {
+            s.v[d] = 60.0 * (2.3 * (7 * k + d) as f64 + 0.7).sin() * if d < 3 { 0.1 } else { 1.0 };
+        }
+        s.v[2] = -4.0;
+        s.forward();
+        let energy = |s: &Sim| s.energy() + 500.0 * s.q[7] * s.q[7];
+        let first = energy(&s);
+        for _ in 0..200 {
+            s.step();
+            most = most.max(energy(&s) / first);
+        }
+    }
+    assert!(most < 1.5, "{most} times the energy");
+}

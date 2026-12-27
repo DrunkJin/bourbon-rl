@@ -1,22 +1,35 @@
-# 접촉 정확도 비교
+# Accuracy
 
-교과서 공식으로 정답을 알 수 있는 장면 일곱 개를 이 시뮬레이터와 MuJoCo 4.2.0에서 똑같이 계산했습니다.
-측정 환경은 Apple M1, 스레드 1개입니다. 값은 오차이고 작을수록 정확합니다.
+[한국어](accuracy.ko.md)
+
+How closely the simulator follows the laws of mechanics, how that was measured, and where it falls short.
+
+- [Against textbook answers](#against-textbook-answers)
+- [Contacts](#contacts)
+- [Fast things](#fast-things)
+- [Bounces](#bounces)
+- [Spinning bodies and chains of joints](#spinning-bodies-and-chains-of-joints)
+- [Order of accuracy](#order-of-accuracy)
+
+Unless it says otherwise, numbers are from an Apple M1 with one thread and a time step (`dt`) of 4 ms, and "before" means
+version 0.1.7.
+
+## Against textbook answers
+
+Seven scenes with a known answer, computed the same way with this simulator and MuJoCo 4.2.0. All values are errors, except
+for the speed at the end: smaller is better.
 
 ```sh
 pip install mujoco
 PYTHONPATH=python python benchmarks/accuracy.py --mujoco
 ```
 
-## 읽는 법
-
-- `bourbon`은 기본 적분기, `bourbon rk4`는 `World(integrator="rk4")`입니다.
-- `MuJoCo default`는 타원 마찰 원뿔 외에는 기본 설정입니다. `strict friction`은 `impratio=10`, `noslip_iterations=10`을 더한 것입니다.
-- 정답은 물체가 완전히 단단하다고 가정합니다. MuJoCo의 접촉은 설계상 조금 눌리고 조금 미끄러지는 모델이라 이 기준에서 불리합니다.
-  `solref`, `solimp`를 조정하면 눌림을 줄일 수 있지만 여기서는 시험하지 않았습니다.
-- 관절 로봇이 땅과 부딪치는 장면은 정답 공식이 없어 넣지 않았습니다. 이 표가 그런 장면의 정확도를 보장하지는 않습니다.
-
-## 결과
+- `bourbon` is the default integrator, `bourbon rk4` is `World(integrator="rk4")`.
+- `MuJoCo default` has elliptic friction cones and otherwise its default settings. `strict friction` adds `impratio=10` and
+  `noslip_iterations=10`.
+- **The answers assume perfectly rigid bodies.** MuJoCo softens contacts by design, so this comparison is not in its favor.
+  `solref` and `solimp` can make its contacts stiffer. That was not tried here.
+- There is no textbook answer for a robot that hits the ground, so no such scene is here. The table promises nothing about them.
 
 ```
 slide: A box slides 2 s down a 20 degree slope, friction 0.2: relative error of the distance.
@@ -75,42 +88,143 @@ MuJoCo default                  89645
 MuJoCo strict friction          25621
 ```
 
-## 계산 방법
+## Contacts
 
-- 접촉과 마찰은 투영 가우스-자이델 반복에 비선형 켤레 기울기 가속을 더해 풉니다(Silcowitz 등, 2010).
-  접촉이 적으면 접촉 상태가 두 번 이어서 같을 때 연립방정식을 바로 풀고, 오차가 줄지 않으면 되돌립니다.
-  물체끼리 쌓여 있으면 모든 접촉을 한꺼번에 푸는 뉴턴 단계를 섞고, 효과가 없으면 반복 계산만 씁니다.
-- 관절이 달리지 않은 자유 물체는 먼저 걸음 끝까지 아무것도 닿지 않은 것처럼 움직이고, 접촉은 그 끝 상태를 고칩니다. 힘 없이 도는 운동은
-  오일러 방정식을 중점 규칙으로 풀어서 각운동량과 회전 에너지가 반올림 오차 안에서 그대로 남습니다(`tumble`). MuJoCo의 기본 적분기는
-  같은 장면에서 에너지가 늘고, `integrator="implicitfast"`는 4 ms에서 10초 동안 48 %를 잃었습니다. 관절이 있는 로봇의 몸통에는 아직
-  적용하지 않았습니다.
-- 관절이 달리지 않은 상자와 메시가 한 걸음에 5 mm 넘게 움직이면, 접촉을 푼 뒤 도착할 자리를 다시 봅니다. 서로 0.1 mm 넘게 파고들었거나, 얇은
-  판을 지나쳤거나, 가는 길에 스쳐 갔으면 거기서 찾은 접촉을 더해 다시 풀고, 가장 덜 파고든 답을 씁니다. 그 걸음에 맞아서 빨라진 물체도 봅니다.
-  5 rad/s로 돌면서 2 m/s로 부딪치는 상자 쌍 가운데 1 mm 넘게 파고드는 것이 17 %에서 0.4 % 아래로 줄었습니다. 두께 2 mm인 상자 판과 메시 판은
-  2-30 m/s로 바닥이나 다른 판에 부딪치는 시험(각각 800번)에서 한 번도 뚫고 지나가지 않았습니다. 구, 캡슐, 지형, 관절이 있는 로봇은 이렇게 보지
-  않습니다. 그래픽 칩에서도 아직 하지 않습니다.
-- 떨어진 채 스쳐 지나가는 빠른 상자와 메시는 서로 건드리지 않습니다. 구와 캡슐, 관절이 있는 로봇은 시작할 때 10 mm 안에 있고 한 걸음 안에
-  옆으로 벗어나면, 닿지 않았는데 밀릴 수 있습니다.
-- 다시 풀어도 물체가 얇은 쪽 두께의 약 1/8 넘게 파고들면, 그 물체들은 처음 닿는 곳에서 그 걸음의 움직임을 멈춥니다. 속도는 그대로이고 시간만
-  조금 잃습니다. 떨어지지 않은 만큼은 중력이 더한 속도를 뺍니다. 다음 걸음이 똑같이 되풀이되지 않도록 걸음의 1/16은 언제나 나아갑니다. 서로 엉킨
-  막대는 여러 걸음을 잇달아 이렇게 천천히 갈 수 있습니다.
-- 각각 2-12 m/s로 다가오며 축마다 60 rad/s까지 도는 물체 쌍 12,000개를 4 ms로 한 걸음 풀었습니다. 14 x 10 x 5 cm 상자, 20 x 12 x 0.4 cm 판,
-  굵기 8 mm인 30 cm 막대 가운데 10 mm 넘게 겹친 쌍은 없었습니다(0.1.6에서는 28, 6, 112개). 1 mm 넘게 겹친 쌍은 135, 1, 11개입니다.
-  2 ms에서는 막대 하나가 9.4 mm 겹쳤습니다.
-- 가는 막대는 그래도 드물게 서로 뚫고 지나갑니다. 위의 막대 12,000쌍을 40 ms 동안 풀면 4 ms에서 27쌍이 지나가고, 2 ms와 1 ms에서는 없었습니다.
-  0.1.6은 4 ms에서 6,416쌍, 2 ms에서 2,518쌍, 1 ms에서 403쌍이 지나갔습니다. 빠르게 도는 가는 물체에는 `dt`를 줄이세요.
-- 다음은 아직 지나칠 수 있습니다. 관절이 있는 로봇에 붙은 얇은 판, 한 걸음에 제 두께의 천 배 넘게 나는 판(두께 0.2 mm, 40 m/s, `dt` 20 ms)입니다.
-  이미 겹친 물체를 떼어 놓을 때는 각운동량이 조금 바뀝니다. 그래픽 칩은 이렇게 멈추지 않습니다.
-- 접촉의 충격량은 걸음이 시작될 때의 각운동량에 더하고, 거기서부터 자유 회전을 풉니다. 그래서 구르고 부딪치는 물체도 각운동량이 남습니다.
-- 접촉은 자유 회전이 끝난 뒤의 각속도로 풉니다. 다만 한 걸음에 많이 도는 물체일수록 걸음이 시작될 때의 각속도에 가깝게 쓰고, 0.1 rad 넘게 돌면
-  그것만 씁니다. 그러지 않으면 맞고 나서 한 걸음에 몇 바퀴씩 도는 가는 막대가 에너지를 얻습니다(0.1.6에서는 한 걸음에 2.7배가 된 적이 있습니다).
-- 한꺼번에 여러 곳에서 튀는 물체는 저마다 제 속도로 튀면 에너지가 늘 수 있습니다. 그때는 맞닿은 무리마다 에너지가 늘지 않는 만큼만 튑니다.
-  좁은 틈에 끼어 튈 자리가 없으면 튀지 않습니다. 그래픽 칩에서는 아직 이렇게 줄이지 않습니다.
-- 빠르게 돌면서 아주 가깝게 스치는 상자와 메시는 꼭짓점마다 속도와 가속도로 다음에 닿을 수 있는 가장 이른 때를 계산해 가며 살핍니다. 걸음을 시작할
-  때 0.1 mm 안에 있던 물체는 살피지 않고 닿은 것으로 칩니다. 128번 살펴도 모르면 역시 닿은 것으로 칩니다. 꼭짓점 64개짜리 메시 여덟 쌍이 한꺼번에
-  스치면 M1에서 한 걸음이 약 0.5 ms 걸립니다(0.1.6은 약 2.4 ms, 0.1.5는 약 0.1 ms).
-- 튐은 닿는 순간이 아니라 닿는 걸음에서 일어납니다. 그래서 한 걸음에 가는 거리만큼 일찍 튀어, 1 m에서 떨어뜨린 공(반발 0.5)은 `dt` 10 ms에서
-  25 cm 대신 29 cm까지 오릅니다. 0.1.5는 대신 바닥에 15 mm 파고들었습니다. 4 ms 아래에서는 차이가 작습니다.
-- `rk4`는 접촉이 없을 때 4차 룽게-쿠타를 씁니다. 접촉이 있어도 충돌이 없는 구간에서는 처음과 끝 속도의 평균으로 움직여 위치가 2차로 정확합니다.
-  다만 접촉한 채 돌림힘을 받으며 여러 축으로 도는 자유 물체의 각속도는 1차입니다.
-- 충돌하는 순간은 두 적분기 모두 1차입니다. 충돌이 중요하면 `dt`를 줄이세요.
+- Contacts and friction are solved with projected Gauss-Seidel sweeps, sped up by nonlinear conjugate gradients
+  (Silcowitz et al., 2010). With few contacts the equations are solved directly once the same contacts stick, slide, and
+  separate twice in a row, and the result is dropped if the error does not shrink. In piles, Newton steps for all contacts at once
+  are mixed in where they help.
+- The graphics chip computes with single precision and fewer sweeps.
+
+## Fast things
+
+A fast body can be on the other side of a thin wall at the end of a step. The simulator looks at the way in between.
+
+| What | Went through before | Now |
+|---|---|---|
+| Ball thrown at 30 m/s against a 2 cm wall, CPU | 41% | 0 |
+| Ball, box, capsule against that wall, graphics chip | 41%, 20%, 58% | 0 |
+| 4 cm ball at 25 m/s against a 1 cm paddle on an arm | 64% | 0 |
+| Baseball at 40 m/s against a 6 cm bat | 54% | 0 |
+| Two 60 cm rods on hinges that swing at each other at 30 rad/s | 51% | 0 |
+| The same at 60 rad/s | 67-100% | 0 |
+| Balls thrown at 30 m/s into hills: sink in up to the center | 46% | 0 (CPU), 0.6% (graphics chip) |
+
+**How.** On the CPU, bodies are looked at again where the step ends. If they overlap by more than 0.1 mm, passed each other, or
+met on the way, the contacts found there are added and the step is solved again. If bodies still sink in by more than about 1/8 of
+the thinner one, loose ones stop where they first touch and lose a little time, but no speed. The graphics chip instead looks
+for the moment of the first touch and makes the contacts there.
+
+**What it costs.** Heaps of round bodies are 4-12% slower, a ball on hills 13%, the arm that throws a ball
+([throw.py](../examples/throw.py)) 6%. On the graphics chip a stack of five boxes is 12% slower and the arm 16%.
+
+**What can still go wrong:**
+
+- The parts of one robot are not followed against each other, nor are robots against hills. Two robots, or a robot and a fixed
+  thing, are followed only if they are thinner together than the way at 50 m/s in a step (20 cm for 4 ms).
+- Thin rods that spin fast pass each other now and then: 27 of 12,000 pairs in 40 ms, approaching at 2-12 m/s and
+  spinning at up to 60 rad/s about each axis. With 2 ms none did. Use a smaller `dt` for such things.
+- Plates that fly more than a thousand times their thickness in one step may pass.
+- On the graphics chip, what spins fast after a hit overlaps more than on the CPU: 42% of capsule pairs that hit at 10 m/s
+  overlapped by more than 10 mm (77% before, 0 on the CPU). A few pass each other. Bodies that became fast by a hit in the same step, and moving
+  bases, are not followed there.
+- Balls, capsules, and robots that start a step within 10 mm of something and leave sideways may be pushed without a touch. Loose boxes and meshes are not.
+- Moving bodies apart that overlap already changes the angular momentum a little.
+
+## Bounces
+
+A bounce acts from the moment of touch within the step, and forces count for it only until then. So the height does not
+depend on the time step:
+
+| | `dt` | Before | Now | Exact |
+|---|---|---|---|---|
+| Ball dropped from 1 m, `bounce=0.5`, rises to | 1, 2, 4 ms | 25.3, 25.7, 26.4 cm | 25.0 cm | 25 cm |
+| | 10 ms | 28.3 cm | 25.0 cm | 25 cm |
+| Ball with `bounce=1`, energy after 20 s | 4 ms | 1.40 times | 1.00 times | 1 |
+| | 10 ms | 1.99 times | 0.99 times | 1 |
+| 256 tumbling boxes with `bounce=1`, 10 s, median | 10 ms | 1.44 times | 1.03 times | 1 |
+
+These are CPU values. On the graphics chip the last three are now 1.00, 0.99, and 0.99.
+
+- Single boxes still end between 0.4 and 1.2 times their energy: after one corner bounced, another may touch in the same step.
+- This holds for a loose body that touches one other thing. It also holds for bodies on joints, such as those in 2D (`planar=True`), when they
+  bounce off something that stands still. It does not where a joint turns by more than 0.25 rad in a step or, on the CPU, is at its limit. What touches several things at once
+  bounces at the start of the step. On the graphics chip this makes scenes in which bodies on joints bounce slower: by 40% for a single 2D ball,
+  by 15-30% for a bouncing leg with two joints.
+- A heavy ball that bounces on a light one on the ground loses energy, as both hits fall into one step: with 100 times the mass,
+  0.14 times the energy was left after 5 s on the CPU.
+- Two loose bodies that hit each other keep their momentum exactly. Their angular momentum is off by 3e-4 to 9e-4 (median, CPU).
+- What bounces in several places at once would gain energy if each place bounced as it should. Each group of bodies that touch
+  bounces only as much as its energy allows, and not at all where there is no room.
+
+## Spinning bodies and chains of joints
+
+**Loose bodies.** Without contacts they follow Euler's equations by the midpoint rule, which keeps angular momentum and energy up to
+rounding (`tumble` above). Contact impulses are added to the angular momentum at the start of the step.
+
+**Chains of joints.** When joints turn fast, centrifugal and Coriolis forces change within a step. Taken from its start, they add energy
+until the numbers overflow. If a step would add energy at more than 5% per second, and damping does not take that
+away, the motion without forces is followed on its own, with fourth order if need be. Energy of 32 chains of three rods after 2 s without
+friction, gravity, or contacts (median, 1 at the start):
+
+| Joint speeds (standard deviation), `dt` | Before | Now | MuJoCo Euler, implicitfast | MuJoCo implicit | MuJoCo RK4 |
+|---|---|---|---|---|---|
+| 10 rad/s, 4 ms | 1.34 | 1.03 | 1.34 | 0.81 | 1.00 |
+| 30 rad/s, 4 ms | overflow | 0.98 | overflow | 0.33 | 1.00 |
+| 10 rad/s, 10 ms | 3.95 | 0.98 | 3.95 | 0.64 | 1.00 |
+| 30 rad/s, 10 ms | overflow | 1.00 | overflow | 0.11 | 1.00 |
+
+- Chains too fast to follow get the energy they had before. Over 90 kinds of chains (3-8 rods, masses up to 1:100, lengths up to
+  1:10) the median after 2 s is 0.99-1.05, and the worst 1.29.
+- Smaller gains are left alone and add up without damping: after 60 s the medians were 1.01-1.57.
+- **Friction above 1 in corners**: a ball that spins in the corner of a floor and a wall presses on each by the friction of the other. With more friction
+  than 1 the solver went in circles there and the ball jumped, by up to 23 mm with a friction of 2. The solver now notices that a pass takes back what the last
+  one did, and goes only a part of the way. The slowing of the spin then matches the formula for friction from 1 to 4 on the CPU and on
+  the graphics chip.
+- **Chains that hit something** must not have more energy at the end of the step than right after the hit. Four ever lighter links that hit the
+  ground with `bounce=1` had up to 643 times their energy after 3 s on the CPU and 9,504 times on the graphics chip. Now it is at most 1.3
+  times. The price: they lose some, with medians of 0.98 (hanging) and 0.80 (floating) on the graphics chip, and
+  0.99 and 0.81 on the CPU.
+- In single precision the mass matrix of an arm loses its last digits where a slide carries a light link 100 m or more away. The graphics chip
+  then puts a small number in place of what is left, instead of ending in values that are not numbers.
+- Of 6,000 random worlds, speeds grew more than 50 times or overflowed in 39. Now they do in 3 (CPU).
+- Robots with damped joints mostly take the same steps as before, bit by bit. The checks cost 0-5% on the CPU, and up to 10% of a step or 1.5% of the
+  training time on the graphics chip.
+- **Joints without damping**: small gains of each step add up there. Pendulums with two links and speeds around 5 rad/s had up to 85 times their
+  energy after 60 s with 2 ms on the CPU. Worlds with a joint that has neither damping nor friction now follow the motion more closely: at most 4.2 times, with
+  medians of 1.1-1.6, and 0.7-1.2 with four links. That costs up to a third of the speed of such pendulums. For long swings without damping use
+  `World(integrator="rk4")` on the CPU: there the median stays within 4% in the same tests, at about a tenth of the speed.
+- **Springs in joints** (`stiffness`) used to act with their force at the end of the step. That is stable however stiff they are, but
+  damps the motion: a mass that swings at 25 rad/s without damping kept 0.7% of its swing after 5 s with 4 ms. Now a spring acts with its
+  force at the start of the step, which damps nothing, and the mass keeps all of its swing up to about 1.7 / `dt` rad/s, and in arms, whose inertia changes with the pose, up to about 1 / `dt`. Stiffer springs, and servos,
+  look ahead as far as the inertia in the present pose asks for. They come to rest instead of shaking without end, and fade.
+- **Fast chains on stiff springs** could gain energy without end where poses change much within a step: an undamped chain of three
+  links with 3000 N m/rad, thrown at 20 rad/s, overflowed with 4 ms, and often with 2 ms. Now each chain gets no more energy than it had, plus
+  the work of forces and contacts. Of 128 such throws at 5, 20, and 60 rad/s, none had more than 2.2 times its energy after 4 s, with steps
+  from 0.5 to 4 ms, and none more than 1.3 times after 64 s with 3 and 4 ms. The median at 20 rad/s after 4 s is 0.80 with 4 ms, 0.97 with
+  2 ms, and 1.06 with 1 ms. With 4 ms it is down to 0.4 after 64 s: steps coarse for the springs lose energy. What exceeds the budget is
+  taken from the motion of the springs alone, so that hits keep their momentum and joints without springs their spin. A chain hit from outside takes up what it should with fine enough steps (0.670 of the energy of the ball with 1 ms, 0.673 with
+  0.1 ms), and too little with 4 ms (0.29). Chains on moving bases are not looked after.
+- **Chains that float** (with the default integrator, not `rk4`) keep the momentum that forces and contacts leave them. The same speeds of joints have another momentum in the pose at
+  the end of a step, so the velocity of the center of mass is remembered and given back there. Chains of four balls without gravity, with joints at
+  30 rad/s, had a momentum off by 4% after 2 s (median, 4 ms), and now by 1e-12 on the CPU and 1e-5 on the graphics chip. A robot with four legs in flight, with joints at 8 rad/s, is
+  2.7 mm from where steps of 0.1 ms with `rk4` bring it after 0.4 s, instead of 4.5 mm. This costs a robot
+  2% more instructions on the CPU, and 3% of the speed on the graphics chip. Free joints with an armature do without.
+- **Springs and contacts together**: chains that tumbled over the ground on springs up to 1000 N m/rad could end with thousands of times their energy. In
+  3,500 random worlds, 17 with more than 100 J gained more than they had at the start, the worst 145,000 times. Now 3 do, the worst 2.9 times.
+- Bodies that overlap on joints are moved apart by no more than 0.1 rad in each joint per step, and loose bodies as far as it takes. Before, a joint that hardly opened the overlap could turn by many turns.
+- Known: a stiff arm that starts inside a wall winds up its springs as it is moved out. With springs up to 1e9 N m/rad, 12 of the same 3,500 worlds gained more
+  than they had, the worst 1,170 times. Let arms start free of walls.
+- **Several servos at their limit at once** are solved together, so that arms do not shake. None of them gives more than
+  its `force`, but for rounding (one part in a million, one in 100,000 on the graphics chip).
+- **Damping of servos** (`servo(damping=...)`, `kv` in MJCF) is part of the force that `force` limits. A joint with the numbers of a Panda arm
+  follows MuJoCo to within 0.5% with 4 ms.
+- Worlds with moving bases, and `rk4`, do without this.
+- On the graphics chip, copies that need it wait for a second program, which takes some seconds to build the first time.
+  If you call `step` many times without reading results, each call waits for the chip: use `substeps` instead.
+
+## Order of accuracy
+
+- `rk4` is fourth-order Runge-Kutta while nothing touches. With contacts but no hits, positions are second-order accurate, but the
+  spin of a loose body that turns about several axes while torques act is first-order.
+- The moment of a hit is first-order with both integrators. If hits matter, use a smaller `dt`.

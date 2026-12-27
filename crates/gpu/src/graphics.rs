@@ -1,4 +1,4 @@
-//! Programs on any graphics chip, through Metal, Vulkan, or Direct3D 12.
+//! Programs on any graphics chip, through Metal or Vulkan.
 
 use crate::Program;
 use crate::engine::Dispatch;
@@ -46,7 +46,10 @@ fn connect() -> Result<(wgpu::Device, wgpu::Queue, String), String> {
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()
-    })).map_err(|e| format!("no graphics chip found ({e})"))?;
+    })).map_err(|e| {
+        let hint = if cfg!(windows) { "; on Windows it needs a driver with Vulkan, or CUDA" } else { "" };
+        format!("no graphics chip found ({e}){hint}")
+    })?;
     let info = adapter.get_info();
     // Drivers that imitate a chip on the processor are slow, but good enough to test the programs.
     if info.device_type == wgpu::DeviceType::Cpu && std::env::var_os("BOURBON_GPU_SOFTWARE").is_none() {

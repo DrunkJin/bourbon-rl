@@ -91,6 +91,15 @@ def test_wrong_input():
     with pytest.raises(ValueError, match="live and record"):
         bb.train(Toy(BOX), 1, live=8099)
 
+    class Old(Toy):
+        def step(self, action):
+            obs, reward, term, trunc, info = super().step(action)
+            return obs, reward, term or trunc, info
+
+    with pytest.raises(ValueError, match="got 4 values.*old gym"):
+        bb.train(Old(BOX), 1)
+    assert not any("did you mean" in text for _, text in bb.check(Toy, seconds=1, verbose=False))
+
 
 def test_train(tmp_path):
     env = gym.make("CartPole-v1")

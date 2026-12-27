@@ -6,7 +6,8 @@ var<private> spot_key: array<u32, SPOTS>;
 var<private> away: array<f32, SPOTS>;
 
 fn add(p: vec3f, n: vec3f, gap: f32, feature: u32) {
-    if gap >= MARGIN || spots >= SPOTS { return; }
+    if gap < between_them.w { between_them = vec4f(n * now_flip, gap); }
+    if gap >= margin || spots >= SPOTS { return; }
     spot[spots] = vec4f(p, gap);
     spot_n[spots] = n;
     spot_key[spots] = feature;

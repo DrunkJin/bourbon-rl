@@ -2,13 +2,15 @@
  *
  * Conventions
  *   - Functions returning int give 0 on success and -1 on failure;
- *     rl_last_error() then describes the problem (per thread).
+ *     rl_last_error() then describes the problem (per thread). Its text is valid until the next
+ *     failure on that thread; success does not clear it.
  *   - Arrays are contiguous, row-major, one row per environment, and owned by the caller.
  *     They are only used during the call. Lengths count elements, not bytes.
  *   - Units are SI and radians. World Z points up. Quaternions are (w, x, y, z).
  *   - q holds, per joint in order: free = position(3) + quaternion(4), hinge or slide = 1.
  *     v holds: free = world linear velocity(3) + world angular velocity(3), others = 1.
  *   - One handle must not be used from two threads at the same time.
+ *   - Set structs to zero before you fill them in: rl_config c = {0};
  *   - Every *_create, *_load and rl_learner_policy result needs its *_free. NULL is allowed.
  */
 #ifndef BOURBON_H
@@ -54,20 +56,23 @@ enum { RL_FORCE = 0, RL_POSITION = 1 };
 enum { RL_SEMI_IMPLICIT = 0, RL_RK4 = 1 };
 
 int rl_model_create(rl_model **out);
+/* Without this call dt is 0.002 and gravity (0, 0, -9.81). */
 int rl_model_options(rl_model *, double dt, const double gravity[3] /* or NULL */, int integrator,
                      size_t solver_iterations, int self_collision);
 int rl_model_body(rl_model *, size_t parent, const double position[3] /* or NULL */,
                   const double quaternion[4] /* or NULL */, size_t *id);
-/* Replaces the mass from geoms. inertia: xx, yy, zz, xy, xz, yz about com, body axes. */
+/* Replaces the mass from geoms. inertia: xx, yy, zz, xy, xz, yz about com, body axes. Whether a body
+ * can have it (no main value above the sum of the others) is not checked. */
 int rl_model_mass(rl_model *, size_t body, double mass, const double com[3] /* or NULL */,
                   const double inertia[6]);
-/* Joints must be added in body order. No limit when lower >= upper. */
+/* Joints must be added in body order. No limit when lower >= upper. Free joints have no spring and no limits. */
 int rl_model_joint(rl_model *, size_t body, int kind, const double axis[3] /* or NULL: z */,
                    const double anchor[3] /* or NULL */, double lower, double upper,
                    double damping, double stiffness, double armature, size_t *id);
 /* rest: where the spring is relaxed. friction: dry friction (N or N m). Not for free joints. */
 int rl_model_joint_passive(rl_model *, size_t joint, double rest, double friction);
-/* size: sphere {r}, capsule {r, half length along z}, box {half x, half y, half z}. */
+/* Two geoms that touch have the friction sqrt(a * b) and the larger bounce of the two.
+ * size: sphere {r}, capsule {r, half length along z}, box {half x, half y, half z}. */
 int rl_model_geom(rl_model *, size_t body, int shape, const double size[3],
                   const double position[3] /* or NULL */, const double quaternion[4] /* or NULL */,
                   double mass, double friction, double bounce /* 0..1 */, const float color[3] /* or NULL */, int collide,
@@ -79,10 +84,15 @@ int rl_model_hull(rl_model *, size_t body, const double *points, size_t count, s
                   size_t *id);
 /* Let two geoms collide. After the first call, only pairs given this way do. */
 int rl_model_pair(rl_model *, size_t geom_a, size_t geom_b, double friction);
+/* Heights in ny rows of nx values, `cell` apart: heights[iy * nx + ix]. (x, y) is where the first one is. */
 int rl_model_terrain(rl_model *, size_t nx, size_t ny, double cell, double x, double y,
                      const float *heights, size_t heights_len);
+/* drive: RL_FORCE gives a force of gain * control, RL_POSITION a spring of stiffness gain that pulls to control, a
+ * position of the joint. Neither gives more than max_force. */
 int rl_model_actuator(rl_model *, size_t joint, int drive, double gain, double max_force,
                       size_t *id);
+/* Let an actuator also pull with -damping times the speed of its joint. All of it together stays within max_force. */
+int rl_model_actuator_damping(rl_model *, size_t id, double damping);
 void rl_model_free(rl_model *);
 
 enum {
@@ -92,7 +102,7 @@ enum {
     RL_BODY_QUATERNION = 3,       /* bodies x 4 */
     RL_BODY_LINEAR_VELOCITY = 4,  /* bodies x 3, at the body origin, world frame */
     RL_BODY_ANGULAR_VELOCITY = 5, /* bodies x 3, world frame */
-    RL_BODY_CONTACT_FORCE = 6,    /* bodies x 3, world frame, mean over the last step */
+    RL_BODY_CONTACT_FORCE = 6,    /* bodies x 3, world frame, mean over the last rl_sim_step, all substeps */
     RL_ACTUATORS = 7              /* rl_sim_width only */
 };
 int rl_sim_create(const rl_model *, size_t count, size_t threads, rl_sim **out);
@@ -108,7 +118,7 @@ int rl_gpu_name(const rl_gpu_engine_t *engine, char *out, size_t out_len);
 size_t rl_sim_width(const rl_sim *, int field); /* values per simulation */
 int rl_sim_step(rl_sim *, const double *ctrl, size_t ctrl_len, size_t substeps);
 int rl_sim_read(const rl_sim *, int field, double *out, size_t out_len);
-/* Rotate n vectors (x, y, z) in place by n quaternions (w, x, y, z), or back if `back` is not 0. */
+/* Rotate n vectors (x, y, z) in place by n quaternions (w, x, y, z) of any length above 0, or back if `back` is not 0. */
 int rl_rotate(const double *q, size_t q_len, double *v, size_t v_len, int back);
 /* Force on `body` from `other`, mean over the last step, world frame: count x 3. */
 int rl_sim_contact(const rl_sim *, size_t body, size_t other, double *out, size_t out_len);
@@ -124,12 +134,13 @@ int rl_sim_place(rl_sim *, const uint8_t *mask, size_t mask_len, size_t body, co
    until changed or rl_sim_write. velocities: count x bodies x 6, linear(3) and angular(3), world
    frame; zero for all other bodies. */
 int rl_sim_move(rl_sim *, const double *velocities, size_t velocities_len);
-/* Persistent external force(3) and torque(3) per body, world frame. */
+/* External force(3) and torque(3) per body, world frame, until changed. rl_sim_write ends it in the copies it writes. */
 int rl_sim_wrench(rl_sim *, const double *wrench, size_t wrench_len);
 void rl_sim_free(rl_sim *);
 
 /* ---- Learning. Every 0 in rl_config means the default, also seed (1) and entropy; for no entropy bonus at
- * all give 1e-30. threads = 0 uses all cores. ---- */
+ * all give 1e-30. threads = 0 uses all cores.
+ * The usual sizes are 64 envs and a horizon of 64. ---- */
 typedef struct {
     size_t envs, horizon, epochs, minibatches, hidden_units, hidden_layers, threads;
     uint64_t seed;
@@ -138,7 +149,7 @@ typedef struct {
 
 typedef struct {
     double iteration, total_steps, reward_per_step, episode_return, episode_length, kl,
-        learning_rate, std, level, sim_seconds, learn_seconds;
+        learning_rate, std, level /* of difficulty; nan without levels */, sim_seconds, learn_seconds;
 } rl_stats;
 
 /* Your loop: horizon times { act, step your environments, record }, then update. */
@@ -148,6 +159,7 @@ int rl_learner_create(size_t obs_dim, size_t act_dim, const rl_config * /* or NU
 int rl_learner_create_choices(size_t obs_dim, const size_t *choices, size_t heads,
                               const rl_config * /* or NULL */, rl_learner **out);
 int rl_learner_size(const rl_learner *, size_t *envs, size_t *horizon);
+/* Actions scatter around the best one and may go beyond -1..1: cut them in your environment. */
 int rl_learner_act(rl_learner *, const float *obs, size_t obs_len, float *actions,
                    size_t actions_len);
 int rl_learner_record(rl_learner *, const float *reward, const uint8_t *terminated,
@@ -159,11 +171,11 @@ int rl_learner_update(rl_learner *, const float *next_obs, size_t next_obs_len, 
    thousand environments. */
 int rl_learner_use_gpu(rl_learner *, const rl_gpu_engine_t *engine);
 int rl_learner_save(const rl_learner *, const char *path);
-int rl_learner_resume(rl_learner *, const char *path);
+int rl_learner_resume(rl_learner *, const char *path /* a file or a run folder */);
 int rl_learner_policy(const rl_learner *, rl_policy **out);
 void rl_learner_free(rl_learner *);
 
-int rl_policy_load(const char *path, rl_policy **out);
+int rl_policy_load(const char *path /* a file or a run folder */, rl_policy **out);
 /* Write an ONNX model: input "obs", output "action", both with one row per observation. */
 int rl_policy_export(const rl_policy *, const char *path);
 int rl_policy_size(const rl_policy *, size_t *obs_dim, size_t *act_dim);
@@ -174,7 +186,8 @@ void rl_policy_free(rl_policy *);
 typedef struct {
     rl_config config;
     size_t iterations;
-    const char *dir, *resume;
+    const char *dir;    /* an earlier run there is kept under other names */
+    const char *resume; /* a policy file or a run folder */
     const char *live;   /* port, or address:port; NULL for none */
     const char *record; /* "off", "replay", "video", "both" */
     size_t record_every;
@@ -189,7 +202,9 @@ int rl_train(const char *task, const rl_train_options * /* or NULL */, rl_report
 int rl_recorder_create(const rl_sim *, double fps, const char *title,
                        double distance /* of the camera; 0 for the default */, rl_recorder **out);
 int rl_recorder_create_env(const rl_env *, const char *title, rl_recorder **out);
-int rl_recorder_push(rl_recorder *, const rl_sim *, size_t index, const double focus[3],
+/* Camera: angle around z (usually -1), angle above the ground (0.3), both in radians, and distance (m), where 0 keeps it. */
+int rl_recorder_look(rl_recorder *, double yaw, double pitch, double distance);
+int rl_recorder_push(rl_recorder *, const rl_sim *, size_t index, const double focus[3] /* or NULL */,
                      const double goal[3] /* or NULL */);
 int rl_recorder_push_env(rl_recorder *, const rl_env *, size_t index);
 int rl_recorder_save_html(const rl_recorder *, const char *path);
@@ -203,6 +218,7 @@ int rl_live_create(const char *at, const char *title, const char *curves, uint16
 int rl_live_point(const rl_live *, size_t iteration, const double *rewards, size_t count);
 int rl_live_wanted(const rl_live *, size_t iteration);
 int rl_live_clip(const rl_live *, size_t iteration, const rl_recorder *);
+/* Say that the training has ended. Waits up to 5 s for a browser that is watching to hear of it. */
 int rl_live_done(const rl_live *);
 void rl_live_free(rl_live *);
 

@@ -2,7 +2,7 @@
 
 use crate::hull::Hull;
 use crate::math::*;
-use crate::tree::Tree;
+use crate::tree::{Tree, COAST};
 use crate::terrain::Terrain;
 use std::sync::Arc;
 
@@ -250,11 +250,32 @@ pub enum Drive {
     Position { kp: f64 },
 }
 
+/// A joint whose spring and servos may be too stiff for the time step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shaky {
+    pub joint: usize,
+    /// Stiffness times the time step squared. 0 if it is never too stiff.
+    pub pull: f64,
+    pub tree: usize,
+    /// From where on its tree looks ahead: `MOST`, or `VARIED` of it if the inertia changes with the pose.
+    pub most: f64,
+    /// What it may have of `most` once that is used up: the same for all in its tree.
+    pub share: f64,
+}
+
+impl Shaky {
+    /// Steps are stable up to 4.
+    pub const MOST: f64 = 3.0;
+    pub const VARIED: f64 = 1.0 / 3.0;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Actuator {
     pub joint: usize,
     pub drive: Drive,
     pub max_force: f64,
+    /// Force against the speed of the joint, per unit of speed. Together with the rest it stays within `max_force`.
+    pub damping: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -266,6 +287,14 @@ pub enum Integrator {
     /// Damping is explicit, so stiff drives need a small `dt`.
     Rk4,
 }
+
+/// Joints that turn less than the first of these in a step need no look at what their motion does to them, and those that
+/// turn further than the second always do. In rad.
+pub const SLOW: f64 = 0.02;
+pub const HURRY: f64 = 0.25;
+
+/// The parts of robots and what they hit are looked at within a step if they are thinner than the way at this speed. In m/s.
+const RUSH: f64 = 50.0;
 
 /// Are two geoms looked at again where a step ends, if they move fast?
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -286,6 +315,20 @@ pub struct Spin {
     /// Change of each speed per product of the other two (Euler's equations): (I2 - I3) / I1, and so on. Zero
     /// where all moments are equal.
     pub rates: V3,
+}
+
+/// A free body with others on joints, which fly together. With an armature on it they have more inertia than mass, and no
+/// center that flies by itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Floater {
+    /// Its first coordinate.
+    pub root: usize,
+    pub per_mass: f64,
+    /// What damping adds to its rows of the mass matrix.
+    pub drag: f64,
+    pub bodies: Vec<usize>,
+    /// Coordinates, and how many of the first three of the free body are above each.
+    pub dofs: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -318,6 +361,8 @@ pub struct Model {
     pub(crate) row_dofs: Vec<u32>,
     /// Which tree of joints each coordinate belongs to, and the number of trees.
     pub(crate) dof_tree: Vec<u32>,
+    /// Joints with springs or servos that may be too stiff for the time step in some pose: see `Tree::hold`.
+    pub shaky: Vec<Shaky>,
     pub(crate) trees: usize,
     /// Free joints of bodies that carry no other joint.
     pub loose: Vec<usize>,
@@ -326,6 +371,16 @@ pub struct Model {
     /// How those bodies turn by themselves, and which bodies are parts of them.
     pub spins: Vec<Spin>,
     pub spinning: Vec<bool>,
+    /// Is there any joint behind another one? What turns about a single one keeps its speed by itself.
+    pub chained: bool,
+    /// Its coordinates that turn, and the squares of `SLOW` and `HURRY` as speeds.
+    pub turning: Vec<usize>,
+    /// Free bodies with others on joints.
+    pub floaters: Vec<Floater>,
+    pub(crate) slow: f64,
+    pub(crate) hurry: f64,
+    /// The one of `COAST` that this world gets.
+    pub coast: f64,
     /// For the geoms of these bodies: which of `spins`, and the pose in its first body.
     pub(crate) geom_flight: Vec<Option<(usize, Pose)>>,
     /// Coordinates of the joints with dry friction, which always take part in the solver. Then where
@@ -344,6 +399,14 @@ pub struct Model {
     pub(crate) live_geoms: Vec<usize>,
     /// Of each pair: do both have edges, and are they on free bodies? One may be a plane, or stand still.
     pub(crate) pair_flies: Vec<Flies>,
+    /// Geoms on joints that a loose body may meet: geom, and how far its points are from its middle.
+    pub(crate) links: Vec<(usize, f64)>,
+    /// The square of the speed of any part of `links` is at most this times twice the kinetic energy.
+    pub(crate) links_agile: f64,
+    /// The bodies they are on, and all that carry those, from the root on.
+    pub(crate) link_bodies: Vec<usize>,
+    /// For each geom, its pairs that do not say `Flies::No`.
+    pub(crate) pairs_of: Vec<Vec<u32>>,
     /// Those that say `Flies::WhenHit`.
     pub(crate) pairs_when_hit: Vec<u32>,
     /// The moving geoms of those pairs, and those that can touch a plane: which of `spins` they belong to, and the largest distance of their points
@@ -387,11 +450,18 @@ impl Model {
             dof_block: vec![],
             row_at: vec![],
             dof_tree: vec![],
+            shaky: vec![],
             trees: 0,
             loose: vec![],
             loose_com: vec![],
             spins: vec![],
             spinning: vec![],
+            chained: false,
+            turning: vec![],
+            floaters: vec![],
+            slow: 0.0,
+            hurry: 0.0,
+            coast: COAST[0],
             geom_flight: vec![],
             row_dofs: vec![],
             dry: vec![],
@@ -403,6 +473,10 @@ impl Model {
             pair_reach: vec![],
             live_geoms: vec![],
             pair_flies: vec![],
+            links: vec![],
+            links_agile: 0.0,
+            link_bodies: vec![],
+            pairs_of: vec![],
             pairs_when_hit: vec![],
             flying: vec![],
             nq: 0,
@@ -467,7 +541,7 @@ impl Model {
     pub fn actuator(&mut self, joint: usize, drive: Drive, max_force: f64) -> usize {
         assert!(joint < self.joints.len(), "joint {joint} does not exist");
         assert!(self.joints[joint].kind != JointKind::Free, "free joints cannot be actuated");
-        self.actuators.push(Actuator { joint, drive, max_force });
+        self.actuators.push(Actuator { joint, drive, max_force, damping: 0.0 });
         self.actuators.len() - 1
     }
 
@@ -625,8 +699,9 @@ impl Model {
         }
         for j in &self.joints {
             let ok = subtree[j.body] > 0.0 || (j.armature > 0.0 && j.kind != JointKind::Free);
-            assert!(ok, "body {} moves but has no mass; give a geom mass or call set_mass", j.body);
+            assert!(ok, "body {} moves but has no mass; give a geom mass or set that of the body", j.body);
         }
+        self.find_shaky();
         if let Some(d) = Tree::<f64>::idle_coordinate(&self) {
             panic!(
                 "body {} has a joint that moves nothing on its own; remove a joint that repeats another, or give the \
@@ -644,7 +719,7 @@ impl Model {
             own.retain(|p| moving(p.0) || moving(p.1));
             self.pairs.extend(own.iter().map(|p| (p.0, p.1)));
             self.pair_friction.extend(own.iter().map(|p| p.2));
-            self.find_reach();
+        self.find_reach();
             return self;
         }
         for a in 0..self.geoms.len() {
@@ -706,7 +781,137 @@ impl Model {
         Some(Spin { joint, com, axes, rates: if round { V3::ZERO } else { rates } })
     }
 
+    /// Are there geoms that are looked at again where a step ends, if they move fast?
+    pub(crate) fn any_fast(&self) -> bool {
+        !self.flying.is_empty() || !self.links.is_empty()
+    }
+
+    /// Could two geoms, neither of them loose, get through each other within a step? Not if they are thicker than the way at
+    /// `RUSH`. The parts of one robot are not looked at, nor is the ground below it.
+    pub fn robots_may_pass(&self, a: usize, b: usize) -> bool {
+        let tree = |g: usize| self.body_last_dof[self.geoms[g].body].map(|d| self.dof_tree[d]);
+        let [sa, sb] = [a, b].map(|g| &self.geoms[g].shape);
+        let solid = |s: &Shape| !matches!(s, Shape::Plane | Shape::Terrain);
+        solid(sa) && solid(sb) && tree(a) != tree(b) && 2.0 * (sa.inner_radius() + sb.inner_radius()) < RUSH * self.dt
+    }
+
+    /// Does the second geom, one on joints, bounce off the first one, a plane?
+    pub fn robot_bounces(&self, a: usize, b: usize) -> bool {
+        let (ga, gb) = (&self.geoms[a], &self.geoms[b]);
+        matches!(ga.shape, Shape::Plane) && ga.bounce.max(gb.bounce) > 0.0 && !self.spinning[gb.body] && !(ga.body == WORLD && self.stays_level(gb.body, ga.local.q.rotate(V3::Z)))
+    }
+
+    /// The same for anything that stands still. Where gravity gives a body no speed, there is none to take back.
+    pub fn robot_bounces_off(&self, a: usize, b: usize) -> bool {
+        let (ga, gb) = (&self.geoms[a], &self.geoms[b]);
+        let solid = !matches!(ga.shape, Shape::Plane | Shape::Terrain);
+        self.robot_bounces(a, b)
+            || solid && ga.bounce.max(gb.bounce) > 0.0 && self.body_last_dof[ga.body].is_none()
+                && self.body_last_dof[gb.body].is_some() && !self.spinning[gb.body] && !self.stays_level(gb.body, self.gravity)
+    }
+
+    /// Does a body only slide across this direction, so that its height never changes?
+    fn stays_level(&self, body: usize, up: V3) -> bool {
+        // From the body to the world: each axis turns with the poses of the bodies that it hangs on.
+        let (mut axes, mut b) = (vec![], body);
+        while b != WORLD {
+            for j in self.joints.iter().filter(|j| j.body == b) {
+                if j.kind != JointKind::Slide {
+                    return false;
+                }
+                axes.push(j.axis);
+            }
+            axes.iter_mut().for_each(|x| *x = self.bodies[b].local.q.rotate(*x));
+            b = self.bodies[b].parent;
+        }
+        axes.iter().all(|x| x.dot(up).abs() < 1e-9)
+    }
+
+    /// See `Tree::coast`.
+    fn find_turning(&mut self) {
+        self.floaters = self.joints.iter().filter(|j| j.kind == JointKind::Free && !self.spinning[j.body] && j.armature == 0.0).map(|j| {
+            let own = |d: usize| self.tree_of(d) == self.tree_of(j.vadr);
+            let bodies: Vec<usize> = (1..self.bodies.len()).filter(|&b| self.body_last_dof[b].is_some_and(own)).collect();
+            Floater {
+                root: j.vadr,
+                drag: self.dt * j.damping,
+                per_mass: 1.0 / bodies.iter().map(|&b| self.bodies[b].mass).sum::<f64>(),
+                dofs: (0..self.nv).filter(|&d| own(d)).map(|d| (d, (d - j.vadr).min(3))).collect(),
+                bodies,
+            }
+        }).collect();
+        self.turning = (0..self.nv).filter(|&d| !self.spinning[self.dof_body[d]] && self.turns(d)).collect();
+        // The joints that let a loose or planar body move have no damping: its robot loses energy in the others.
+        let base = |j: &Joint| {
+            let slides = self.joints.iter().any(|k| k.body == j.body && k.kind != JointKind::Hinge);
+            self.bodies[j.body].parent == WORLD && slides
+        };
+        let loses = |j: &Joint| base(j) || j.damping > 0.0 || j.friction > 0.0;
+        self.coast = COAST[!self.joints.iter().all(loses) as usize];
+        (self.slow, self.hurry) = ((SLOW / self.dt).powi(2), (HURRY / self.dt).powi(2));
+    }
+
+    /// Is this the coordinate of a hinge, or of the turn of a free joint?
+    fn turns(&self, dof: usize) -> bool {
+        self.joints.iter().any(|j| match j.kind {
+            JointKind::Free => (j.vadr + 3..j.vadr + 6).contains(&dof),
+            JointKind::Hinge => j.vadr == dof,
+            JointKind::Slide => false,
+        })
+    }
+
+    /// The tree that a coordinate belongs to.
+    pub fn tree_of(&self, d: usize) -> usize {
+        self.dof_tree[d] as usize
+    }
+
+    fn find_shaky(&mut self) {
+        let kp = |a: &Actuator| if let Drive::Position { kp } = a.drive { kp.max(0.0) } else { 0.0 };
+        let square = self.dt * self.dt;
+        let mut all: Vec<Shaky> = vec![];
+        for (joint, j) in self.joints.iter().enumerate().filter(|(_, j)| j.kind != JointKind::Free) {
+            let pull = square * (j.stiffness.max(0.0) + self.actuators.iter().filter(|a| a.joint == joint).map(kp).sum::<f64>());
+            let damped = self.actuators.iter().any(|a| a.joint == joint && a.damping > 0.0);
+            if pull > 0.0 || damped {
+                all.push(Shaky { joint, pull, tree: self.dof_tree[j.vadr] as usize, most: 0.0, share: 0.0 });
+            }
+        }
+        // Armature and damping alone may be enough in every pose: the mass matrix less those is never negative.
+        let mut most = vec![0.0; self.trees];
+        let mut count = vec![0; self.trees];
+        for s in &all {
+            let j = &self.joints[s.joint];
+            if s.pull > 0.0 {
+                most[s.tree] += s.pull / (j.armature + 0.5 * self.dt * j.damping).abs();
+                count[s.tree] += 1;
+            }
+        }
+        // Whether a damped motor reaches its limit depends on what it moves, too.
+        let damped = |s: &Shaky| self.actuators.iter().any(|a| a.joint == s.joint && a.damping > 0.0);
+        let mut from = vec![Shaky::MOST; self.trees];
+        for b in 1..self.bodies.len() {
+            let chain = self.chain(b);
+            if chain.len() > 1 && !self.spinning[b] && chain.iter().any(|&d| self.turns(d as usize)) {
+                from[self.dof_tree[chain[0] as usize] as usize] = Shaky::VARIED * Shaky::MOST;
+            }
+        }
+        all.retain(|s| most[s.tree] > from[s.tree] || damped(s));
+        for s in &mut all {
+            s.most = from[s.tree];
+            s.share = s.most / count[s.tree].max(1) as f64;
+            if most[s.tree] <= s.most {
+                s.pull = 0.0;  // Only its motor needs a look.
+            }
+        }
+        self.shaky = all;
+    }
+
     fn find_reach(&mut self) {
+        self.find_turning();
+        self.chained = (1..self.bodies.len()).any(|b| {
+            let chain = self.chain(b);
+            chain.len() > 1 && !self.spinning[b] && chain.iter().any(|&d| self.turns(d as usize))
+        });
         // Planes come first: what looks for contacts with them relies on that.
         let flat = |g: usize| matches!(self.geoms[g].shape, Shape::Plane);
         let mut pairs: Vec<_> = self.pairs.iter().zip(&self.pair_friction)
@@ -724,14 +929,26 @@ impl Model {
         live.dedup();
         let edged = |g: usize| matches!(self.geoms[g].shape, Shape::Box { .. } | Shape::Hull(_));
         let flies = |g: usize| self.geom_flight[g].is_some();
-        let known = |g: usize| edged(g) && (flies(g) || self.geoms[g].body == WORLD || self.stands_still(self.geoms[g].body));
+        let solid = |g: usize| !matches!(self.geoms[g].shape, Shape::Plane | Shape::Terrain);
+        let known = |g: usize| solid(g) && (flies(g) || self.geoms[g].body == WORLD || self.stands_still(self.geoms[g].body));
         let flat = |g: usize| matches!(self.geoms[g].shape, Shape::Plane);
+        let hilly = |g: usize| matches!(self.geoms[g].shape, Shape::Terrain);
         let of = |(a, b): (usize, usize)| match () {
             _ if flat(a) && flies(b) && !edged(b) => Flies::WhenHit,
             _ if (flat(a) || known(a)) && known(b) && (flies(a) || flies(b)) => Flies::Yes,
+            _ if solid(a) && solid(b) && (flies(a) || flies(b)) => Flies::Yes,
+            _ if self.robots_may_pass(a, b) => Flies::Yes,
+            _ if hilly(a) && flies(b) || hilly(b) && flies(a) => Flies::Yes,
             _ => Flies::No,
         };
-        self.pair_flies = self.pairs.iter().map(|&pair| of(pair)).collect();
+        let jointed: Vec<bool> = (0..self.geoms.len()).map(|g| solid(g) && !known(g)).collect();
+        let pair_flies = self.pairs.iter().map(|&pair| of(pair)).collect();
+        self.pair_flies = pair_flies;
+        self.pairs_of = vec![vec![]; self.geoms.len()];
+        for (i, &(a, b)) in self.pairs.iter().enumerate().filter(|(i, _)| self.pair_flies[*i] != Flies::No) {
+            self.pairs_of[a].push(i as u32);
+            self.pairs_of[b].push(i as u32);
+        }
         self.pairs_when_hit = (0..self.pairs.len()).filter(|&i| self.pair_flies[i] == Flies::WhenHit).map(|i| i as u32).collect();
         self.flying = (0..self.geoms.len())
             .filter(|&g| {
@@ -743,6 +960,31 @@ impl Model {
                 Some((g, k, (pose.p - self.spins[k].com).norm() + radius(g)))
             })
             .collect();
+        self.links = (0..self.geoms.len())
+            .filter(|&g| jointed[g])
+            .filter(|&g| {
+                // What bounces off a plane has to find it before it is there.
+                let bounces = |a: usize, b: usize| b == g && self.robot_bounces(a, b);
+                self.pairs.iter().zip(&self.pair_flies).any(|(&(a, b), &x)| x == Flies::Yes && (a == g || b == g) || bounces(a, b))
+            })
+            .map(|g| (g, radius(g)))
+            .collect();
+        self.links_agile = self.links.iter().map(|&(g, r)| {
+            let (g, b) = (&self.geoms[g], &self.bodies[self.geoms[g].body]);
+            let i = b.inertia.principal().1;
+            let arm = (g.local.p - b.com).norm() + crate::tree::SPIN_SPARE * r;
+            // (u + w arm)^2 <= (1 / m + arm^2 / I) (m u^2 + I w^2)
+            1.0 / b.mass + arm * arm / i.x.min(i.y).min(i.z)
+        }).fold(0.0, f64::max);
+        let mut on = vec![false; self.bodies.len()];
+        for &(g, _) in &self.links {
+            let mut b = self.geoms[g].body;
+            while b != WORLD {
+                on[b] = true;
+                b = self.bodies[b].parent;
+            }
+        }
+        self.link_bodies = (0..self.bodies.len()).filter(|&b| on[b]).collect();
         self.live_geoms = live;
     }
 }
