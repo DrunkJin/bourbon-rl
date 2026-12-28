@@ -81,6 +81,20 @@ jobs:
               apt-get install -yqq mesa-vulkan-drivers libvulkan1 python3-pytest python3-numpy ffmpeg > /dev/null
               python3 -c "import bourbon; print(bourbon.gpu_name())"
               python3 -m pytest -p no:cacheprovider python/tests/test_gpu.py --durations 5'
+      # Mesa from MSYS2, which these machines have. Its driver has to be in the registry: for administrators, as here, the
+      # loader of Vulkan ignores VK_DRIVER_FILES.
+      - name: GPU programs on a driver that imitates a chip (Vulkan on Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          BOURBON_GPU_SOFTWARE: 1
+        run: |
+          C:/msys64/usr/bin/pacman.exe -Sy --noconfirm mingw-w64-ucrt-x86_64-mesa mingw-w64-ucrt-x86_64-vulkan-loader
+          cp /c/msys64/ucrt64/bin/vulkan-1.dll /c/Windows/System32/
+          export PATH="$PATH:/c/msys64/ucrt64/bin"
+          powershell -Command "New-Item -Force -Path HKLM:\SOFTWARE\Khronos\Vulkan\Drivers | Out-Null; New-ItemProperty -Force -Path HKLM:\SOFTWARE\Khronos\Vulkan\Drivers -Name 'C:\msys64\ucrt64\share\vulkan\icd.d\lvp_icd.x86_64.json' -Value 0 -PropertyType DWord | Out-Null"
+          python -c "import bourbon; n = bourbon.gpu_name(); print(n); assert 'Vulkan' in n"
+          python -m pytest python/tests/test_gpu.py --durations 5
       - name: C and C++ examples
         if: runner.os != 'Windows'
         run: |

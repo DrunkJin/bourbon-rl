@@ -320,8 +320,8 @@ Seconds per training iteration of [hound.py](examples/hound.py) on the M1 (128 x
   run on the CPU.
 - **Tested on an Apple M1 and, through CUDA, on an NVIDIA Tesla T4.** On the T4 only the checks of the
   [Kaggle notebook](https://www.kaggle.com/code/cocoyachi/bourbon-rl-build-train-and-test-a-simulator)
-  ran, not the whole test suite. Vulkan passes the tests on a driver for Linux that
-  imitates a chip on the processor, but has not run on a real one, nor on Windows. There is no comparison with other GPU simulators yet.
+  ran, not the whole test suite. Vulkan passes the tests on Linux and
+  Windows with a driver that imitates a chip on the processor, but has not run on a real one. There is no comparison with other GPU simulators yet.
 - The virtual chip of a Mac in a virtual machine does not build the program for heaps of many contacts, and an error says so.
   On ARM, Mesa's `llvmpipe` 25.2, which imitates a chip on the processor, can crash; newer versions do not.
 
