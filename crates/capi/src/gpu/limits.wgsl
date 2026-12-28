@@ -77,6 +77,11 @@ fn work_limits() {
         parts[ti[TREE + ti[LIMITS + 4u * ljoint[l] + 2u]]].x -= llam[l].x * lwant[l];
     }
 }
+fn find_hits_of_limits() {
+    for (var l = 0u; l < nl; l++) {
+        if llam[l].x != 0.0 { hit_tree[ti[TREE + ti[LIMITS + 4u * ljoint[l] + 2u]]] = true; }
+    }
+}
 fn shrink_limits() {
     for (var l = 0u; l < nl; l++) { llam[l].x *= parts[ti[TREE + ti[LIMITS + 4u * ljoint[l] + 2u]]].x; }
 }

@@ -488,6 +488,19 @@ var<private> tied: array<u32, NTREE>;
 var<private> gains: array<bool, NTREE>;
 var<private> room: array<f32, NTREE>;
 fn tree_of(body: u32) -> u32 { return ti[TREE + ti[ti[CHAIN + 2u * body]]]; }
+/// Which trees any impulse of this step acted on.
+fn find_hits() {
+    hit_tree = array<bool, NTREE>();
+    for (var c = 0u; c < nc; c++) {
+        if all(lam[c] == vec3f()) { continue; }
+        let pair = PAIRS + 8u * cpair_of(c);
+        for (var k = 2u; k < 4u; k++) {
+            let body = ti[pair + k];
+            if ti[CHAIN + 2u * body + 1u] != 0u { hit_tree[tree_of(body)] = true; }
+        }
+    }
+    find_hits_of_limits();
+}
 fn first_tied(tree: u32) -> u32 {
     var t = tree;
     while tied[t] != t { t = tied[t]; }
@@ -978,15 +991,15 @@ fn main_step(@builtin(global_invocation_id) id: vec3u) {
             if WATCHED { if look_out() { v = before; rewind(); break; } }
         } else { dynamics(false); }
         advance(false);
-        if COASTS && (struck > 0.0 || flies) { left -= 1u; break; }
+        if COASTS && (any_struck() || flies) { left -= 1u; break; }
         if COASTS && NFLOAT > 0u { settle_flight(); }
     }
     store();
     outputs();
     // Half a step more stands for chains that were struck, or fly with fast joints.
-    let hit = COASTS && (struck > 0.0 || flies);
+    let hit = COASTS && (any_struck() || flies);
     if hit { for (var k = 0u; k < 3u * NFLOAT; k++) { outp[(FLIGHTS + k) * par.n + env] = flight[k / 3u][k % 3u]; } }
-    outp[STRUCK * par.n + env] = select(0.0, struck, hit);
+    store_struck(hit);
     outp[LEFT * par.n + env] = f32(left) + select(0.0, 0.5, hit);
 }
 

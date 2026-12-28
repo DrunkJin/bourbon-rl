@@ -161,6 +161,56 @@ def test_robots_bounce_as_high_next_to_a_base_that_moves(device):
     assert np.abs((top - .1) / (q[:, 2] - .1) - .25).max() < .005
 
 
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+@pytest.mark.parametrize("case", ["other-moves", "starts", "stops"])
+def test_what_hangs_on_a_base_does_not_sink_into_the_ground(device, case):
+    # At 4 m/s it goes 40 mm in a step, and starts 20 mm above the ground.
+    w = bb.World(dt=.01, gravity=(0, 0, 0))
+    a = w.body("a", at=(0, 0, 1)).box((.2, .2, .1), mass=1, collide=False)
+    a.body("s", at=(0, 0, 0)).slide("z", axis="z").sphere(.05, mass=1, bounce=.8)
+    w.body("b", at=(50, 0, 1)).box((1, 1, .1), mass=1)
+    s = bb.Sim(w, 1, device=device)
+
+    def move(body, speed):
+        x = np.zeros((1, s.nb, 6))
+        x[0, s.bodies[body], 2] = speed
+        s.move(x)
+    s.write([True], [[-.93 if case != "stops" else -.89]], [[-4]])
+    if case == "other-moves":
+        move("b", 1)
+    else:
+        move("a", 4)
+    if case == "stops":
+        s.step()
+        assert abs(s.read("linear")[0, s.bodies["s"], 2] + 4) < 1e-4
+        move("a", 0)
+    s.step()
+    height, speed = s.read("position")[0, s.bodies["s"], 2], s.read("linear")[0, s.bodies["s"], 2]
+    assert height > .049 and abs(speed - 3.2) < 1e-3, (height, speed)
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_a_robot_that_is_hit_does_not_slow_down_another(device):
+    # The energy that chains may have after a hit was once counted for all robots of a world together.
+    out = []
+    for high in (5, 0):
+        w = bb.World(dt=.01)
+        for name, x, z in (("a", 0, .8 + high), ("b", 20, .8)):
+            b = w.body(name, at=(x, 0, z)).hinge(f"{name}h", axis="y")
+            for i in range(3):
+                if i:
+                    b = b.body(f"{name}{i}", at=(.3, 0, 0)).hinge(f"{name}j{i}", axis="y")
+                b.capsule((0, 0, 0), (.3, 0, 0), radius=.02, mass=1 / 3**i, bounce=.5, friction=0, collide=name == "a")
+        s, r = bb.Sim(w, 256, device=device), np.random.default_rng(0)
+        q, v = r.normal(0, .5, (256, 6)), np.c_[r.normal(0, 30, (256, 3)), r.normal(0, 3, (256, 3))]
+        s.write(np.ones(256, bool), q, v)
+        s.step(substeps=30)
+        out.append(s.read("v")[:, 3:])
+    # It was 1 rad/s in the median and up to 30 on the graphics chip. What is left: next to a fast chain all are followed more closely.
+    off = np.abs(out[0] - out[1]).max(1)
+    assert np.median(off) < .01 and off.max() < 1, (np.median(off), off.max())
+
+
 @pytest.mark.parametrize("stiffness", [0, 1000])
 def test_floating_chains_keep_their_momentum(stiffness):
     # The same speeds of joints have another momentum in another pose.

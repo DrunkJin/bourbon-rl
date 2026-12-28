@@ -161,7 +161,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     let mut floats: Vec<f32> = vec![];
     // Bodies on joints that a loose body, one of another robot, or something fixed may meet. They get flights as well, behind those of the loose bodies.
     let spin_of = |b: usize| m.spins.iter().position(|s| m.joints[s.joint].body == b);
-    let jointed = |b: usize| !chains[b].is_empty() && spin_of(b).is_none() && !(extras.bases && still.contains(&m.root_of(b)));
+    let jointed = |b: usize| !chains[b].is_empty() && spin_of(b).is_none();
     let mut links: Vec<usize> = m.pairs.iter().flat_map(|&(a, b)| [(a, b), (b, a)])
         .filter(|&(a, b)| jointed(m.geoms[a].body) && (spin_of(m.geoms[b].body).is_some() || m.robots_may_pass(a, b) || m.robot_bounces_off(b, a)))
         .map(|(a, _)| m.geoms[a].body)
@@ -302,7 +302,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
     let move_at = nu + if extras.wrench { 6 * nb } else { 0 };
     let inputs = move_at + if extras.bases { 6 * still.len() } else { 0 };
     let struck_at = 13 * nb + 4 * touches.len() + 2 + m.nq + nv;
-    let flight_at = struck_at + 1;
+    let flight_at = struck_at + chained_trees(m).len().max(1);
     let afloat = floating(m).len();
     let left_at = flight_at + 3 * afloat;
     let outputs = left_at + 1;
@@ -339,7 +339,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
         ("NQ", m.nq), ("NV", nv), ("NW", nv.max(1)), ("NPAIRS", m.pairs.len()), ("MAXC", most), ("WIDTH", width),
         ("DEPTH", deepest), ("NBASE", 13 * still.len()), ("NTOUCH", touches.len()), ("CHAIN", 0),
         ("LROW", lrow), ("PAIRS", pairs), ("PAIRF", 0), ("GEOMS", geom_at), ("COUNT", count_at),
-        ("KEYS", key_at), ("BASES", bases_at), ("LEFT", left_at), ("STRUCK", struck_at), ("FLIGHTS", flight_at), ("NFLOAT", afloat), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb), ("STACKED", STACKED),
+        ("KEYS", key_at), ("BASES", bases_at), ("LEFT", left_at), ("STRUCK", struck_at), ("FLIGHTS", flight_at), ("NFLOAT", afloat), ("NCHAIN", chained_trees(m).len().max(1)), ("ITERATIONS", m.solver_iterations.div_ceil(PASSES).max(1)), ("TOUCHES", 13 * nb), ("STACKED", STACKED),
         ("PUSH_ITERATIONS", m.solver_iterations.div_ceil(4 * PASSES).max(1)),
         ("NLIMIT", limited.len()), ("NDRY", dry.len()), ("LIMITS", limit_at), ("LIMITF", limit_f), ("LWIDTH", limit_width),
         ("TREE", tree_at), ("LOOKS", looks), ("CIRCLES", 1), ("NSPIN", m.spins.len()), ("NFLIGHT", m.spins.len() + links.len()), ("NTREE", trees.iter().max().map_or(1, |t| t + 1)),
@@ -355,7 +355,7 @@ pub fn write(m: &Model, extras: Extras, contacts: Option<usize>) -> Result<Shade
          var<private> org: array<vec3f, {nb}>;\n\
          var<private> gp: array<vec3f, {}>;\nvar<private> gq: array<vec4f, {}>;\n\
          var<private> touch: array<vec4f, {}>;\n\
-         var<private> gone: array<f32, NW>;\nvar<private> arc: array<f32, NW>;\nvar<private> energy: f32;\nvar<private> enough: f32;\nvar<private> work: f32;\nvar<private> hasty: bool;\nvar<private> hurried: bool;\nvar<private> limited: bool;\nvar<private> struck: f32;\nvar<private> credit: f32;\nvar<private> unspent: f32;\n\
+         var<private> gone: array<f32, NW>;\nvar<private> arc: array<f32, NW>;\nvar<private> energy: f32;\nvar<private> enough: f32;\nvar<private> work: f32;\nvar<private> hasty: bool;\nvar<private> hurried: bool;\nvar<private> limited: bool;\nvar<private> struck: array<f32, NCHAIN>;\nvar<private> credit: array<f32, NCHAIN>;\nvar<private> unspent: array<f32, NCHAIN>;\nvar<private> energy_of: array<f32, NCHAIN>;\nvar<private> hit_tree: array<bool, NTREE>;\n\
          var<private> gain: array<f32, NW>;\nvar<private> aside: array<f32, NW>;\nvar<private> shift: array<f32, {}>;\nvar<private> flights: array<Flight, {}>;\n\
          var<private> base: array<f32, {}>;\n",
         m.nq.max(1), nonzero.max(1), geoms.len().max(1), geoms.len().max(1), touches.len().max(1), if bouncy(m) { nv.max(1) } else { 1 }, (m.spins.len() + links.len()).max(1),
@@ -461,6 +461,14 @@ fn floating(m: &Model) -> Vec<(usize, usize, f64)> {
     }).collect()
 }
 
+/// Trees of bodies on joints, without loose bodies.
+fn chained_trees(m: &Model) -> Vec<usize> {
+    let mut trees: Vec<usize> = (0..m.nv).filter(|&d| !m.spinning[m.dof_body[d]]).map(|d| m.tree_of(d)).collect();
+    trees.sort_unstable();
+    trees.dedup();
+    trees
+}
+
 /// Can anything bounce?
 fn bouncy(m: &Model) -> bool {
     m.geoms.iter().any(|g| g.bounce > 0.0)
@@ -497,6 +505,7 @@ fn need_limits() -> f32 { return 0.0; }
 fn part_limits() -> vec2f { return vec2f(); }
 fn keep_limits() {}
 fn take_back_limits() {}
+fn find_hits_of_limits() {}
 ";
 
 /// Pick the collision routine of a pair of shapes; the normal points from the first to the second.
@@ -672,7 +681,7 @@ impl Writer<'_> {
             }
         }
         if self.coasts() {
-            s.push_str("    let own = select(1.0, 0.0, coasting); energy = 0.0; work = 0.0; credit = 0.0; unspent = 0.0;\n");
+            s.push_str("    let own = select(1.0, 0.0, coasting); energy = 0.0; work = 0.0; credit = array<f32, NCHAIN>(); unspent = credit;\n");
         }
         self.kinematics(s, true, true);
         for (i, g) in geoms.iter().enumerate() {
@@ -843,14 +852,27 @@ impl Writer<'_> {
             writeln!(s, "    w[{k}] = g{k} + {};", seen("v")).unwrap();
             if coasts && self.extras.coast {
                 // What the motion by itself changes is no change of the energy.
-                writeln!(s, "    if coasting {{ let own{k} = {}; credit += own{k} * (own{k} - 2.0 * w[{k}]); }}", seen("gone")).unwrap();
+                writeln!(s, "    if coasting {{ let own{k} = {}; credit[{}] += own{k} * (own{k} - 2.0 * w[{k}]); }}", seen("gone"), self.chain_tree(k)).unwrap();
                 if !m.spinning[m.dof_body[k]] {
-                    writeln!(s, "    if coasting {{ let still{k} = {} - w[{k}]; unspent += still{k} * still{k}; }}", seen("gone")).unwrap();
+                    writeln!(s, "    if coasting {{ let still{k} = {} - w[{k}]; unspent[{}] += still{k} * still{k}; }}", seen("gone"), self.chain_tree(k)).unwrap();
                 }
             }
         }
         if self.coasts() {
             self.hasty(s);
+        }
+        // A base that starts or stops does so at once, not as forces do it that act through the step.
+        if bouncy(m) && self.extras.bases {
+            for (i, b) in self.still.iter().enumerate() {
+                let dofs: Vec<usize> = (0..m.nv).filter(|&d| m.root_of(m.dof_body[d]) == *b).collect();
+                if dofs.is_empty() {
+                    continue;
+                }
+                let turns = (0..6).map(|k| format!("base[{}] != inp[{}u * par.n + env]", 13 * i + 7 + k, move_at + 6 * i + k)).collect::<Vec<_>>().join(" || ");
+                writeln!(s, "    if {turns} {{").unwrap();
+                dofs.iter().for_each(|d| writeln!(s, "        gain[{d}] = 0.0;").unwrap());
+                s.push_str("    }\n");
+            }
         }
         // Free bodies turn by themselves. Contacts start from the velocities that they have in the end.
         for (n, spin) in m.spins.iter().enumerate() {
@@ -880,7 +902,14 @@ impl Writer<'_> {
         }
         for (n, &b) in links.iter().enumerate() {
             let sum = |axis: &str| self.chains[b].iter().map(|d| format!("{axis}[{d}] * v{d}")).collect::<Vec<_>>().join(" + ");
-            writeln!(s, "    let ta{b} = {};\n    let tl{b} = {} + cross(ta{b}, com{b});", sum("sa"), sum("sl")).unwrap();
+            let (mut ta, mut tl) = (sum("sa"), sum("sl"));
+            if let Some(i) = self.still.iter().position(|x| self.extras.bases && *x == m.root_of(b)) {
+                // The new velocity of its base.
+                let at = |k: usize| format!("inp[{}u * par.n + env]", move_at + 6 * i + k);
+                ta = format!("{ta} + vec3f({}, {}, {})", at(3), at(4), at(5));
+                tl = format!("{tl} + vec3f({}, {}, {})", at(0), at(1), at(2));
+            }
+            writeln!(s, "    let ta{b} = {ta};\n    let tl{b} = {tl} + cross(ta{b}, com{b});").unwrap();
             writeln!(s, "    flights[{}] = Flight(org[{b}] + com{b} + DT * tl{b}, vec4f(), tl{b}, ta{b}, vec3f(), vec4f(), vec3f(), vec3f());", m.spins.len() + n).unwrap();
         }
         if self.extras.bases {
@@ -911,6 +940,11 @@ impl Writer<'_> {
     /// Is there anything whose own motion may need a closer look? See `Tree::coast` of the physics crate.
     fn coasts(&self) -> bool {
         self.m.chained
+    }
+
+    /// The place of the tree of this coordinate among `chained_trees`.
+    fn chain_tree(&self, d: usize) -> usize {
+        chained_trees(self.m).binary_search(&self.m.tree_of(d)).unwrap()
     }
 
     /// Bodies on joints that hang on a base that may move, parents first.
@@ -1264,7 +1298,7 @@ impl Writer<'_> {
         if !self.extras.coast {
             return;
         }
-        s.push_str("fn own_motion() {\n    energy = 0.0; work = 0.0;\n");
+        s.push_str("fn own_motion() {\n    energy_of = array<f32, NCHAIN>(); work = 0.0;\n");
         self.kinematics(s, true, false);
         let floats = floating(m);
         (0..floats.len()).for_each(|n| writeln!(s, "    drift[{n}] = vec3f();").unwrap());
@@ -1276,7 +1310,7 @@ impl Writer<'_> {
             writeln!(s, "    let r{b} = matrix(q{b});").unwrap();
             writeln!(s, "    var i{b} = offset(m{b}, com{b}) + r{b} * mat3x3f({}, {}, {}) * transpose(r{b});", v3s(i[0]), v3s(i[1]), v3s(i[2])).unwrap();
             writeln!(s, "    let na{b} = i{b} * va{b} + cross(h{b}, vl{b});\n    let nl{b} = m{b} * vl{b} + cross(va{b}, h{b});").unwrap();
-            writeln!(s, "    energy += dot(va{b}, na{b}) + dot(vl{b}, nl{b});").unwrap();
+            writeln!(s, "    energy_of[{}] += dot(va{b}, na{b}) + dot(vl{b}, nl{b});", self.chain_tree(self.chains[b][0])).unwrap();
             if let Some(n) = floats.iter().position(|x| x.0 == m.tree_of(self.chains[b][0])) {
                 writeln!(s, "    drift[{n}] += {} * nl{b};", f(1.0 / floats[n].2)).unwrap();
             }
@@ -1300,10 +1334,12 @@ impl Writer<'_> {
                 writeln!(s, "    var m{d}_{i} = dot(sa[{i}], fn{d}) + dot(sl[{i}], ff{d});").unwrap();
             }
             if armature(d) != 0.0 {
-                writeln!(s, "    energy += {} * v[{d}] * v[{d}];", f(armature(d))).unwrap();
+                writeln!(s, "    energy_of[{}] += {} * v[{d}] * v[{d}];", self.chain_tree(d), f(armature(d))).unwrap();
             }
             writeln!(s, "    var x{d} = -(dot(sa[{d}], fa{b}) + dot(sl[{d}], fl{b}));").unwrap();
         }
+        let sum = (0..chained_trees(m).len()).map(|t| format!("energy_of[{t}]")).collect::<Vec<_>>().join(" + ");
+        writeln!(s, "    energy = {sum};").unwrap();
         // M = L' D L.
         dofs.iter().for_each(|&k| self.remember(s, k));
         for &k in dofs.iter().rev() {
@@ -1706,51 +1742,75 @@ impl Writer<'_> {
     /// must not have more of it in the pose at the end of the step: see `Sim::keep_struck` of the physics crate.
     fn strike(&self, s: &mut String) {
         let m = self.m;
-        s.push_str("fn strike(coasting: bool) {\n    struck = 0.0; flies = false;\n");
+        let trees = chained_trees(m);
+        let any = (0..trees.len()).map(|t| format!("struck[{t}] > 0.0")).collect::<Vec<_>>().join(" || ");
+        writeln!(s, "fn any_struck() -> bool {{ return {}; }}", if any.is_empty() { "false" } else { &any }).unwrap();
+        // One after the other: a running index would keep the numbers out of registers.
+        s.push_str("fn load_struck() {\n");
+        (0..trees.len()).for_each(|t| writeln!(s, "    struck[{t}] = outp[(STRUCK + {t}u) * par.n + env];").unwrap());
+        s.push_str("}\nfn store_struck(hit: bool) {\n");
+        (0..trees.len()).for_each(|t| writeln!(s, "    outp[(STRUCK + {t}u) * par.n + env] = select(0.0, struck[{t}], hit);").unwrap());
+        s.push_str("}\nfn strike(coasting: bool) {\n    struck = array<f32, NCHAIN>(); flies = false;\n");
         if self.coasts() {
             let floats = floating(m);
             if floats.is_empty() {
                 s.push_str("    if nc == 0u && !limited { return; }\n");
             }
-            s.push_str("    var most = 0.0;\n");
-            for d in &m.turning {
-                writeln!(s, "    most = max(most, abs(v[{d}]));").unwrap();
+            let of = |d: usize| self.chain_tree(d);
+            for (t, tree) in trees.iter().enumerate() {
+                writeln!(s, "    var most{t} = 0.0;").unwrap();
+                for d in m.turning.iter().filter(|&&d| m.tree_of(d) == *tree) {
+                    writeln!(s, "    most{t} = max(most{t}, abs(v[{d}]));").unwrap();
+                }
             }
             if !floats.is_empty() {
                 self.remember_flight(s, &floats);
             }
-            s.push_str("    if !(most * DT > HURRY) { return; }\n");
+            let quick = (0..trees.len()).map(|t| format!("most{t}")).reduce(|a, b| format!("max({a}, {b})")).unwrap();
+            writeln!(s, "    if !({quick} * DT > HURRY) {{ return; }}").unwrap();
             if !floats.is_empty() {
                 s.push_str("    flies = true;\n    if nc == 0u && !limited { return; }\n");
             }
             let own: Vec<usize> = (0..m.nv).filter(|&d| !m.spinning[m.dof_body[d]]).collect();
-            s.push_str("    struck = credit;\n");
-            own.iter().for_each(|d| writeln!(s, "    struck += w[{d}] * w[{d}];").unwrap());
+            // One robot must not slow down another: only those that are fast and that something pushed keep to an energy.
+            s.push_str("    find_hits();\n    struck = credit;\n");
+            own.iter().for_each(|&d| writeln!(s, "    struck[{}] += w[{d}] * w[{d}];", of(d)).unwrap());
             for j in m.joints.iter().filter(|j| !m.spinning[j.body]) {
                 // The solver counts damping as mass.
                 let drag = m.dt * j.damping;
                 if drag != 0.0 {
-                    (j.vadr..j.vadr + j.nv()).for_each(|d| writeln!(s, "    struck -= {} * v[{d}] * v[{d}];", f(drag)).unwrap());
+                    (j.vadr..j.vadr + j.nv()).for_each(|d| writeln!(s, "    struck[{}] -= {} * v[{d}] * v[{d}];", of(d), f(drag)).unwrap());
                 }
             }
             for (i, d) in m.shaky.iter().filter(|s| !m.spinning[m.joints[s.joint].body]).map(|s| (s.joint, m.joints[s.joint].vadr)) {
-                writeln!(s, "    struck -= held{i} * v[{d}] * v[{d}];").unwrap();
+                writeln!(s, "    struck[{}] -= held{i} * v[{d}] * v[{d}];", of(d)).unwrap();
+            }
+            for (t, tree) in trees.iter().enumerate() {
+                if self.extras.coast {
+                    // Less than nothing left: then no more than without impulses.
+                    writeln!(s, "    if struck[{t}] <= 0.0 {{ struck[{t}] = unspent[{t}]; }}").unwrap();
+                }
+                writeln!(s, "    if !(most{t} * DT > HURRY && hit_tree[{tree}]) {{ struck[{t}] = 0.0; }}").unwrap();
             }
             if self.extras.coast {
-                // Less than nothing left: then no more than without impulses.
-                s.push_str("    if struck <= 0.0 { struck = unspent; }\n");
                 s.push_str("}\nfn ease() {\n    own_motion();\n");
                 // What the flight of the centers of mass holds stays.
-                s.push_str("    var flown = 0.0;\n");
-                for (n, (_, root, mass)) in floats.iter().enumerate() {
-                    writeln!(s, "    {{ let lacks = flight[{n}] - drift[{n}];\n    v[{root}] += lacks.x; v[{}] += lacks.y; v[{}] += lacks.z;", root + 1, root + 2).unwrap();
-                    writeln!(s, "    energy += {0} * dot(lacks, flight[{n}] + drift[{n}]);\n    flown += {0} * dot(flight[{n}], flight[{n}]); }}", f(*mass)).unwrap();
+                let mut flown = vec!["0.0".to_string(); trees.len()];
+                for (n, (tree, root, mass)) in floats.iter().enumerate() {
+                    let t = trees.binary_search(tree).unwrap();
+                    writeln!(s, "    let lacks{n} = flight[{n}] - drift[{n}];\n    v[{root}] += lacks{n}.x; v[{}] += lacks{n}.y; v[{}] += lacks{n}.z;", root + 1, root + 2).unwrap();
+                    writeln!(s, "    energy_of[{t}] += {} * dot(lacks{n}, flight[{n}] + drift[{n}]);", f(*mass)).unwrap();
+                    flown[t] = format!("{} * dot(flight[{n}], flight[{n}])", f(*mass));
                 }
-                s.push_str("    if !(struck > 0.0 && energy > struck) { return; }\n    let less = 1.0 - sqrt(max(struck - flown, 0.0) / max(energy - flown, 1e-30));\n");
-                for d in &own {
-                    let center = floats.iter().enumerate().find(|(_, x)| (x.1..x.1 + 3).contains(d));
-                    let center = center.map_or(String::new(), |(n, x)| format!(" - flight[{n}].{}", ["x", "y", "z"][d - x.1]));
-                    writeln!(s, "    v[{d}] -= less * (v[{d}]{center});").unwrap();
+                for (t, tree) in trees.iter().enumerate() {
+                    writeln!(s, "    if struck[{t}] > 0.0 && energy_of[{t}] > struck[{t}] {{\n    let flown = {};", flown[t]).unwrap();
+                    writeln!(s, "    let less = 1.0 - sqrt(max(struck[{t}] - flown, 0.0) / max(energy_of[{t}] - flown, 1e-30));").unwrap();
+                    for d in own.iter().filter(|&&d| m.tree_of(d) == *tree) {
+                        let center = floats.iter().enumerate().find(|(_, x)| (x.1..x.1 + 3).contains(d));
+                        let center = center.map_or(String::new(), |(n, x)| format!(" - flight[{n}].{}", ["x", "y", "z"][d - x.1]));
+                        writeln!(s, "    v[{d}] -= less * (v[{d}]{center});").unwrap();
+                    }
+                    s.push_str("    }\n");
                 }
             }
         }
