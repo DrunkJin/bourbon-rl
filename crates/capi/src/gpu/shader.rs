@@ -543,8 +543,9 @@ struct Writer<'a> {
 
 impl Writer<'_> {
     /// Poses and velocities of all bodies. Vectors are relative to where the root of each tree
-    /// is now, which keeps numbers small far away from the world's origin.
-    fn kinematics(&self, s: &mut String, accelerate: bool) {
+    /// is now, which keeps numbers small far away from the world's origin. Without `glide` bases stand still where they are:
+    /// that is the motion that joints see.
+    fn kinematics(&self, s: &mut String, accelerate: bool, glide: bool) {
         let m = self.m;
         for b in 1..m.bodies.len() {
             let body = &m.bodies[b];
@@ -566,7 +567,7 @@ impl Writer<'_> {
                     writeln!(s, "    var q{b} = {};", quat(body.local.q)).unwrap();
                 }
                 writeln!(s, "    var p{b} = vec3f();").unwrap();
-                if moving {
+                if moving && glide {
                     let a = 13 * self.still.iter().position(|x| *x == b).unwrap() + 7;
                     writeln!(s, "    var va{b} = vec3f(base[{}], base[{}], base[{}]);", a + 3, a + 4, a + 5).unwrap();
                     writeln!(s, "    var vl{b} = vec3f(base[{a}], base[{}], base[{}]);", a + 1, a + 2).unwrap();
@@ -644,7 +645,22 @@ impl Writer<'_> {
         let m = self.m;
         let (nb, dt) = (m.bodies.len(), m.dt);
         // `coasting`: what the motion of chains does to itself is already in `gone`.
+        let riders = self.riders();
+        let trees = self.watched();
         s.push_str("fn dynamics(coasting: bool) {\n");
+        if self.extras.bases && self.coasts() {
+            for i in 0..self.still.len() {
+                for k in 0..6 {
+                    writeln!(s, "    base_then[{}] = base[{}];", 6 * i + k, 13 * i + 7 + k).unwrap();
+                }
+            }
+            for (n, t) in trees.iter().enumerate() {
+                if let Some(i) = riders.iter().find(|&&b| m.tree_of(self.chains[b][0]) == *t).and_then(|&b| self.still.iter().position(|x| *x == m.root_of(b))) {
+                    let moves = (0..6).map(|k| format!("base[{}] != 0.0 || inp[{}u * par.n + env] != 0.0", 13 * i + 7 + k, move_at + 6 * i + k)).collect::<Vec<_>>().join(" || ");
+                    writeln!(s, "    carried[{n}] = {moves};").unwrap();
+                }
+            }
+        }
         if self.extras.bases {
             for (i, b) in self.still.iter().enumerate() {
                 for (k, name) in ["surge_l", "surge_a"].into_iter().enumerate() {
@@ -658,7 +674,7 @@ impl Writer<'_> {
         if self.coasts() {
             s.push_str("    let own = select(1.0, 0.0, coasting); energy = 0.0; work = 0.0; credit = 0.0; unspent = 0.0;\n");
         }
-        self.kinematics(s, true);
+        self.kinematics(s, true, true);
         for (i, g) in geoms.iter().enumerate() {
             let g = &m.geoms[*g];
             if g.body == WORLD {
@@ -666,6 +682,16 @@ impl Writer<'_> {
             } else {
                 let b = g.body;
                 writeln!(s, "    gp[{i}] = org[{b}] + p{b} + rot(q{b}, {}); gq[{i}] = qmul(q{b}, {});", v3s(g.local.p), quat(g.local.q)).unwrap();
+            }
+        }
+        // The motion that joints see, and what its changes need.
+        for &b in &riders {
+            let up = m.bodies[b].parent;
+            let of = |x: &str| if riders.contains(&up) { format!("{x}{up}") } else { "vec3f()".into() };
+            writeln!(s, "    var ra{b} = {};\n    var rl{b} = {};\n    var ca{b} = {};\n    var cl{b} = {};", of("ra"), of("rl"), of("ca"), of("cl")).unwrap();
+            for d in m.joints[m.body_joints[b].clone()].iter().map(|j| j.vadr) {
+                writeln!(s, "    ca{b} += cross(ra{b}, a{d}) * v[{d}];\n    cl{b} += (cross(ra{b}, l{d}) + cross(rl{b}, a{d})) * v[{d}];").unwrap();
+                writeln!(s, "    ra{b} += a{d} * v[{d}];\n    rl{b} += l{d} * v[{d}];").unwrap();
             }
         }
         // Inertia about the root, and the force each body needs for its motion.
@@ -693,7 +719,12 @@ impl Writer<'_> {
                 writeln!(s, "    let nl{b} = m{b} * vl{b} + cross(va{b}, h{b});").unwrap();
                 writeln!(s, "    var fa{b} = i{b} * aa{b} + cross(h{b}, al{b}) + cross(va{b}, na{b}) + cross(vl{b}, nl{b});").unwrap();
                 writeln!(s, "    var fl{b} = m{b} * al{b} + cross(aa{b}, h{b}) + cross(va{b}, nl{b});").unwrap();
-                if self.coasts() {
+                if riders.contains(&b) {
+                    writeln!(s, "    let ma{b} = i{b} * ra{b} + cross(h{b}, rl{b});\n    let ml{b} = m{b} * rl{b} + cross(ra{b}, h{b});").unwrap();
+                    writeln!(s, "    var ga{b} = i{b} * ca{b} + cross(h{b}, cl{b}) + cross(ra{b}, ma{b}) + cross(rl{b}, ml{b});").unwrap();
+                    writeln!(s, "    var gl{b} = m{b} * cl{b} + cross(ca{b}, h{b}) + cross(ra{b}, ml{b});").unwrap();
+                    writeln!(s, "    energy += dot(ra{b}, ma{b}) + dot(rl{b}, ml{b});").unwrap();
+                } else if self.coasts() {
                     writeln!(s, "    energy += dot(va{b}, na{b}) + dot(vl{b}, nl{b});").unwrap();
                 }
             }
@@ -708,6 +739,9 @@ impl Writer<'_> {
             let up = m.bodies[b].parent;
             if up != WORLD && !self.chains[up].is_empty() {
                 writeln!(s, "    fa{up} += fa{b}; fl{up} += fl{b}; h{up} += h{b}; m{up} += m{b}; i{up} += i{b};").unwrap();
+                if riders.contains(&b) {
+                    writeln!(s, "    ga{up} += ga{b}; gl{up} += gl{b};").unwrap();
+                }
                 if self.extras.wrench {
                     writeln!(s, "    xa{up} += xa{b}; xl{up} += xl{b};").unwrap();
                 }
@@ -727,10 +761,15 @@ impl Writer<'_> {
                 }
                 let damp = dt * j.damping;
                 writeln!(s, "    m{d}_{d} += {};", f(j.armature + damp)).unwrap();
-                if !still {
+                let rides = riders.contains(&b);
+                if rides {
+                    // What the motion of the base does to it counts as a force.
+                    writeln!(s, "    var o{d} = -(dot(sa[{d}], ga{b}) + dot(sl[{d}], gl{b}));").unwrap();
+                    writeln!(s, "    let carry{d} = -(dot(sa[{d}], fa{b} - ga{b}) + dot(sl[{d}], fl{b} - gl{b}));").unwrap();
+                } else if !still {
                     writeln!(s, "    var o{d} = -(dot(sa[{d}], fa{b}) + dot(sl[{d}], fl{b}));").unwrap();
                 }
-                let own = if still { "" } else if self.coasts() { "own * o{d} + " } else { "o{d} + " }.replace("{d}", &d.to_string());
+                let own = if still { "" } else if rides { "own * o{d} + carry{d} + " } else if self.coasts() { "own * o{d} + " } else { "o{d} + " }.replace("{d}", &d.to_string());
                 write!(s, "    var x{d} = DT * ({own}dot(sa[{d}], cross(h{b}, {gravity})) + dot(sl[{d}], m{b} * {gravity})").unwrap();
                 if self.extras.wrench {
                     write!(s, " + dot(sa[{d}], xa{b}) + dot(sl[{d}], xl{b})").unwrap();
@@ -871,7 +910,13 @@ impl Writer<'_> {
 
     /// Is there anything whose own motion may need a closer look? See `Tree::coast` of the physics crate.
     fn coasts(&self) -> bool {
-        self.m.chained && !self.extras.bases
+        self.m.chained
+    }
+
+    /// Bodies on joints that hang on a base that may move, parents first.
+    fn riders(&self) -> Vec<usize> {
+        let hangs = |b: &usize| self.coasts() && self.extras.bases && !self.chains[*b].is_empty() && self.still.contains(&self.m.root_of(*b));
+        (1..self.m.bodies.len()).filter(hangs).collect()
     }
 
     /// Trees with springs or servos that may be too stiff: `Tree::limit` of the physics crate looks after their energy.
@@ -891,7 +936,7 @@ impl Writer<'_> {
     fn watch(&self, s: &mut String) {
         let (m, trees) = (self.m, self.watched());
         let n = trees.len();
-        writeln!(s, "const WATCHED = {0};\nvar<private> wary: array<bool, {1}>;\nvar<private> soon: array<bool, {1}>;", n > 0, n.max(1)).unwrap();
+        writeln!(s, "const WATCHED = {0};\nvar<private> wary: array<bool, {1}>;\nvar<private> soon: array<bool, {1}>;\nvar<private> carried: array<bool, {1}>;", n > 0, n.max(1)).unwrap();
         if n == 0 {
             s.push_str("fn look_out() -> bool { return false; }\nfn watch() {}\nfn unhit() {}\nfn limit() {}\n");
             return;
@@ -906,6 +951,10 @@ impl Writer<'_> {
             }
         }
         writeln!(s, "    return fast;\n}}\nfn look_out() -> bool {{\n    wary = fast_now();\n    let now = v;\n    velocities();\n    soon = fast_now();\n    v = now;\n    var any_fast = false;").unwrap();
+        if self.extras.bases {
+            // The motion of a base does work on what hangs on it, which nothing here counts.
+            writeln!(s, "    for (var t = 0u; t < {n}u; t++) {{ wary[t] = wary[t] && !carried[t]; soon[t] = soon[t] && !carried[t]; }}").unwrap();
+        }
         s.push_str("    for (var t = 0u; t < ");
         writeln!(s, "{n}u; t++) {{ any_fast = any_fast || wary[t] || soon[t]; }}\n    return any_fast;\n}}").unwrap();
         if !self.extras.coast {
@@ -1103,7 +1152,7 @@ impl Writer<'_> {
             let sprung = m.shaky.iter().any(|k| k.pull > 0.0 && m.joints[k.joint].vadr == d);
             writeln!(s, "    locked[{d}] = {};", if sprung { "true" } else if j.kind == JointKind::Free { "false" } else { "all" }).unwrap();
         }
-        self.kinematics(s, true);
+        self.kinematics(s, true, false);
         let bodies: Vec<usize> = (1..m.bodies.len()).filter(|&b| self.chains[b].first().is_some_and(|&d| of(d).is_some())).collect();
         for &b in &bodies {
             let body = &m.bodies[b];
@@ -1201,15 +1250,22 @@ impl Writer<'_> {
     fn own_motion(&self, s: &mut String) {
         let m = self.m;
         if !self.coasts() {
-            s.push_str("const COASTS = false;\n");
+            s.push_str("const COASTS = false;\nfn rewind() {}\n");
             return;
         }
         s.push_str("const COASTS = true;\n");
+        // dynamics() gives bases their new velocities. Whoever wants to call it again for the same step has to take that back.
+        let moves = if self.extras.bases { self.still.len() } else { 0 };
+        writeln!(s, "var<private> base_then: array<f32, {}>;\nfn rewind() {{", (6 * moves).max(1)).unwrap();
+        for i in 0..moves {
+            (0..6).for_each(|k| writeln!(s, "    base[{}] = base_then[{}];", 13 * i + 7 + k, 6 * i + k).unwrap());
+        }
+        s.push_str("}\n");
         if !self.extras.coast {
             return;
         }
         s.push_str("fn own_motion() {\n    energy = 0.0; work = 0.0;\n");
-        self.kinematics(s, true);
+        self.kinematics(s, true, false);
         let floats = floating(m);
         (0..floats.len()).for_each(|n| writeln!(s, "    drift[{n}] = vec3f();").unwrap());
         let bodies: Vec<usize> = (1..m.bodies.len()).filter(|&b| !self.chains[b].is_empty() && !m.spinning[b]).collect();
@@ -1742,7 +1798,7 @@ impl Writer<'_> {
         let (m, floats) = (self.m, floating(self.m));
         s.push_str("fn settle_flight() {\n");
         if self.coasts() && !floats.is_empty() {
-            self.kinematics(s, false);
+            self.kinematics(s, false, true);
             for (n, (t, root, mass)) in floats.iter().enumerate() {
                 writeln!(s, "    var lacks{n} = flight[{n}];").unwrap();
                 for b in (1..m.bodies.len()).filter(|&b| self.chains[b].first().is_some_and(|&d| m.tree_of(d) == *t)) {
@@ -1828,7 +1884,7 @@ impl Writer<'_> {
         s.push_str("fn put(k: u32, x: f32) { outp[k * par.n + env] = x; }\n");
         s.push_str("fn put3(k: u32, x: vec3f) { put(k, x.x); put(k + 1u, x.y); put(k + 2u, x.z); }\n");
         s.push_str("fn outputs() {\n");
-        self.kinematics(s, false);
+        self.kinematics(s, false, true);
         writeln!(s, "    put3(0u, vec3f()); put({}u, 1.0); put3({}u, vec3f());", 3 * nb, 3 * nb + 1).unwrap();
         writeln!(s, "    put3({}u, vec3f()); put3({}u, vec3f());", 7 * nb, 10 * nb).unwrap();
         for b in 1..nb {

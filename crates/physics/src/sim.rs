@@ -891,7 +891,18 @@ impl Sim {
         // The mean velocity used there would lag behind a turning base.
         let turning = self.gliding && self.glide.iter().any(|g| g.1 != V3::ZERO);
         let start = (model.integrator == Integrator::Rk4 && steady && !turning).then(|| self.tree.v.clone());
-        self.tree.predict(model, model.integrator == Integrator::SemiImplicit && !self.gliding);
+        self.tree.carried.clear();
+        if self.gliding {
+            self.tree.carried.resize(model.trees, false);
+            let still = (V3::ZERO, V3::ZERO);
+            for b in 1..model.bodies.len() {
+                if let Some(d) = model.body_last_dof[b] {
+                    let root = model.root_of(b);
+                    self.tree.carried[model.tree_of(d)] |= self.glide[root] != still || self.glide_next[root] != still;
+                }
+            }
+        }
+        self.tree.predict(model, model.integrator == Integrator::SemiImplicit);
         if !steady {
             self.glide.copy_from_slice(&self.glide_next);
             self.surge.fill((V3::ZERO, V3::ZERO));
@@ -1443,7 +1454,7 @@ impl Sim {
         self.struck.clear();
         // Impulses change the velocities of a chain in the pose at the start of the step. In the one at its end the same
         // velocities have another energy, and fast light links up to many times as much: see `keep_struck`.
-        if model.chained && !self.gliding && model.turning.iter().any(|&d| self.tree.v[d] * self.tree.v[d] > model.hurry) {
+        if model.chained && model.turning.iter().any(|&d| self.tree.v[d] * self.tree.v[d] > model.hurry) {
             self.struck.resize(model.trees, 0.0);
             for j in model.joints.iter().filter(|j| !model.spinning[j.body]) {
                 // The solver counts damping as mass.
@@ -1480,7 +1491,8 @@ impl Sim {
     /// Chains that were struck keep the energy that they had then. Expects the pose at the end of the step.
     fn keep_struck(&mut self) {
         let model = self.shared_model();
-        self.forward();
+        // The solver sees velocities of joints, so that bases stand still here.
+        self.tree.forward(model, None);
         self.tree.restore_flight(model, u32::MAX);
         let mut has = vec![0.0; model.trees];
         self.tree.energy_of_trees(model, &mut has);
@@ -2236,7 +2248,7 @@ impl Sim {
             let bodies = [c.geom_a, c.geom_b].map(|g| model.geoms[g].body);
             let trees = bodies.map(|b| model.body_last_dof[b].map(|d| model.dof_tree[d]));
             let loose = |b: usize| model.body_last_dof[b].is_none() || model.spinning[b];
-            if bodies.iter().all(|&b| loose(b)) || !self.gliding && trees[0] != trees[1] {
+            if bodies.iter().all(|&b| loose(b)) || !self.glides(c.geom_a) && !self.glides(c.geom_b) && trees[0] != trees[1] {
                 let first = self.contacts.partition_point(|x| pair(x) < pair(c));
                 out.push((first..first + self.contacts[first..].iter().take_while(|x| pair(x) == pair(c)).count(), t, trees));
             }

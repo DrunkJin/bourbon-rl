@@ -974,8 +974,8 @@ fn main_step(@builtin(global_invocation_id) id: vec3u) {
         if COASTS {
             let before = v;
             dynamics(false);
-            if hasty { v = before; break; }
-            if WATCHED { if look_out() { v = before; break; } }
+            if hasty { v = before; rewind(); break; }
+            if WATCHED { if look_out() { v = before; rewind(); break; } }
         } else { dynamics(false); }
         advance(false);
         if COASTS && (struck > 0.0 || flies) { left -= 1u; break; }

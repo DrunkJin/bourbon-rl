@@ -97,6 +97,7 @@ fn main_coast(@builtin(global_invocation_id) id: vec3u) {
         let coasting = hasty;
         if coasting {
             v = before;
+            rewind();
             coast();
             dynamics(true);
         }
