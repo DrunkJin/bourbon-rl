@@ -4,7 +4,7 @@
 //! Array arguments carry their element count, so size mistakes become errors.
 #![allow(clippy::missing_safety_doc)] // The header documents pointer rules for all functions.
 
-use crate::batch::{threads_or_all, EnvBatch, Field, SimBatch, StepOut};
+use crate::batch::{fits, threads_or_all, EnvBatch, Field, SimBatch, StepOut};
 use crate::gpu::{Engine, GpuLearner};
 use crate::live::Live;
 use crate::run;
@@ -891,6 +891,7 @@ impl RlConfig {
         };
         set(&mut c.envs, self.envs);
         set(&mut c.horizon, self.horizon);
+        fits(c.envs, c.horizon.saturating_mul(4))?;  // The rewards alone.
         set(&mut c.epochs, self.epochs);
         set(&mut c.minibatches, self.minibatches);
         c.threads = threads_or_all(self.threads);

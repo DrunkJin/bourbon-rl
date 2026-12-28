@@ -460,6 +460,11 @@ def test_likely_mistakes_are_named():
         (lambda: bb.train("cartpole", 0), ValueError, "iterations must be a whole number of at least 1, not 0"),
         (lambda: bb.train("cartpole", 1, num_envs=0), ValueError, "num_envs must be a whole number of at least 1"),
         (lambda: bb.evaluate("cartpole", "random", 0), ValueError, "episodes must be a whole number of at least 1"),
+        # More than any computer has: refused at once, before anything takes memory.
+        (lambda: bb.Sim(cart(), 2**60), bb.Error, "copies need more than .* use fewer"),
+        (lambda: bb.make("cartpole", 2**60), bb.Error, "copies need more than .* use fewer"),
+        (lambda: bb.train("cartpole", 1, num_envs=2**60), bb.Error, "copies need more than .* use fewer"),
+        (lambda: bb.Learner(4, 1, num_envs=2**60), bb.Error, "copies need more than .* use fewer"),
     ]:
         with pytest.raises(error, match=words):
             call()
