@@ -90,6 +90,7 @@ pub fn train(
     mut report: impl FnMut(&Stats) -> bool,
 ) -> Result<PathBuf, String> {
     make(task)?;
+    crate::batch::fits(o.config.envs, size_of::<physics::Sim>())?;
     let mut trainer = Trainer::new(|| envs::make(task).unwrap(), o.config.clone());
     if let Some(p) = &o.resume {
         let p = if p.is_dir() { &p.join("latest.policy") } else { p };

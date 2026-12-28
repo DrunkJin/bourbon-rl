@@ -9,6 +9,55 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::Arc;
 
+/// Memory of this computer in bytes, if the system tells.
+fn memory() -> Option<u64> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::ffi::{c_char, c_int, c_void};
+        extern "C" {
+            fn sysctlbyname(name: *const c_char, old: *mut c_void, len: *mut usize, new: *const c_void, n: usize) -> c_int;
+        }
+        let (mut bytes, mut len) = (0u64, 8usize);
+        // SAFETY: the name ends with 0, and `len` is the size of `bytes`.
+        let bad = unsafe {
+            sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut bytes).cast(), &mut len, std::ptr::null(), 0)
+        };
+        (bad == 0).then_some(bytes)
+    }
+    #[cfg(windows)]
+    {
+        /// MEMORYSTATUSEX
+        #[repr(C)]
+        #[derive(Default)]
+        struct Status { length: u32, load: u32, total: u64, rest: [u64; 6] }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(status: *mut Status) -> i32;
+        }
+        let mut s = Status { length: size_of::<Status>() as u32, ..Default::default() };
+        // SAFETY: `length` says how large the structure is.
+        (unsafe { GlobalMemoryStatusEx(&mut s) } != 0).then_some(s.total)
+    }
+    #[cfg(not(any(target_vendor = "apple", windows)))]
+    {
+        let all = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kib = all.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.split_whitespace().next()?;
+        Some(kib.parse::<u64>().ok()? * 1024)
+    }
+}
+
+/// An error if `n` copies can not fit into the memory, rather than a computer that stands still. Each takes more than `each`
+/// bytes, so what passes here may still be too much.
+pub fn fits(n: usize, each: usize) -> Result<(), String> {
+    let need = n as u128 * each as u128;
+    match memory() {
+        Some(has) if need > has as u128 => Err(format!(
+            "{n} copies need more than {} GB of memory, and this computer has {} GB; use fewer",
+            need / 1_000_000_000, has / 1_000_000_000)),
+        _ => Ok(()),
+    }
+}
+
 struct Slot {
     env: Box<dyn Env>,
     rng: Rng,
@@ -42,6 +91,7 @@ impl EnvBatch {
             return Err("at least one environment is needed".into());
         }
         let probe = crate::run::make(task)?;
+        fits(n, size_of::<Sim>())?;
         let mut seeds = Rng::new(seed);
         let slots = (0..n)
             .map(|_| {
@@ -179,6 +229,7 @@ impl SimBatch {
         if n == 0 {
             return Err("at least one simulation is needed".into());
         }
+        fits(n, size_of::<Sim>())?;
         let sims = vec![Sim::new(model.clone()); n];
         let threads = threads_or_all(threads);
         let teams = vec![Team::new(&model); n.min(JOBS)];
@@ -380,5 +431,20 @@ fn read_one(s: &Sim, field: Field, out: &mut [f64]) {
         Field::Linear => per_body(out, &|b| s.velocity_at(b, s.pose[b].p)),
         Field::Angular => per_body(out, &|b| s.angular_velocity(b)),
         Field::Contact => unreachable!("contacts are kept by the batch"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn too_many_copies_are_refused_before_they_take_memory() {
+        let has = memory().expect("this system tells its memory");
+        assert!((1 << 28..1 << 50).contains(&has), "{has}");
+        assert!(fits(1_000_000, 1).is_ok() && fits(usize::MAX, 1).is_err());
+        // Counts that would fail at once in any case, should the check ever be lost.
+        let e = SimBatch::new(Arc::new(Model::default()), usize::MAX / 2, 1).err().unwrap();
+        assert!(e.contains("use fewer"), "{e}");
     }
 }
