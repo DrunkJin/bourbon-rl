@@ -86,10 +86,10 @@ fn main_coast(@builtin(global_invocation_id) id: vec3u) {
     let left = u32(rest);
     load();
     recall_sums();
-    struck = outp[STRUCK * par.n + env];
+    load_struck();
     flies = NFLOAT > 0u && rest != f32(left);
     for (var k = 0u; k < NFLOAT; k++) { flight[k] = vec3f(outp[(FLIGHTS + 3u * k) * par.n + env], outp[(FLIGHTS + 3u * k + 1u) * par.n + env], outp[(FLIGHTS + 3u * k + 2u) * par.n + env]); }
-    if struck > 0.0 || flies { ease(); }
+    if any_struck() || flies { ease(); }
     for (var i = 0u; i < left; i++) {
         let before = v;
         if WATCHED { watch(); }
@@ -97,12 +97,13 @@ fn main_coast(@builtin(global_invocation_id) id: vec3u) {
         let coasting = hasty;
         if coasting {
             v = before;
+            rewind();
             coast();
             dynamics(true);
         }
         if WATCHED { let any_fast = look_out(); unhit(); }
         advance(coasting);
-        if struck > 0.0 || flies { ease(); } else if NFLOAT > 0u { settle_flight(); }
+        if any_struck() || flies { ease(); } else if NFLOAT > 0u { settle_flight(); }
         if WATCHED { limit(); }
     }
     store();

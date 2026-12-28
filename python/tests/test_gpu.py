@@ -85,6 +85,132 @@ def test_fast_chains_keep_their_energy(floating):
     assert np.median(np.abs(a - b).max(1)) < .02
 
 
+def three_rods(world, stiffness=0, free=False):
+    """Rods that swing freely about crossed axes, hung from a world or a body, and never touch anything."""
+    b = world.body("a", at=(0, 0, 1), free=True) if free else world.body("a", at=(.5, 0, 0)).hinge("j", "y", stiffness=stiffness)
+    for i, axis in enumerate("xy"):
+        b.capsule((0, 0, 0), (0, 0, -.3), .03, mass=1, collide=False)
+        b = b.body(f"l{i}", at=(0, 0, -.3)).hinge(f"j{i}", axis, stiffness=stiffness)
+    b.capsule((0, 0, 0), (0, 0, -.3), .03, mass=1, collide=False)
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+@pytest.mark.parametrize("stiffness, free", [(0, False), (0, True), (3e3, False)])
+def test_a_base_that_moves_elsewhere_changes_nothing(device, stiffness, free):
+    # One moving base used to switch off, for all chains of a world, what keeps their energy.
+    out = []
+    for base in (False, True):
+        w = bb.World(dt=.004, gravity=(0, 0, 0), ground=False)
+        three_rods(w, stiffness, free)
+        if base:
+            w.body("base", at=(100, 0, 0)).box((1, 1, .1), mass=1)
+        s = bb.Sim(w, 64, device=device)
+        s.write(np.ones(64, bool), np.tile(s.q0, (64, 1)), np.random.default_rng(0).normal(0, 20, (64, s.nv)))
+        if base:
+            move = np.zeros((64, s.nb, 6))
+            move[:, s.bodies["base"], 0] = 1
+            s.move(move)
+        s.step(substeps=100)
+        out.append(s.read("v"))
+        if base:
+            assert np.allclose(s.read("position")[:, s.bodies["base"], 0], 100.4, atol=1e-3)
+    if device == "cpu":
+        assert np.array_equal(*out)
+    assert np.isfinite(out[1]).all() and np.median(np.abs(out[0] - out[1]).max(1)) < .05
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_chains_on_a_base_swing_as_seen_from_it(device):
+    w = bb.World(dt=.004, gravity=(0, 0, 0), ground=False)
+    three_rods(w.body("base", at=(0, 0, 2)).box((2, 2, .2), mass=1, collide=False))
+    glides, stands, turns = (bb.Sim(w, 64, device=device) for _ in range(3))
+    every, v = np.ones(64, bool), np.random.default_rng(0).normal(0, 20, (64, 3))
+    for s, way in ((glides, (3, 1, 2, 0, 0, 0)), (turns, (0, 0, 0, 0, 0, 1))):
+        s.write(every, np.zeros((64, 3)), v)
+        move = np.zeros((64, s.nb, 6))
+        move[:, s.bodies["base"]] = way
+        s.move(move)
+        s.step()  # The base starts, and takes the chain along.
+    stands.write(every, glides.read("q"), glides.read("v"))
+    for s in (glides, stands, turns):
+        s.step(substeps=25)
+    # On a base that glides evenly nothing is different.
+    near = 1e-6 if device == "cpu" else 1e-2
+    assert np.median(np.abs(glides.read("v") - stands.read("v")).max(1)) < near
+    for s in (glides, turns):
+        s.step(substeps=1000)
+        assert np.isfinite(s.read("v")).all() and np.abs(s.read("v")).max() < 1e3
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_robots_bounce_as_high_next_to_a_base_that_moves(device):
+    w = bb.World(dt=.01)
+    b = w.body("a", at=(0, 0, 1), free=True).sphere(.1, mass=1, bounce=.5)
+    b.body("t", at=(0, 0, .3)).hinge("j", axis="y", damping=.1, stiffness=100).sphere(.05, mass=.1)
+    w.body("base", at=(5, 0, 1)).box((1, 1, .1), mass=1)
+    s = bb.Sim(w, 64, device=device)
+    q, move = np.tile(s.q0, (64, 1)), np.zeros((64, s.nb, 6))
+    q[:, 2], move[:, s.bodies["base"], 1] = np.linspace(1, 1.05, 64), .5
+    s.write(np.ones(64, bool), q, np.zeros((64, s.nv)))
+    s.move(move)
+    top, up = np.zeros(64), np.zeros(64, bool)
+    for _ in range(85):
+        s.step()
+        up |= s.read("v")[:, 2] > 0
+        top = np.where(up, np.maximum(top, s.read("position")[:, 1, 2]), 0)
+    assert np.abs((top - .1) / (q[:, 2] - .1) - .25).max() < .005
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+@pytest.mark.parametrize("case", ["other-moves", "starts", "stops"])
+def test_what_hangs_on_a_base_does_not_sink_into_the_ground(device, case):
+    # At 4 m/s it goes 40 mm in a step, and starts 20 mm above the ground.
+    w = bb.World(dt=.01, gravity=(0, 0, 0))
+    a = w.body("a", at=(0, 0, 1)).box((.2, .2, .1), mass=1, collide=False)
+    a.body("s", at=(0, 0, 0)).slide("z", axis="z").sphere(.05, mass=1, bounce=.8)
+    w.body("b", at=(50, 0, 1)).box((1, 1, .1), mass=1)
+    s = bb.Sim(w, 1, device=device)
+
+    def move(body, speed):
+        x = np.zeros((1, s.nb, 6))
+        x[0, s.bodies[body], 2] = speed
+        s.move(x)
+    s.write([True], [[-.93 if case != "stops" else -.89]], [[-4]])
+    if case == "other-moves":
+        move("b", 1)
+    else:
+        move("a", 4)
+    if case == "stops":
+        s.step()
+        assert abs(s.read("linear")[0, s.bodies["s"], 2] + 4) < 1e-4
+        move("a", 0)
+    s.step()
+    height, speed = s.read("position")[0, s.bodies["s"], 2], s.read("linear")[0, s.bodies["s"], 2]
+    assert height > .049 and abs(speed - 3.2) < 1e-3, (height, speed)
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_a_robot_that_is_hit_does_not_slow_down_another(device):
+    # The energy that chains may have after a hit was once counted for all robots of a world together.
+    out = []
+    for high in (5, 0):
+        w = bb.World(dt=.01)
+        for name, x, z in (("a", 0, .8 + high), ("b", 20, .8)):
+            b = w.body(name, at=(x, 0, z)).hinge(f"{name}h", axis="y")
+            for i in range(3):
+                if i:
+                    b = b.body(f"{name}{i}", at=(.3, 0, 0)).hinge(f"{name}j{i}", axis="y")
+                b.capsule((0, 0, 0), (.3, 0, 0), radius=.02, mass=1 / 3**i, bounce=.5, friction=0, collide=name == "a")
+        s, r = bb.Sim(w, 256, device=device), np.random.default_rng(0)
+        q, v = r.normal(0, .5, (256, 6)), np.c_[r.normal(0, 30, (256, 3)), r.normal(0, 3, (256, 3))]
+        s.write(np.ones(256, bool), q, v)
+        s.step(substeps=30)
+        out.append(s.read("v")[:, 3:])
+    # It was 1 rad/s in the median and up to 30 on the graphics chip. What is left: next to a fast chain all are followed more closely.
+    off = np.abs(out[0] - out[1]).max(1)
+    assert np.median(off) < .01 and off.max() < 1, (np.median(off), off.max())
+
+
 @pytest.mark.parametrize("stiffness", [0, 1000])
 def test_floating_chains_keep_their_momentum(stiffness):
     # The same speeds of joints have another momentum in another pose.

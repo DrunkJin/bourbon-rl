@@ -204,7 +204,7 @@ friction, gravity, or contacts (median, 1 at the start):
   from 0.5 to 4 ms, and none more than 1.3 times after 64 s with 3 and 4 ms. The median at 20 rad/s after 4 s is 0.80 with 4 ms, 0.97 with
   2 ms, and 1.06 with 1 ms. With 4 ms it is down to 0.4 after 64 s: steps coarse for the springs lose energy. What exceeds the budget is
   taken from the motion of the springs alone, so that hits keep their momentum and joints without springs their spin. A chain hit from outside takes up what it should with fine enough steps (0.670 of the energy of the ball with 1 ms, 0.673 with
-  0.1 ms), and too little with 4 ms (0.29). Chains on moving bases are not looked after.
+  0.1 ms), and too little with 4 ms (0.29). Chains that hang on a base are not looked after while it moves.
 - **Chains that float** (with the default integrator, not `rk4`) keep the momentum that forces and contacts leave them. The same speeds of joints have another momentum in the pose at
   the end of a step, so the velocity of the center of mass is remembered and given back there. Chains of four balls without gravity, with joints at
   30 rad/s, had a momentum off by 4% after 2 s (median, 4 ms), and now by 1e-12 on the CPU and 1e-5 on the graphics chip. A robot with four legs in flight, with joints at 8 rad/s, is
@@ -219,7 +219,15 @@ friction, gravity, or contacts (median, 1 at the start):
   its `force`, but for rounding (one part in a million, one in 100,000 on the graphics chip).
 - **Damping of servos** (`servo(damping=...)`, `kv` in MJCF) is part of the force that `force` limits. A joint with the numbers of a Panda arm
   follows MuJoCo to within 0.5% with 4 ms.
-- Worlds with moving bases, and `rk4`, do without this.
+- **Moving bases** (`s.move`): one of them used to switch all of this off for the whole world, however far away it was, and on the graphics chip
+  a base that was only placed did the same. Of 64 free chains at 30 rad/s with 4 ms, 44 (hanging) and 49 (floating) overflowed within 2 s.
+  Now a base changes nothing for what it does not touch, on the CPU but for rounding (600 random worlds). Chains that hang on a base keep the energy that they have as seen from it:
+  none of 1,728 overflowed (3 to 30 rad/s, 2 to 10 ms, 2 s), on bases that glide at 3 m/s or turn at 1 or 5 rad/s. What the turning of the base adds is still taken from the start of a step, so on
+  a base at 5 rad/s that energy drifts, by a median of 1.4 times in 2 s at 30 rad/s with 4 ms.
+- **Several robots in one world**: the energy that chains may have after a hit was counted for all of them together on the graphics chip. A chain that hit
+  the ground at 30 rad/s with 10 ms changed the speed of another one, 20 m away, by 1 rad/s in the median and by up to 30. Now each has its own share.
+  What is left, a median of 0.0004 and at most 0.7 rad/s in 0.3 s, comes from accuracy: next to a chain that needs a closer look all are followed more closely.
+- `rk4` follows no chain more closely and keeps no budget for springs.
 - On the graphics chip, copies that need it wait for a second program, which takes some seconds to build the first time.
   If you call `step` many times without reading results, each call waits for the chip: use `substeps` instead.
 

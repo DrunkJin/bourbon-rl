@@ -56,6 +56,9 @@ pub struct Tree<T = f64> {
     moving: T,
     /// See `coast`.
     pub(crate) coasting: bool,
+    /// For each tree whether it hangs on a base that moves in this step; empty if none moves. The motion by itself is then the
+    /// one that joints see, from such a base: what its turns and changes of speed do to a chain counts as forces.
+    pub(crate) carried: Vec<bool>,
     /// What the motion by itself changed of the velocities, if `coasting`.
     pub(crate) own: Vec<T>,
     /// What springs and servos that look ahead added to the inertia of each coordinate in this step; empty if none may.
@@ -333,6 +336,7 @@ impl<T: Real> Tree<T> {
             twists: vec![Sv::default(); nb],
             moving: zero,
             coasting: false,
+            carried: vec![],
             own: vec![zero; nv],
             held: vec![],
             whole: vec![],
@@ -451,7 +455,9 @@ impl<T: Real> Tree<T> {
                 i.apply(gravity)
             } else {
                 let momentum = i.apply(v);
-                moving += v.dot(momentum);
+                if model.body_last_dof[b].is_some() {
+                    moving += v.dot(momentum);
+                }
                 i.apply(self.body_a[b] + gravity) + v.cross_force(momentum)
             };
             let (force, torque) = self.xfrc[b];
@@ -644,21 +650,31 @@ impl<T: Real> Tree<T> {
         }
         // The change comes from what turns: more than some times the turn in a step it hardly is of the velocity. That spares
         // most robots the sums below.
-        let energy = self.with_armatures(model, self.moving);
+        let mut t = self.scratch.take().unwrap_or_else(|| Box::new(Tree::new(model)));
+        let bases = self.carried.contains(&true);
+        if bases {
+            t.local.copy_from_slice(&self.local);
+            t.q.copy_from_slice(&self.q);
+            t.v.copy_from_slice(&self.v);
+            t.forward(model, None);
+        }
+        let energy = if bases { t.moving_energy(model) } else { self.with_armatures(model, self.moving) };
         let mut turn = T::of(0.0);
-        for b in (1..model.bodies.len()).filter(|&b| !model.spinning[b]) {
-            let w = self.body_v[b].a;
+        for b in (1..model.bodies.len()).filter(|&b| !model.spinning[b] && model.body_last_dof[b].is_some()) {
+            let w = if bases { t.body_v[b].a } else { self.body_v[b].a };
             turn = turn.clamp(w.dot(w), T::of(f64::INFINITY));
         }
         let enough = energy * T::of(model.coast * dt) + lost;
         fast &= (turn * energy * T::of(4.0 * dt * dt)).above(enough) | hurried;
         if fast == 0 {
+            self.scratch = Some(t);
             return;
         }
         // What the step takes for the change by the motion itself.
-        self.bias.resize(model.nv, T::of(0.0));
-        self.compute_bias(model, true, false);
-        let mut first = std::mem::take(&mut self.bias);
+        let of = if bases { &mut *t } else { &mut *self };
+        of.bias.resize(model.nv, T::of(0.0));
+        of.compute_bias(model, true, false);
+        let mut first = of.bias.clone();
         for x in &mut first {
             *x = *x * T::of(-dt);
         }
@@ -671,9 +687,9 @@ impl<T: Real> Tree<T> {
         fast &= work.above(enough) | hurried;
         if fast == 0 {
             self.bias = first;
+            self.scratch = Some(t);
             return;
         }
-        let mut t = self.scratch.take().unwrap_or_else(|| Box::new(Tree::new(model)));
         t.local.copy_from_slice(&self.local);
         self.arc.fill(T::of(0.0));
         self.own.fill(T::of(0.0));
@@ -847,7 +863,9 @@ impl<T: Real> Tree<T> {
         b.fast.resize(model.trees, 0);
         b.soon.clear();
         b.soon.resize(model.trees, 0);
-        for s in model.shaky.iter().filter(|s| s.pull > 0.0) {
+        // The motion of a base does work on what hangs on it, which nothing here counts.
+        let carried = |t: usize| self.carried.get(t).is_some_and(|c| *c);
+        for s in model.shaky.iter().filter(|s| s.pull > 0.0 && !carried(s.tree)) {
             let sprung = model.joints[s.joint].vadr;
             for d in model.turning.iter().copied().filter(|&d| model.tree_of(d) == s.tree).chain([sprung]) {
                 let (v, w) = (self.v[d], self.v[d] + dv[d]);
