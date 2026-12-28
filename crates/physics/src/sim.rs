@@ -1472,15 +1472,8 @@ impl Sim {
         self.struck.clear();
         // Impulses change the velocities of a chain in the pose at the start of the step. In the one at its end the same
         // velocities have another energy, and fast light links up to many times as much: see `keep_struck`.
-        let mut quick = vec![];
-        if model.chained && self.pushed.contains(&true) {
-            quick.resize(model.trees, false);
-            for &d in &model.turning {
-                let t = model.dof_tree[d] as usize;
-                quick[t] |= self.pushed[t] && self.tree.v[d] * self.tree.v[d] > model.hurry;
-            }
-        }
-        if quick.contains(&true) {
+        let quick = |s: &Self, d: usize| s.tree.v[d] * s.tree.v[d] > model.hurry && s.pushed[model.dof_tree[d] as usize];
+        if model.chained && model.turning.iter().any(|&d| quick(self, d)) {
             self.struck.resize(model.trees, 0.0);
             for j in model.joints.iter().filter(|j| !model.spinning[j.body]) {
                 // The solver counts damping as mass.
@@ -1511,7 +1504,11 @@ impl Sim {
                 }
             }
             // One robot must not slow down another.
-            self.struck.iter_mut().zip(&quick).for_each(|(x, quick)| *x = if *quick { *x } else { 0.0 });
+            for t in 0..model.trees {
+                if !model.turning.iter().any(|&d| model.dof_tree[d] as usize == t && quick(self, d)) {
+                    self.struck[t] = 0.0;
+                }
+            }
             self.search_w = w;
         }
     }

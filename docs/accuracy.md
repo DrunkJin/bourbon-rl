@@ -224,7 +224,10 @@ friction, gravity, or contacts (median, 1 at the start):
   Now a base changes nothing for what it does not touch, on the CPU but for rounding (600 random worlds). Chains that hang on a base keep the energy that they have as seen from it:
   none of 1,728 overflowed (3 to 30 rad/s, 2 to 10 ms, 2 s), on bases that glide at 3 m/s or turn at 1 or 5 rad/s. What the turning of the base adds is still taken from the start of a step, so on
   a base at 5 rad/s that energy drifts, by a median of 1.4 times in 2 s at 30 rad/s with 4 ms.
-- `rk4` does without this.
+- **Several robots in one world**: the energy that chains may have after a hit was counted for all of them together on the graphics chip. A chain that hit
+  the ground at 30 rad/s with 10 ms changed the speed of another one, 20 m away, by 1 rad/s in the median and by up to 30. Now each has its own share.
+  What is left, a median of 0.0004 and at most 0.7 rad/s in 0.3 s, comes from accuracy: next to a chain that needs a closer look all are followed more closely.
+- `rk4` follows no chain more closely and keeps no budget for springs.
 - On the graphics chip, copies that need it wait for a second program, which takes some seconds to build the first time.
   If you call `step` many times without reading results, each call waits for the chip: use `substeps` instead.
 

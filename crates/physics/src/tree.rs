@@ -455,7 +455,9 @@ impl<T: Real> Tree<T> {
                 i.apply(gravity)
             } else {
                 let momentum = i.apply(v);
-                moving += v.dot(momentum);
+                if model.body_last_dof[b].is_some() {
+                    moving += v.dot(momentum);
+                }
                 i.apply(self.body_a[b] + gravity) + v.cross_force(momentum)
             };
             let (force, torque) = self.xfrc[b];
@@ -649,7 +651,7 @@ impl<T: Real> Tree<T> {
         // The change comes from what turns: more than some times the turn in a step it hardly is of the velocity. That spares
         // most robots the sums below.
         let mut t = self.scratch.take().unwrap_or_else(|| Box::new(Tree::new(model)));
-        let bases = !self.carried.is_empty();
+        let bases = self.carried.contains(&true);
         if bases {
             t.local.copy_from_slice(&self.local);
             t.q.copy_from_slice(&self.q);
@@ -658,7 +660,7 @@ impl<T: Real> Tree<T> {
         }
         let energy = if bases { t.moving_energy(model) } else { self.with_armatures(model, self.moving) };
         let mut turn = T::of(0.0);
-        for b in (1..model.bodies.len()).filter(|&b| !model.spinning[b]) {
+        for b in (1..model.bodies.len()).filter(|&b| !model.spinning[b] && model.body_last_dof[b].is_some()) {
             let w = if bases { t.body_v[b].a } else { self.body_v[b].a };
             turn = turn.clamp(w.dot(w), T::of(f64::INFINITY));
         }
