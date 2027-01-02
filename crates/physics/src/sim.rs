@@ -293,8 +293,10 @@ struct Sleep {
     bed: Vec<[f64; 7]>,
     /// The six speeds of each loose body after the step before. Not numbers where that is not known.
     was: Vec<[f64; 6]>,
-    /// By group: does it press on something that never moves?
+    /// By group of `hold`: does it press on something that never moves?
     based: Vec<bool>,
+    /// The group of each tree if only the contacts that press count.
+    hold: Vec<u32>,
     /// The contacts that sleepers had with each other and with what never moves, with their impulses.
     contacts: Vec<Contact>,
     /// The tree of each geom, and the loose body that each tree is. `NONE` where there is none.
@@ -308,6 +310,9 @@ struct Sleep {
 }
 
 const NONE: u32 = u32::MAX;
+
+/// A body that sleeps may gain at most this part of the speed that free fall would give it in a step.
+const CALM: f64 = 0.01;
 
 impl Sleep {
     fn new(model: &Model) -> Sleep {
@@ -345,6 +350,7 @@ impl Sleep {
             bed: vec![[0.0; 7]; model.spins.len()],
             was: vec![[f64::NAN; 6]; model.spins.len()],
             based: Vec::new(),
+            hold: Vec::new(),
             geom_tree: model.geoms.iter().map(|g| tree(g.body)).collect(),
             spin_of,
             reach,
@@ -1233,6 +1239,9 @@ impl Sim {
             return self.sleep.slow.fill(0);
         }
         let steps = ((model.sleep_time / model.dt).ceil() as u32).max(1);
+        // The change of speed in a step that free fall gives, and the part of it that rest allows.
+        let fall = model.gravity.norm() * model.dt;
+        let calm = if fall > 0.0 { CALM * fall } else { f64::INFINITY };
         let sleep = &mut self.sleep;
         let mut ready = false;
         for (k, (spin, reach)) in model.spins.iter().zip(&sleep.reach).enumerate() {
@@ -1248,8 +1257,11 @@ impl Sim {
             sleep.was[k] = u;
             let size = |u: &[f64; 6]| v3(u[0], u[1], u[2]).norm() + v3(u[3], u[4], u[5]).norm() * reach;
             // Still is what is slow and would be slow yet after the time to wait, if it went on gaining speed as in
-            // this step: what has just lost its support is slow, but falls. Not a number is not still.
-            let still = size(&u) + size(&d) * steps as f64 <= model.sleep_speed;
+            // this step: what has just lost its support is slow, but falls. Nor is anything still that gains a
+            // hundredth of the speed of free fall, however slow that is: in weak gravity, or with long steps and a
+            // high limit, what falls, what a contact brakes before it touches, and what slides down a smooth wall
+            // are all slow. Not a number is not still.
+            let still = size(&u) + size(&d) * steps as f64 <= model.sleep_speed && size(&d) <= calm;
             sleep.slow[t] = if still { sleep.slow[t].saturating_add(1) } else { 0 };
         }
         // Nor is anything still that a force from outside holds or pushes.
@@ -1295,17 +1307,33 @@ impl Sim {
         }
         // Where there is gravity, only what something that never moves holds up can be at rest: a group that
         // presses on nothing of that kind falls, however slowly it does so yet.
-        if model.gravity != V3::ZERO {
-            let based = &mut sleep.based;
+        // It has to reach every one of them through contacts that press: what is only near another, within the
+        // margin of contacts, belongs to its group, but is not held by it.
+        if fall > 0.0 {
+            let (hold, based) = (&mut sleep.hold, &mut sleep.based);
+            hold.clear();
+            hold.extend(0..model.trees as u32);
             based.clear();
             based.resize(model.trees, false);
             for c in self.contacts.iter().filter(|c| c.impulse[0] > 0.0) {
                 let (a, b) = (sleep.geom_tree[c.geom_a], sleep.geom_tree[c.geom_b]);
-                if (a == NONE) != (b == NONE) {
-                    based[group[if a == NONE { b } else { a } as usize] as usize] = true;
+                if a != NONE && b != NONE {
+                    let (a, b) = (find(hold, a), find(hold, b));
+                    hold[a.max(b) as usize] = a.min(b);
                 }
             }
-            (0..model.trees).for_each(|t| may[t] &= based[t]);
+            (0..model.trees).for_each(|t| hold[t] = find(hold, t as u32));
+            for c in self.contacts.iter().filter(|c| c.impulse[0] > 0.0) {
+                let (a, b) = (sleep.geom_tree[c.geom_a], sleep.geom_tree[c.geom_b]);
+                if (a == NONE) != (b == NONE) {
+                    based[hold[if a == NONE { b } else { a } as usize] as usize] = true;
+                }
+            }
+            for t in 0..model.trees {
+                if !based[hold[t] as usize] {
+                    may[group[t] as usize] = false;
+                }
+            }
         }
         for t in 0..model.trees {
             if may[group[t] as usize] && !sleep.asleep[t] {

@@ -1975,6 +1975,50 @@ def test_a_ball_that_leaves_an_edge_does_not_sleep_in_the_air(count):
             assert s.read("contact")[0, 1, 2] == pytest.approx(9.81, rel=1e-6), start
 
 
+@pytest.mark.parametrize("count", [1, 4])
+def test_a_contact_that_holds_nothing_up_puts_nothing_to_sleep(count):
+    # Three ways to be slow, to touch something, and still to fall, in weak gravity or with long steps.
+    def end(sleep, steps, **options):
+        w = bb.World(sleep=sleep, **options) if sleep else bb.World(**options)
+        yield w
+        s = bb.Sim(w, count, 1)
+        for _ in range(steps):
+            s.step()
+        q, v, f = s.read("position"), s.read("v"), s.read("contact")
+        assert (q == q[0]).all() and (v == v[0]).all()
+        yield q[0], v[0], f[0]
+
+    def both(sleep, steps, build, **options):
+        ends = []
+        for sleep in (sleep, False):
+            run = end(sleep, steps, **options)
+            build(next(run))
+            ends.append(next(run))
+        return ends
+
+    # Near a ball that rests, within the margin of contacts, but not on it.
+    def near(w):
+        w.body("low", at=(0, 0, .1), free=True).sphere(.1, mass=1)
+        w.body("top", at=(0, 0, .305), free=True).sphere(.1, mass=1)
+    (q, v, _), (q0, v0, _) = both(True, 400, near, dt=.005, gravity=(0, 0, -.0005))
+    assert v[8] == pytest.approx(-.001, rel=1e-6) and q[2, 2] == pytest.approx(q0[2, 2], abs=1e-9)
+
+    # Braked by the ground before it touches: it lands and carries its weight, not what braked it.
+    def drop(height):
+        return lambda w: w.body("one", at=(0, 0, height), free=True).sphere(.1, mass=1)
+    for sleep, height, weight in ((.2, .117001, .1), (True, .1000851, .0005)):
+        (q, v, f), (q0, _, f0) = both(sleep, 40, drop(height), dt=.1, gravity=(0, 0, -weight))
+        assert not v.any() and q[1, 2] == pytest.approx(q0[1, 2], abs=1e-9)
+        assert f[1, 2] == pytest.approx(weight, rel=1e-6) and f0[1, 2] == pytest.approx(weight, rel=1e-6)
+
+    # Pressed against a smooth wall, and falling along it.
+    def wall(w):
+        w.fixed.box((1, 1, 10), at=(-.5, 0, 0), friction=0)
+        w.body("ball", at=(.1, 0, 1), free=True).sphere(.1, mass=1, friction=0)
+    (q, v, _), (q0, v0, _) = both(True, 400, wall, dt=.005, gravity=(-.0005, 0, -.0005), ground=False)
+    assert v[2] == pytest.approx(-.001, rel=1e-6) and q[1, 2] == pytest.approx(q0[1, 2], abs=1e-9)
+
+
 def test_robots_do_not_sleep():
     # Nothing tells a sleeper that a motor pulls, so what has joints stays awake, and what lies on it as well.
     w = bb.World(dt=.004, sleep=True)
