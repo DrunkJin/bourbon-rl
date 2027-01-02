@@ -300,11 +300,13 @@ pub unsafe extern "C" fn rl_model_options(
         }
         m.dt = dt;
         m.gravity = vec3(gravity, m.gravity)?;
-        m.integrator = match integrator {
+        let integrator = match integrator {
             0 => Integrator::SemiImplicit,
+            1 if m.sleep_speed > 0.0 => return Err("bodies can only sleep with the default integrator, not with rk4".to_string()),
             1 => Integrator::Rk4,
             other => return Err(format!("unknown integrator {other}")),
         };
+        m.integrator = integrator;
         if solver_iterations > 100_000 {
             return Err(format!("solver_iterations must be at most 100000, got {solver_iterations}"));
         }

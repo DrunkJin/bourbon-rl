@@ -274,12 +274,13 @@ the bit and still report their contact forces. On an M1, with 16 worlds on one t
 | Scene | `sleep=False` | `sleep=True` |
 |---|---|---|
 | Heap of 16 boxes at rest | 21.6 | **5.4** |
-| The same heap while it tumbles | 18.7 | 18.8 |
-| Quadruped that walks, 12 boxes and balls at rest 2 m away | 17.0 | **8.3** |
+| The same heap while it tumbles | 18.8 | 18.8 |
+| Quadruped that walks, 12 boxes and balls at rest 2 m away | 17.0 | **8.6** |
 | The quadruped alone | 3.7 | |
 
-- Awake again in the same step: whatever an awake body touches, with all that lie with it; a body under a force from
-  `s.push`; the whole world after it is reset or written, or after one of its bodies is placed with `s.place` or moved with `s.move`.
+- Awake again in the same step: whatever an awake body touches, with all that lie with it, also when a fast one
+  arrives from far away within the step; a body under a force from `s.push`; the whole world after it is reset or
+  written, or after one of its bodies is placed with `s.place` or moved with `s.move`.
 - Bodies with joints never sleep, and nothing that touches them does: nothing would tell a sleeper that a motor pulls.
 - It is off by default because results change a little: sleepers stop completely, where they would creep by
   rounding errors otherwise, and the solver, which works on all contacts of a world at once, gives other bodies

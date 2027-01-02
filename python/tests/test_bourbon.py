@@ -1545,10 +1545,12 @@ def test_the_c_interface_checks_before_it_changes_a_model():
         with pytest.raises(bb.Error, match="fall asleep must be"):
             lib.rl_model_sleep(p, speed, seconds)
     lib.rl_model_sleep(p, .001, .5)
+    with pytest.raises(bb.Error, match="not with rk4"):
+        lib.rl_model_options(p, .002, None, 1, 50, 0)
+    lib.rl_model_sleep(p, 0, .5)
     lib.rl_model_options(p, .002, None, 1, 50, 0)
     with pytest.raises(bb.Error, match="not with rk4"):
         lib.rl_model_sleep(p, .001, .5)
-    lib.rl_model_sleep(p, 0, .5)
     lib.rl_model_free(p)
     for scale in (1., 1e-7, 1e-200, 1e200):
         q, v = np.array([0., 0., 0., scale]), np.array([1., 0., 0.])
@@ -1702,7 +1704,10 @@ def test_sleepers_wake_when_something_changes(count):
     push = np.zeros((count, s.nb, 6))
     push[:, s.bodies["b0"], 0] = 30
     s.push(push)
-    for _ in range(100):
+    s.step()
+    v = s.read("v")
+    assert all(v[:, s.v_of[b]].any(1).all() for b in ("b0", "b1", "b2")) and not v[:, s.v_of["ball"]].any()
+    for _ in range(99):
         s.step()
     x = s.read("position")
     assert (x[:, s.bodies["b0"], 0] > .05).all() and (np.abs(x[:, s.bodies["b2"]] - [0, 0, 1.05]).max(1) > .01).all()
@@ -1738,8 +1743,10 @@ def test_sleepers_wake_when_something_changes(count):
     fastest = 0
     for _ in range(50):
         s.step()
-        fastest = max(fastest, np.abs(s.read("v")).max())
-    assert 0 < fastest < 1e-6
+        v = s.read("v")
+        assert all(v[:, s.v_of[b]].any(1).all() for b in ("b0", "b1", "b2"))  # The boxes below are awake too.
+        fastest = max(fastest, np.abs(v).max())
+    assert fastest < 1e-6
 
 
 @pytest.mark.parametrize("count", [1, 4])
@@ -1766,6 +1773,38 @@ def test_a_ball_wakes_the_tower_that_it_hits(count):
     for at in (x, y):
         assert (at[:, 1, 0] > .05).all() and (at[:, 3, 0] > .05).all()
     assert np.abs(x - y).max() < .05
+
+
+@pytest.mark.parametrize("substeps", [1, 4])
+@pytest.mark.parametrize("neighbor", [True, False])
+def test_a_fast_ball_wakes_the_sleeper_that_it_reaches_within_a_step(substeps, neighbor):
+    # At 20 m/s the ball comes from further away than contacts are looked for, so it is found late in the step.
+    def run(count, sleep):
+        w = bb.World(dt=.005, gravity=(0, 0, 0), ground=False, sleep=sleep)
+        w.body("target", at=(0, 0, 0), free=True).sphere(.1, mass=1)
+        # Without a neighbor the target never needed the solver before it is hit.
+        w.body("behind", at=(.2005, 0, 0) if neighbor else (0, 3, 0), free=True).sphere(.1, mass=1)
+        w.body("ball", at=(-5, 0, 0), free=True).sphere(.1, mass=1)
+        s = bb.Sim(w, count, 1)
+        for _ in range(200):
+            s.step()
+        # A force sends the ball, as writing its speed would wake everyone.
+        push = np.zeros((count, s.nb, 6))
+        push[:, s.bodies["ball"], 0] = 20 / .05
+        s.push(push)
+        s.step(substeps=10)
+        s.push(0 * push)
+        assert not s.read("v")[:, :12].any()  # Nothing acts on the others: exactly still, asleep or not.
+        states = []
+        for _ in range(240 // substeps):
+            s.step(substeps=substeps)
+            states.append(np.concatenate([s.read("q"), s.read("v")], 1))
+        return np.array(states)
+    asleep, awake, four = run(1, True), run(1, False), run(5, True)
+    # All momentum arrives: the three, or two, balls share 20 kg m/s.
+    assert asleep[-1, 0, -18::6] == pytest.approx([20 / 3] * 3 if neighbor else [10, 0, 10], abs=1e-6)
+    assert np.abs(asleep - awake).max() < 1e-6
+    assert np.array_equal(four[:, 3], asleep[:, 0]) and np.array_equal(four[:, 4], asleep[:, 0])
 
 
 def test_sleep_gives_the_same_bits_alone_and_in_groups():
@@ -1854,6 +1893,17 @@ def test_sleep_takes_true_false_or_a_speed():
     w.sleep = "yes"
     with pytest.raises(ValueError, match="sleep must be"):
         bb.Sim(w)
+    # What turns sleeps as little as what flies, also without any shape.
+    w = bb.World(dt=.005, gravity=(0, 0, 0), ground=False, sleep=True)
+    w.body("top", free=True).inertial(1.0, (0, 0, 0), (.1, .1, .1, 0, 0, 0))
+    w.body("off", at=(3, 0, 0), free=True).sphere(.01, at=(1, 0, 0), mass=1)
+    s = bb.Sim(w, 1, 1)
+    q, v = s.read("q"), s.read("v")
+    v[0, 5], v[0, 11] = 100, 5e-4  # The ball of the second one goes around at 0.5 mm/s.
+    s.write([True], q, v)
+    for _ in range(300):
+        s.step()
+    assert s.read("v")[0, 5] == pytest.approx(100) and not s.read("v")[0, 6:].any()
     # A higher speed puts to sleep what rolls slowly.
     def rolling(sleep):
         w = bb.World(dt=.004, sleep=sleep)
@@ -1867,3 +1917,29 @@ def test_sleep_takes_true_false_or_a_speed():
         return s.read("v")[0]
     assert rolling(True)[0] == pytest.approx(.02, rel=.01) and not rolling(.05).any()
 
+
+def test_nothing_sleeps_at_once_after_a_base_has_moved():
+    w = bb.World(dt=.004, sleep=True)
+    w.body("pad", at=(3, 0, .3)).box((1, 1, .1))
+    w.body("box", at=(0, 0, .1), free=True).box((.2, .2, .2), mass=1)
+    s = bb.Sim(w, 4, 1)
+    for _ in range(120):  # Almost long enough to fall asleep.
+        s.step()
+    move = np.zeros((4, s.nb, 6))
+    move[:, 1, 0] = .1
+    s.move(move)
+    push = np.zeros((4, s.nb, 6))
+    push[:, 2, 0] = 20
+    s.push(push)
+    for _ in range(50):
+        s.step()
+    s.push(0 * push)
+    for _ in range(200):  # The box has come to rest again when the pad stops.
+        s.step()
+    assert np.abs(s.read("v")).max() < 1e-3 and s.read("position")[0, 2, 0] > .2
+    s.move(0 * move)
+    asleep = []
+    for _ in range(140):
+        s.step()
+        asleep.append(not s.read("v").any())
+    assert 120 <= asleep.index(True) <= 130
