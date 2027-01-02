@@ -298,18 +298,40 @@ pub unsafe extern "C" fn rl_model_options(
         if !(dt > 0.0 && dt <= 0.1) {
             return Err(format!("dt must be between 0 and 0.1 seconds, got {dt}"));
         }
-        m.dt = dt;
-        m.gravity = vec3(gravity, m.gravity)?;
-        m.integrator = match integrator {
+        // Nothing is changed before all of it is known to be right.
+        let gravity = vec3(gravity, m.gravity)?;
+        let integrator = match integrator {
             0 => Integrator::SemiImplicit,
+            1 if m.sleep_speed > 0.0 => return Err("bodies can only sleep with the default integrator, not with rk4".to_string()),
             1 => Integrator::Rk4,
             other => return Err(format!("unknown integrator {other}")),
         };
         if solver_iterations > 100_000 {
             return Err(format!("solver_iterations must be at most 100000, got {solver_iterations}"));
         }
+        (m.dt, m.gravity, m.integrator) = (dt, gravity, integrator);
         m.solver_iterations = solver_iterations.max(1);
         m.self_collision = self_collision != 0;
+        Ok(())
+    })
+}
+
+/// Loose bodies that stay slower than `speed` (m/s) for `seconds` fall asleep until something touches or pushes
+/// them: see `Model::sleep_speed`. `speed` 0 turns it off, as it is without this call.
+#[no_mangle]
+pub unsafe extern "C" fn rl_model_sleep(model: *mut Model, speed: f64, seconds: f64) -> c_int {
+    guard(|| {
+        let m = handle_mut(model)?;
+        if !(speed >= 0.0 && speed.is_finite()) {
+            return Err(format!("the speed below which bodies fall asleep must be 0 or more, got {speed}"));
+        }
+        if !(seconds >= 0.0 && seconds.is_finite()) {
+            return Err(format!("the time after which bodies fall asleep must be 0 seconds or more, got {seconds}"));
+        }
+        if speed > 0.0 && m.integrator != Integrator::SemiImplicit {
+            return Err("bodies can only sleep with the default integrator, not with rk4".to_string());
+        }
+        (m.sleep_speed, m.sleep_time) = (speed, seconds);
         Ok(())
     })
 }

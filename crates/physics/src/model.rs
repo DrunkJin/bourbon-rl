@@ -339,6 +339,11 @@ pub struct Model {
     /// At most so many sweeps over all contacts in a time step. Heaps, where most bodies do not rest on whole
     /// faces, may take twice as many on the CPU: there sweeps are cheap, and a few steps need them.
     pub solver_iterations: usize,
+    /// Loose bodies that stay slower than this (m/s, with the speed that turning gives their surface) for
+    /// `sleep_time` seconds fall asleep, alone or all that touch each other together: they stay where they are
+    /// and cost no collisions and no contacts until something touches or pushes them. 0: never.
+    pub sleep_speed: f64,
+    pub sleep_time: f64,
     /// Allow contacts between bodies of the same kinematic tree.
     pub self_collision: bool,
     pub bodies: Vec<Body>,
@@ -429,6 +434,8 @@ impl Model {
             gravity: v3(0.0, 0.0, -9.81),
             integrator: Integrator::default(),
             solver_iterations: 50,
+            sleep_speed: 0.0,
+            sleep_time: 0.5,
             self_collision: false,
             bodies: vec![Body {
                 parent: 0,

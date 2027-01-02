@@ -1541,6 +1541,16 @@ def test_the_c_interface_checks_before_it_changes_a_model():
         lib.rl_model_body(p, 0, None, None, None)
     lib.rl_model_body(p, 0, None, None, C.byref(i))
     assert i.value == 1
+    for speed, seconds in ((-1, .5), (np.nan, .5), (.001, -1), (.001, np.inf)):
+        with pytest.raises(bb.Error, match="fall asleep must be"):
+            lib.rl_model_sleep(p, speed, seconds)
+    lib.rl_model_sleep(p, .001, .5)
+    with pytest.raises(bb.Error, match="not with rk4"):
+        lib.rl_model_options(p, .002, None, 1, 50, 0)
+    lib.rl_model_sleep(p, 0, .5)
+    lib.rl_model_options(p, .002, None, 1, 50, 0)
+    with pytest.raises(bb.Error, match="not with rk4"):
+        lib.rl_model_sleep(p, .001, .5)
     lib.rl_model_free(p)
     for scale in (1., 1e-7, 1e-200, 1e200):
         q, v = np.array([0., 0., 0., scale]), np.array([1., 0., 0.])
@@ -1648,3 +1658,495 @@ def test_a_policy_takes_no_row_that_is_too_long(tmp_path):
     assert run.policy(np.zeros(size)).shape == (1,) and run.policy(np.zeros((2, size))).shape == (2, 1)
     with pytest.raises(ValueError, match="takes"):
         run.policy(np.zeros(2 * size))
+
+
+@pytest.mark.parametrize("substeps", [1, 4])
+def test_a_fast_link_meets_a_still_ball_the_same_alone_and_in_groups(substeps):
+    # Nothing touches before, and the ball rests away from the origin, where groups of worlds once looked for it.
+    def run(count, stroke):
+        w = bb.World(dt=.005, gravity=(0, 0, 0), ground=False)
+        w.body("ram").slide("x", axis="x").sphere(.1, mass=1)
+        w.motor("x", force=100)
+        w.body("target", at=(3, .02, 0), free=True).sphere(.1, mass=1)
+        s = bb.Sim(w, count, 1)
+        for _ in range(stroke):
+            s.step(np.ones((count, 1)))
+        states = []
+        for _ in range(120 // substeps):
+            s.step(np.zeros((count, 1)), substeps)
+            states.append(np.concatenate([s.read("q"), s.read("v")], 1))
+        return np.array(states)
+    for stroke in (36, 41, 44, 47, 52):
+        one, five = run(1, stroke), run(5, stroke)
+        assert np.array_equal(one[:, 0], five[:, 3]) and np.array_equal(one[:, 0], five[:, 4]), stroke
+        # They share the speed of the ram, 100 m/s^2 for the time of the stroke.
+        assert one[-1, 0, 8] + one[-1, 0, 9] == pytest.approx(stroke * .5, rel=1e-6), stroke
+        assert one[-1, 0, 9] > .4 * stroke * .5
+
+
+def tower(sleep=True, **options):
+    w = bb.World(dt=.004, sleep=sleep, **options)
+    w.body("table", at=(0, 0, .5)).box((1, 1, .1))
+    for i in range(3):
+        w.body(f"b{i}", at=(0, 0, .65 + .2 * i), free=True).box((.2, .2, .2), mass=1)
+    w.body("ball", at=(-3, 0, .1), free=True).sphere(.1, mass=2)
+    w.body("far", at=(3, 0, .1), free=True).sphere(.1, mass=1)
+    return w
+
+
+def asleep(count=4, world=None):
+    s = bb.Sim(world or tower(), count, 1)
+    for _ in range(300):
+        s.step()
+    q = s.read("q")
+    assert not s.read("v").any()
+    return s, q
+
+
+@pytest.mark.parametrize("count", [1, 4])
+def test_bodies_that_lie_still_fall_asleep_and_do_not_move(count):
+    s, q = asleep(count)
+    weight = s.read("contact")
+    assert abs(weight[0, s.bodies["table"], 2]) == pytest.approx(3 * 9.81, rel=1e-6)
+    for _ in range(100):
+        s.step()
+    assert np.array_equal(s.read("q"), q) and not s.read("v").any()
+    assert np.array_equal(s.read("contact"), weight)
+    # Without the option they never stop to the bit, and nothing is left out.
+    s = bb.Sim(tower(False), count, 1)
+    for _ in range(300):
+        s.step()
+    assert s.read("v").any()
+    assert np.abs(s.read("q") - q).max() < 1e-6
+
+
+@pytest.mark.parametrize("count", [1, 4])
+def test_sleepers_wake_when_something_changes(count):
+    everyone = np.ones(count, bool)
+    # A force on the lowest box: those on it go along, a ball far away sleeps on.
+    s, q = asleep(count)
+    push = np.zeros((count, s.nb, 6))
+    push[:, s.bodies["b0"], 0] = 30
+    s.push(push)
+    s.step()
+    v = s.read("v")
+    assert all(v[:, s.v_of[b]].any(1).all() for b in ("b0", "b1", "b2")) and not v[:, s.v_of["ball"]].any()
+    for _ in range(99):
+        s.step()
+    x = s.read("position")
+    assert (x[:, s.bodies["b0"], 0] > .05).all() and (np.abs(x[:, s.bodies["b2"]] - [0, 0, 1.05]).max(1) > .01).all()
+    assert np.array_equal(s.read("q")[:, s.q_of["far"]], q[:, s.q_of["far"]])
+    # Their table is taken away.
+    s, q = asleep(count)
+    s.place(everyone, "table", np.tile([5., 5, .5, 1, 0, 0, 0], (count, 1)))
+    for _ in range(150):
+        s.step()
+    assert (s.read("position")[:, s.bodies["b2"], 2] < .7).all()
+    # Their table starts to move.
+    s, q = asleep(count)
+    move = np.zeros((count, s.nb, 6))
+    move[:, s.bodies["table"], 0] = .5
+    s.move(move)
+    for _ in range(100):
+        s.step()
+    assert s.read("position")[:, s.bodies["b0"], 0] == pytest.approx(.2, abs=.01)
+    # One world is written: the others sleep on.
+    if count > 1:
+        s, q = asleep(count)
+        new = q.copy()
+        new[1, 2] += .5
+        s.write(np.arange(count) == 1, new, np.zeros((count, s.nv)))
+        for _ in range(20):
+            s.step()
+        assert np.array_equal(s.read("q")[[0, 2, 3]], q[[0, 2, 3]]) and s.read("v")[1].any()
+    # A force too small to move anything wakes them without a jolt.
+    s, q = asleep(count)
+    push = np.zeros((count, s.nb, 6))
+    push[:, s.bodies["b2"], 2] = -1e-3
+    s.push(push)
+    fastest = 0
+    for _ in range(50):
+        s.step()
+        v = s.read("v")
+        assert all(v[:, s.v_of[b]].any(1).all() for b in ("b0", "b1", "b2"))  # The boxes below are awake too.
+        fastest = max(fastest, np.abs(v).max())
+    assert fastest < 1e-6
+
+
+@pytest.mark.parametrize("count", [1, 4])
+def test_a_ball_wakes_the_tower_that_it_hits(count):
+    def run(sleep):
+        w = bb.World(dt=.004, sleep=sleep)
+        for i in range(3):
+            w.body(f"b{i}", at=(0, 0, .1 + .2 * i), free=True).box((.2, .2, .2), mass=1)
+        w.body("ball", at=(-6, 0, .1), free=True).sphere(.1, mass=2)
+        s = bb.Sim(w, count, 1)
+        q, v = s.read("q"), s.read("v")
+        v[:, s.v_of["ball"]] = [3, 0, 0, 0, 30, 0]  # It rolls.
+        s.write(np.ones(count, bool), q, v)
+        for _ in range(350):
+            s.step()
+        still = s.read("v")[:, :18].copy()
+        for _ in range(400):
+            s.step()
+        return still, s.read("position")
+    still, x = run(True)
+    awake, y = run(False)
+    assert not still.any() and awake.any()  # The tower slept when the ball was on its way.
+    # It pushes the lowest box away, as without sleep, and the boxes on it go along.
+    for at in (x, y):
+        assert (at[:, 1, 0] > .05).all() and (at[:, 3, 0] > .05).all()
+    assert np.abs(x - y).max() < .05
+
+
+@pytest.mark.parametrize("substeps", [1, 4])
+@pytest.mark.parametrize("neighbor", [True, False])
+def test_a_fast_ball_wakes_the_sleeper_that_it_reaches_within_a_step(substeps, neighbor):
+    # At 20 m/s the ball comes from further away than contacts are looked for, so it is found late in the step.
+    def run(count, sleep):
+        w = bb.World(dt=.005, gravity=(0, 0, 0), ground=False, sleep=sleep)
+        w.body("target", at=(0, 0, 0), free=True).sphere(.1, mass=1)
+        # Without a neighbor the target never needed the solver before it is hit.
+        w.body("behind", at=(.2005, 0, 0) if neighbor else (0, 3, 0), free=True).sphere(.1, mass=1)
+        w.body("ball", at=(-5, 0, 0), free=True).sphere(.1, mass=1)
+        s = bb.Sim(w, count, 1)
+        for _ in range(200):
+            s.step()
+        # A force sends the ball, as writing its speed would wake everyone.
+        push = np.zeros((count, s.nb, 6))
+        push[:, s.bodies["ball"], 0] = 20 / .05
+        s.push(push)
+        s.step(substeps=10)
+        s.push(0 * push)
+        assert not s.read("v")[:, :12].any()  # Nothing acts on the others: exactly still, asleep or not.
+        states = []
+        for _ in range(240 // substeps):
+            s.step(substeps=substeps)
+            states.append(np.concatenate([s.read("q"), s.read("v")], 1))
+        return np.array(states)
+    asleep, awake, four = run(1, True), run(1, False), run(5, True)
+    # All momentum arrives: the three, or two, balls share 20 kg m/s.
+    assert asleep[-1, 0, -18::6] == pytest.approx([20 / 3] * 3 if neighbor else [10, 0, 10], abs=1e-6)
+    assert np.abs(asleep - awake).max() < 1e-6
+    assert np.array_equal(four[:, 3], asleep[:, 0]) and np.array_equal(four[:, 4], asleep[:, 0])
+
+
+def test_a_ball_that_falls_on_a_sleeper_does_not_sink_into_it():
+    # The sleeper does not fall by the speed that gravity gives it within a step: with long steps that was 4 mm.
+    def deepest(sleep, gap):
+        w = bb.World(dt=.02, sleep=sleep)
+        w.body("low", at=(0, 0, .1), free=True).sphere(.1, mass=1)
+        w.body("high", at=(0, 0, .3 + gap), free=True).sphere(.1, mass=1)
+        s = bb.Sim(w, 1, 1)
+        hold = np.zeros((1, s.nb, 6))
+        hold[0, 2, 2] = 9.81  # Held, until the lower one sleeps.
+        s.push(hold)
+        for _ in range(40):
+            s.step()
+        assert not s.read("v")[0, :6].any()
+        s.push(0 * hold)
+        deep = 0
+        for _ in range(30):
+            s.step()
+            x = s.read("position")[0]
+            deep = max(deep, .2 - np.linalg.norm(x[2] - x[1]))
+        return deep
+    for gap in np.linspace(.04, .07, 31):
+        assert deepest(True, gap) < deepest(False, gap) + 1e-5, gap
+
+
+def test_sleep_gives_the_same_bits_alone_and_in_groups():
+    def heap(sleep):
+        w, r = bb.World(dt=.004, sleep=sleep), np.random.default_rng(3)
+        for i in range(8):
+            at = (r.uniform(-.15, .15), r.uniform(-.15, .15), .2 + .25 * i)
+            w.body(f"b{i}", at=at, free=True).box(tuple(r.uniform(.1, .25, 3)), mass=1)
+        return w
+    one, four, five = (bb.Sim(heap(True), n, 1) for n in (1, 4, 5))
+    slept = False
+    for k in range(900):
+        for s in (one, four, five):
+            s.step()
+        for s in (four, five):
+            for field in "qv":
+                assert np.array_equal(one.read(field)[0], s.read(field)[-1]), k
+        slept |= not one.read("v")[0, :6].any()
+    assert slept
+    plain = bb.Sim(heap(False), 1, 1)
+    for k in range(900):
+        plain.step()
+    assert np.abs(plain.read("q") - one.read("q")).max() < 1e-3
+
+
+def test_nothing_falls_asleep_in_the_air():
+    w = bb.World(dt=.004, sleep=True)
+    w.body("up", at=(0, 0, 50), free=True).sphere(.1, mass=1)
+    s = bb.Sim(w, 4, 1)
+    q, v = s.read("q"), s.read("v")
+    v[:, 2] = 9.81
+    s.write(np.ones(4, bool), q, v)
+    slowest = 1.0
+    for _ in range(500):
+        s.step()
+        slowest = min(slowest, np.abs(s.read("v")[0]).max())
+    assert slowest < .02 and s.read("position")[0, 1, 2] == pytest.approx(50 + 9.81 * 2 - 9.81 / 2 * 4, abs=.1)
+
+
+def test_what_is_moved_out_of_another_body_does_not_fall_asleep_on_the_way():
+    def run(sleep):
+        w = bb.World(dt=.004, sleep=sleep)
+        w.body("pad", at=(0, 0, -1)).box((1, 1, .1))
+        w.body("box", at=(0, 0, .1), free=True).box((.2, .2, .2), mass=1)
+        s = bb.Sim(w, 4, 1)
+        for _ in range(120):  # Still for almost as long as it takes to fall asleep.
+            s.step()
+        s.place(np.ones(4, bool), "pad", np.tile([0., 0, .07, 1, 0, 0, 0], (4, 1)))  # Now it is inside the pad.
+        heights = []
+        for _ in range(400):
+            s.step()
+            heights.append(s.read("position")[0, 2, 2])
+        return np.array(heights)
+    asleep, awake = run(True), run(False)
+    assert awake[-1] == pytest.approx(.22, abs=.002) and np.abs(asleep - awake).max() < 1e-3
+
+
+@pytest.mark.parametrize("gravity, sleep, count", [(.1, True, 1), (.1, True, 4), (9.81, .05, 1), (9.81, .05, 4)])
+def test_what_is_let_go_does_not_fall_asleep_in_the_air(gravity, sleep, count):
+    # Held by a force for almost the time that it takes to fall asleep. In its first step of falling it is slow.
+    w = bb.World(dt=.005, gravity=(0, 0, -gravity), ground=False, sleep=sleep)
+    w.body("ball", at=(0, 0, 1), free=True).sphere(.1, mass=1)
+    s = bb.Sim(w, count, 1)
+    hold = np.zeros((count, 2, 6))
+    hold[:, 1, 2] = gravity
+    for held in (99, 100, 300):
+        s.write(np.ones(count, bool), s.read("q") * 0 + s.q0, np.zeros((count, s.nv)))
+        s.push(hold)
+        for _ in range(held):
+            s.step()
+        assert np.abs(s.read("q") - s.q0).max() < 1e-9 and np.abs(s.read("v")).max() < 1e-9
+        s.push(0 * hold)
+        for _ in range(200):
+            s.step()
+        assert s.read("v")[:, 2] == pytest.approx(-gravity, rel=1e-6), held
+        assert s.read("position")[:, 1, 2] == pytest.approx(1 - gravity / 2, abs=.01 * gravity), held
+
+
+def test_nothing_sleeps_that_nothing_holds_up():
+    # In gravity so weak that half a second of falling is slower than what counts as still.
+    for gravity in (.0009, .0002):
+        w = bb.World(dt=.005, gravity=(0, 0, -gravity), ground=False, sleep=True)
+        w.body("one", at=(0, 0, 1), free=True).sphere(.1, mass=1)
+        w.body("low", at=(1, 0, 1), free=True).box((.2, .2, .2), mass=1)
+        w.body("top", at=(1, 0, 1.2), free=True).box((.2, .2, .2), mass=1)  # These two touch, and fall together.
+        s = bb.Sim(w, 1, 1)
+        for _ in range(2000):
+            s.step()
+        assert s.read("v")[0, [2, 8, 14]] == pytest.approx(-gravity * 10, rel=1e-6)
+    # Without any gravity, what floats at rest may sleep.
+    w = bb.World(dt=.005, gravity=(0, 0, 0), ground=False, sleep=True)
+    w.body("one", at=(0, 0, 1), free=True).sphere(.1, mass=1)
+    s = bb.Sim(w, 1, 1)
+    s.write([True], s.read("q"), np.full((1, 6), 1e-5))
+    for _ in range(200):
+        s.step()
+    assert not s.read("v").any()
+
+
+@pytest.mark.parametrize("count", [1, 4])
+def test_a_ball_that_leaves_an_edge_does_not_sleep_in_the_air(count):
+    # Long steps and a high speed that still counts as slow: in the step in which it would fall asleep, the ball
+    # goes 18 mm, from the top of the box to beyond its edge. It sleeps where the box holds it, or it falls.
+    for start in np.linspace(-.12, -.06, 31):
+        w = bb.World(dt=.1, ground=False, sleep=.2)
+        w.fixed.box((1, 1, 1), at=(-.5, 0, -.5), friction=0)
+        w.body("ball", at=(start, 0, .005), free=True).sphere(.005, mass=1, friction=0)
+        s = bb.Sim(w, count, 1)
+        v = np.zeros((count, 6))
+        v[:, 0] = .18
+        s.write(np.ones(count, bool), s.read("q"), v)
+        for _ in range(60):
+            s.step()
+        q, v = s.read("q"), s.read("v")
+        assert (q == q[0]).all() and (v == v[0]).all()
+        if v[0].any():
+            assert q[0, 0] > 0 and q[0, 2] < -10, start
+        else:
+            assert q[0, 0] < 1e-9 and q[0, 2] == pytest.approx(.005, abs=1e-6), start
+            assert s.read("contact")[0, 1, 2] == pytest.approx(9.81, rel=1e-6), start
+
+
+@pytest.mark.parametrize("count", [1, 4])
+def test_a_contact_that_holds_nothing_up_puts_nothing_to_sleep(count):
+    # Three ways to be slow, to touch something, and still to fall, in weak gravity or with long steps.
+    def end(sleep, steps, **options):
+        w = bb.World(sleep=sleep, **options) if sleep else bb.World(**options)
+        yield w
+        s = bb.Sim(w, count, 1)
+        for _ in range(steps):
+            s.step()
+        q, v, f = s.read("position"), s.read("v"), s.read("contact")
+        assert (q == q[0]).all() and (v == v[0]).all()
+        yield q[0], v[0], f[0]
+
+    def both(sleep, steps, build, **options):
+        ends = []
+        for sleep in (sleep, False):
+            run = end(sleep, steps, **options)
+            build(next(run))
+            ends.append(next(run))
+        return ends
+
+    # Near a ball that rests, within the margin of contacts, but not on it.
+    def near(w):
+        w.body("low", at=(0, 0, .1), free=True).sphere(.1, mass=1)
+        w.body("top", at=(0, 0, .305), free=True).sphere(.1, mass=1)
+    (q, v, _), (q0, v0, _) = both(True, 400, near, dt=.005, gravity=(0, 0, -.0005))
+    assert v[8] == pytest.approx(-.001, rel=1e-6) and q[2, 2] == pytest.approx(q0[2, 2], abs=1e-9)
+
+    # Braked by the ground before it touches: it lands and carries its weight, not what braked it.
+    def drop(height):
+        return lambda w: w.body("one", at=(0, 0, height), free=True).sphere(.1, mass=1)
+    for sleep, height, weight in ((.2, .117001, .1), (True, .1000851, .0005)):
+        (q, v, f), (q0, _, f0) = both(sleep, 40, drop(height), dt=.1, gravity=(0, 0, -weight))
+        assert not v.any() and q[1, 2] == pytest.approx(q0[1, 2], abs=1e-9)
+        assert f[1, 2] == pytest.approx(weight, rel=1e-6) and f0[1, 2] == pytest.approx(weight, rel=1e-6)
+
+    # Pressed against a smooth wall, and falling along it.
+    def wall(w):
+        w.fixed.box((1, 1, 10), at=(-.5, 0, 0), friction=0)
+        w.body("ball", at=(.1, 0, 1), free=True).sphere(.1, mass=1, friction=0)
+    (q, v, _), (q0, v0, _) = both(True, 400, wall, dt=.005, gravity=(-.0005, 0, -.0005), ground=False)
+    assert v[2] == pytest.approx(-.001, rel=1e-6) and q[1, 2] == pytest.approx(q0[1, 2], abs=1e-9)
+
+
+@pytest.mark.parametrize("count", [1, 4])
+def test_a_ball_that_the_ground_brakes_across_a_gap_does_not_sleep_above_it(count):
+    # It has been slow on a ledge for long enough. In the step in which it has left the ledge, the ground 1 mm
+    # below brakes it, by less than what counts as gaining speed. It lands before it sleeps.
+    def end(sleep):
+        w = bb.World(dt=.1, sleep=sleep, ground_friction=0) if sleep else bb.World(dt=.1, ground_friction=0)
+        w.fixed.box((1, 1, 1), at=(-.5, 0, -.499), friction=0)
+        w.body("ball", at=(-.075, 0, .006), free=True).sphere(.005, mass=1, friction=0)
+        s = bb.Sim(w, count, 1)
+        v = s.read("v")
+        v[:, 0] = .18
+        s.write(np.ones(count, bool), s.read("q"), v)
+        s.step(substeps=101)
+        q = s.read("q")
+        assert (q == q[0]).all()
+        return q[0, 2], s.read("v")[0], s.read("contact")[0, 1, 2]
+    (z, v, force), (z0, _, _) = end(.25), end(False)
+    assert not v.any() and z == pytest.approx(z0, abs=1e-9) and z < .0051
+    assert force == pytest.approx(9.81, rel=.011)  # What it sleeps with may be off by the hundredth that counts as calm.
+
+
+def test_without_waiting_time_nothing_sleeps_above_the_ground(monkeypatch):
+    # Only C and Rust can ask for no waiting time. Dropped from where the second step brakes it to the speed it had.
+    import bourbon.world as world
+    real = world.lib.rl_model_sleep
+    monkeypatch.setattr(world.lib, "rl_model_sleep", lambda model, speed, _: real(model, speed, 0.))
+    w = bb.World(dt=.02, sleep=.25)
+    w.body("ball", at=(0, 0, .1 + 2.001 * 9.81 * .02**2), free=True).sphere(.1, mass=1)
+    s = bb.Sim(w, 1, 1)
+    s.step(substeps=30)
+    assert not s.read("v").any() and s.read("q")[0, 2] - .1 < 1e-5
+    assert s.read("contact")[0, 1, 2] == pytest.approx(9.81, rel=.011)
+    # What is slow sleeps in its second step.
+    w = bb.World(dt=.02, gravity=(0, 0, 0), ground=False, sleep=.25)
+    w.body("ball", at=(0, 0, 1), free=True).sphere(.1, mass=1)
+    s = bb.Sim(w, 1, 1)
+    v = s.read("v")
+    v[0, 0] = .0005
+    s.write([True], s.read("q"), v)
+    s.step()
+    assert s.read("v")[0, 0] == .0005
+    s.step()
+    assert not s.read("v").any()
+
+
+def test_robots_do_not_sleep():
+    # Nothing tells a sleeper that a motor pulls, so what has joints stays awake, and what lies on it as well.
+    w = bb.World(dt=.004, sleep=True)
+    w.body("arm", at=(0, 0, .5)).hinge("pivot", "y").box((1, .3, .04), mass=1)
+    w.servo("pivot", stiffness=200, damping=20, force=100)
+    w.body("load", at=(.3, 0, .57), free=True).box((.1, .1, .1), mass=.2)
+    box = w.body("box", at=(2, 0, .1), free=True).box((.2, .2, .2), mass=1)
+    box.body("lid", at=(0, 0, .13)).hinge("lid", "y", limits=(-1, 0)).box((.2, .2, .05), mass=.2)
+    w.motor("lid", 5)
+    s = bb.Sim(w, 4, 1)
+    for _ in range(500):
+        s.step()
+    q = s.read("q")
+    assert np.abs(s.read("v")).max() < 1e-3
+    for _ in range(100):
+        s.step(np.tile([.4, -1.0], (4, 1)))
+    now = s.read("q")
+    assert (now[:, s.q_of["pivot"]] > .2).all() and (now[:, s.q_of["lid"]] < -.5).all()
+    assert (np.abs(now[:, s.q_of["load"]] - q[:, s.q_of["load"]]).max(1) > .01).all()
+
+
+def test_sleep_takes_true_false_or_a_speed():
+    for wrong in (-1, 0.0, "yes", None, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="sleep must be"):
+            bb.World(sleep=wrong)
+    with pytest.raises(ValueError, match="default integrator"):
+        bb.World(sleep=True, integrator="rk4")
+    w = tower(False)
+    w.sleep = "yes"
+    with pytest.raises(ValueError, match="sleep must be"):
+        bb.Sim(w)
+    # What turns sleeps as little as what flies, also without any shape.
+    w = bb.World(dt=.005, gravity=(0, 0, 0), ground=False, sleep=True)
+    w.body("top", free=True).inertial(1.0, (0, 0, 0), (.1, .1, .1, 0, 0, 0))
+    w.body("off", at=(3, 0, 0), free=True).sphere(.01, at=(1, 0, 0), mass=1)
+    s = bb.Sim(w, 1, 1)
+    q, v = s.read("q"), s.read("v")
+    v[0, 5], v[0, 11] = 100, 5e-3  # The ball of the second one goes around at 5 mm/s, far from its origin.
+    s.write([True], q, v)
+    for _ in range(300):
+        s.step()
+    assert s.read("v")[0, 5] == pytest.approx(100) and s.read("v")[0, 11] == pytest.approx(5e-3)
+    v[0, 11] = 5e-4  # At 0.5 mm/s it is still.
+    s.write([True], q, v)
+    for _ in range(300):
+        s.step()
+    assert s.read("v")[0, 5] == pytest.approx(100) and not s.read("v")[0, 6:].any()
+    # A higher speed puts to sleep what rolls slowly.
+    def rolling(sleep):
+        w = bb.World(dt=.004, sleep=sleep)
+        w.body("ball", at=(0, 0, .1), free=True).sphere(.1, mass=1)
+        s = bb.Sim(w, 1, 1)
+        q, v = s.read("q"), s.read("v")
+        v[0, [0, 4]] = .02, .2
+        s.write([True], q, v)
+        for _ in range(300):
+            s.step()
+        return s.read("v")[0]
+    assert rolling(True)[0] == pytest.approx(.02, rel=.01) and not rolling(.05).any()
+
+
+def test_nothing_sleeps_at_once_after_a_base_has_moved():
+    w = bb.World(dt=.004, sleep=True)
+    w.body("pad", at=(3, 0, .3)).box((1, 1, .1))
+    w.body("box", at=(0, 0, .1), free=True).box((.2, .2, .2), mass=1)
+    s = bb.Sim(w, 4, 1)
+    for _ in range(120):  # Almost long enough to fall asleep.
+        s.step()
+    move = np.zeros((4, s.nb, 6))
+    move[:, 1, 0] = .1
+    s.move(move)
+    push = np.zeros((4, s.nb, 6))
+    push[:, 2, 0] = 20
+    s.push(push)
+    for _ in range(50):
+        s.step()
+    s.push(0 * push)
+    for _ in range(200):  # The box has come to rest again when the pad stops.
+        s.step()
+    assert np.abs(s.read("v")).max() < 1e-3 and s.read("position")[0, 2, 0] > .2
+    s.move(0 * move)
+    asleep = []
+    for _ in range(140):
+        s.step()
+        asleep.append(not s.read("v").any())
+    assert 120 <= asleep.index(True) <= 130

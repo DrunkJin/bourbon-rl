@@ -87,6 +87,7 @@ run.record("balance.html")              # a 3D replay in one file; .mp4 makes a 
 | Hills | `world.terrain(heights, cell=0.1)`: `heights[y, x]`, centered on (0, 0) |
 | Still, but somewhere new in every episode | `world.body("pad").box((2, 1, .2))` without joints, then `s.place("pad", position)` in `reset` |
 | Lifts, ferries, turntables | the same body, moved in `control`: `s.move("pad", position=path(s.time + s.dt))` or `velocity=v`. It keeps to its path and carries what lies on it |
+| Many things that mostly lie still | `bb.World(sleep=True)`: free bodies without joints of their own that lie still for half a second fall asleep, alone or together with all that they touch. They stay exactly where they are and cost far less, until something touches or pushes them; see [below](#sleeping-bodies) |
 | Motors | `world.motor("x", force=20)`, `world.servo("knee", stiffness=50, damping=2, force=30)` |
 | Friction and springs in a joint | `.hinge("knee", friction=.1, damping=.5, stiffness=20, rest=.3)`: `friction` holds the joint against less than that torque |
 | MuJoCo file | `robot = bb.load_mjcf("robot.xml", keyframe="home")` brings its motors along, see [below](#mujoco-files) |
@@ -263,6 +264,39 @@ with and without them.
 
 On x86 the wheels bring two builds and load the one for AVX2 where it can run. One thread of an Intel Xeon 8573C
 steps the three scenes of the table at 2,403,000, 245,000, and 188,000, and MuJoCo at 413,000, 114,000, and 125,000.
+
+### Sleeping bodies
+
+With `bb.World(sleep=True)`, free bodies without joints of their own stop being computed once they have been slower
+than 1 mm/s for half a second, island by island: a heap sleeps as a whole or not at all. Sleepers keep their place to
+the bit and still report their contact forces. On an M1, with 16 worlds on one thread, microseconds per step:
+
+| Scene | `sleep=False` | `sleep=True` |
+|---|---|---|
+| Heap of 16 boxes at rest | 21.6 | **5.4** |
+| The same heap while it tumbles | 18.9 | 19.0 |
+| Quadruped that walks, 12 boxes and balls at rest 2 m away | 17.0 | **8.7** |
+| The quadruped alone | 3.7 | |
+
+- Awake again in the same step: whatever an awake body touches, with all that lie with it, also when a fast one
+  arrives from far away within the step; a body under a force from `s.push`; the whole world after it is reset or
+  written, or after one of its bodies is placed with `s.place` or moved with `s.move`.
+- Bodies with joints never sleep, and nothing that touches them does: nothing would tell a sleeper that a motor pulls.
+- It is off by default because results change: sleepers stop completely, where they would creep otherwise, and
+  the solver, which works on all contacts of a world at once, gives other bodies of the world slightly different
+  numbers. What only just moves is stopped for good: a ball balanced 1 µm off the top of another stays there,
+  where it rolls off within 4 s without sleep, and so does one on a slope without friction of 0.005 degrees. Worlds stepped alone and in groups still agree to the bit.
+- `sleep=0.01` sets the speed in m/s below which a body counts as still. The speed that turning gives its surface counts too,
+  and so does the speed that it would gain in half a second at the rate of the last step: what has just lost its
+  support is slow, but does not count as still.
+- Where there is gravity, only what rests on something that never moves sleeps, directly or through others that
+  sleep with it, with contacts that are closed and press. Nothing sleeps in the air. Nor does anything sleep that
+  gains more than a hundredth of the speed of free fall, so that weak gravity or long steps do not make what
+  falls or slides count as still; below that hundredth it does count. A sleeper lies where its last step awake
+  began, which is where the solver found what holds it, and the force that it reports is the one of that step.
+- Prediction, poses, and the broad phase of collisions are still computed for sleepers, which is why a sleeper
+  is not free. Not with `integrator="rk4"`, and not on the graphics chip, where the option does nothing.
+- MuJoCo and most game engines have the same idea. No speed comparison with them has been made.
 
 ### On the graphics chip
 
