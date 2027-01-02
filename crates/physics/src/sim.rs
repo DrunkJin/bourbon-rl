@@ -4061,6 +4061,11 @@ impl Team {
                     scatter(&mut s.tree.s, &t.s, |x| Sv { a: x.a.lane(i), l: x.l.lane(i) });
                     model.links.iter().for_each(|&(g, _)| s.tree.geom_pose[g] = t.geom_pose[g].lane(i));
                 }
+                // Whether a fast body meets a loose one is asked with the flight of that one, also if it is still.
+                if !known[i] && !s.fast.is_empty() {
+                    scatter(&mut s.tree.flights, &t.flights, |f| f.lane(i));
+                    known[i] = true;
+                }
                 needed[i] = s.needs_solver();
                 s.shifted = false;
             }

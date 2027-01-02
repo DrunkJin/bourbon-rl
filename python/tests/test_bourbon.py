@@ -1660,6 +1660,30 @@ def test_a_policy_takes_no_row_that_is_too_long(tmp_path):
         run.policy(np.zeros(2 * size))
 
 
+@pytest.mark.parametrize("substeps", [1, 4])
+def test_a_fast_link_meets_a_still_ball_the_same_alone_and_in_groups(substeps):
+    # Nothing touches before, and the ball rests away from the origin, where groups of worlds once looked for it.
+    def run(count, stroke):
+        w = bb.World(dt=.005, gravity=(0, 0, 0), ground=False)
+        w.body("ram").slide("x", axis="x").sphere(.1, mass=1)
+        w.motor("x", force=100)
+        w.body("target", at=(3, .02, 0), free=True).sphere(.1, mass=1)
+        s = bb.Sim(w, count, 1)
+        for _ in range(stroke):
+            s.step(np.ones((count, 1)))
+        states = []
+        for _ in range(120 // substeps):
+            s.step(np.zeros((count, 1)), substeps)
+            states.append(np.concatenate([s.read("q"), s.read("v")], 1))
+        return np.array(states)
+    for stroke in (36, 41, 44, 47, 52):
+        one, five = run(1, stroke), run(5, stroke)
+        assert np.array_equal(one[:, 0], five[:, 3]) and np.array_equal(one[:, 0], five[:, 4]), stroke
+        # They share the speed of the ram, 100 m/s^2 for the time of the stroke.
+        assert one[-1, 0, 8] + one[-1, 0, 9] == pytest.approx(stroke * .5, rel=1e-6), stroke
+        assert one[-1, 0, 9] > .4 * stroke * .5
+
+
 def tower(sleep=True, **options):
     w = bb.World(dt=.004, sleep=sleep, **options)
     w.body("table", at=(0, 0, .5)).box((1, 1, .1))
