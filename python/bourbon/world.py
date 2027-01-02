@@ -227,7 +227,7 @@ class World:
     """A scene: bodies, joints, and motors. Lengths in meters, masses in kilograms, z up."""
 
     def __init__(self, name="world", dt=0.005, gravity=(0, 0, -9.81), integrator="semi-implicit",
-                 solver_iterations=50, self_collision=False, ground=True, ground_friction=0.8):
+                 solver_iterations=50, self_collision=False, ground=True, ground_friction=0.8, sleep=False):
         if integrator not in ("semi-implicit", "rk4"):
             raise ValueError("integrator must be 'semi-implicit' or 'rk4'")
         if not 1 <= solver_iterations <= 100_000 or solver_iterations != int(solver_iterations):
@@ -236,6 +236,12 @@ class World:
         # use a body without joints.
         self.name, self.dt, self.gravity = name, dt, gravity
         self.integrator, self.solver_iterations = integrator, solver_iterations
+        # sleep=True: free bodies without joints of their own that lie still for half a second fall asleep, alone or
+        # all that touch each other together. They stay exactly where they are and cost far less, until something
+        # touches or pushes them, their world is written, or a body of the world is placed or moved. A number is the
+        # speed in m/s below which they count as still (True: 0.001). Not on the graphics chip, where nothing sleeps.
+        self.sleep = sleep
+        self._sleep_speed()
         self.self_collision, self.ground, self.heights = self_collision, ground, None
         self.ground_friction = ground_friction
         self.bodies = [Body(self, 0, "world", None, (0, 0, 0), None)]
@@ -319,6 +325,18 @@ class World:
                 raise Error(f"body {b.name!r} moves but has no mass; give it a shape with one, as in .sphere(.1, mass=1), or in a file a geom that "
                             "has a mass, or an <inertial>")
 
+    def _sleep_speed(self):
+        sleep = self.sleep
+        if isinstance(sleep, (bool, np.bool_)):
+            speed = .001 if sleep else 0.0
+        elif isinstance(sleep, (int, float, np.integer, np.floating)) and 0 < sleep < float("inf"):
+            speed = float(sleep)
+        else:
+            raise ValueError(f"sleep must be True, False, or a speed in m/s above 0, not {sleep!r}")
+        if speed and self.integrator == "rk4":
+            raise ValueError("bodies can only sleep with the default integrator: leave out sleep=... or integrator='rk4'")
+        return speed
+
     def build(self):
         """Create the native model."""
         self._need_mass()
@@ -326,6 +344,8 @@ class World:
         lib.rl_model_options(model, self.dt, vec(self.gravity, 3, "gravity"),
                              int(self.integrator == "rk4"), self.solver_iterations,
                              self.self_collision)
+        if self._sleep_speed():
+            lib.rl_model_sleep(model, self._sleep_speed(), .5)
         if self.heights:
             h, cell, (x, y) = self.heights
             h = array(h, np.float32, h.shape, "heights")

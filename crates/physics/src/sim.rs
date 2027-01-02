@@ -213,6 +213,7 @@ pub struct Sim {
     cut: Vec<(usize, ([f64; 7], [f64; 6]))>,
     look: u32,
     old_contacts: Vec<Contact>,
+    sleep: Sleep,
     /// Limits and dry friction of joints, and the numbers of their rows.
     limits: Vec<Row>,
     column: Vec<f64>,
@@ -271,6 +272,157 @@ impl std::ops::Deref for Sim {
 impl std::ops::DerefMut for Sim {
     fn deref_mut(&mut self) -> &mut Tree {
         &mut self.tree
+    }
+}
+
+/// Loose bodies that sleep (see `Model::sleep_speed`).
+#[derive(Clone, Default)]
+struct Sleep {
+    /// By tree: is it asleep, for how many steps has it been slow, and did it fall asleep in this step, so that
+    /// its place is not known yet?
+    asleep: Vec<bool>,
+    slow: Vec<u32>,
+    fresh: Vec<bool>,
+    /// Is any asleep? Did any fall asleep since contacts were last looked for?
+    any: bool,
+    settling: bool,
+    /// The impulses of these contacts in a step, added up by pair of bodies.
+    pressed: Vec<(usize, usize, V3)>,
+    /// Where each loose body sleeps: its seven coordinates.
+    bed: Vec<[f64; 7]>,
+    /// The contacts that sleepers had with each other and with what never moves, with their impulses.
+    contacts: Vec<Contact>,
+    /// The tree of each geom, and the loose body that each tree is. `NONE` where there is none.
+    geom_tree: Vec<u32>,
+    spin_of: Vec<u32>,
+    /// How far each loose body reaches from its center of mass.
+    reach: Vec<f64>,
+    /// Room for groups of trees and for those that wake up.
+    group: Vec<u32>,
+    woken: Vec<bool>,
+}
+
+const NONE: u32 = u32::MAX;
+
+impl Sleep {
+    fn new(model: &Model) -> Sleep {
+        let tree = |body: usize| model.body_last_dof[body].map_or(NONE, |d| model.dof_tree[d]);
+        let mut spin_of = vec![NONE; model.trees];
+        let mut reach = vec![0.0f64; model.spins.len()];
+        for (k, spin) in model.spins.iter().enumerate() {
+            spin_of[model.dof_tree[model.joints[spin.joint].vadr] as usize] = k as u32;
+        }
+        for (g, flight) in model.geoms.iter().zip(&model.geom_flight) {
+            if let Some((k, pose)) = flight {
+                reach[*k] = reach[*k].max((pose.p - model.spins[*k].com).norm() + g.shape.bounding_radius());
+            }
+        }
+        Sleep {
+            asleep: vec![false; model.trees],
+            slow: vec![0; model.trees],
+            fresh: vec![false; model.trees],
+            bed: vec![[0.0; 7]; model.spins.len()],
+            geom_tree: model.geoms.iter().map(|g| tree(g.body)).collect(),
+            spin_of,
+            reach,
+            ..Sleep::default()
+        }
+    }
+
+    /// Sleepers stay where they fell asleep, without any velocity. `place` returns a coordinate, after it has set
+    /// it to a new value if there is one, and `stop` sets a velocity to zero.
+    fn tuck_in(&mut self, model: &Model, mut place: impl FnMut(usize, Option<f64>) -> f64, mut stop: impl FnMut(usize)) {
+        for (spin, bed) in model.spins.iter().zip(&mut self.bed) {
+            let j = &model.joints[spin.joint];
+            let t = model.dof_tree[j.vadr] as usize;
+            if !self.asleep[t] {
+                continue;
+            }
+            for (k, x) in bed.iter_mut().enumerate() {
+                match self.fresh[t] {
+                    true => *x = place(j.qadr + k, None),
+                    false => _ = place(j.qadr + k, Some(*x)),
+                }
+            }
+            self.fresh[t] = false;
+            (j.vadr..j.vadr + 6).for_each(&mut stop);
+        }
+    }
+
+    /// Does nothing happen between these geoms, as both sleep or never move?
+    #[inline(always)]
+    fn dozes(&self, a: usize, b: usize) -> bool {
+        let rests = |g: usize| self.geom_tree[g] == NONE || self.asleep[self.geom_tree[g] as usize];
+        rests(a) && rests(b)
+    }
+
+    /// Nobody sleeps, and nothing is known of what sleepers touched.
+    fn forget(&mut self) {
+        self.asleep.fill(false);
+        self.slow.fill(0);
+        self.fresh.fill(false);
+        (self.any, self.settling) = (false, false);
+        self.contacts.clear();
+        self.pressed.clear();
+    }
+
+    /// Wake the trees marked in `woken` and all sleepers that lie with them, through any number of others. Their
+    /// contacts go to `to`, which is kept in the order of pairs.
+    fn wake(&mut self, to: &mut Vec<Contact>) {
+        let (woken, tree) = (&mut self.woken, &self.geom_tree);
+        let wakes = |woken: &[bool], g: usize| tree[g] != NONE && woken[tree[g] as usize];
+        loop {
+            let mut more = false;
+            for c in &self.contacts {
+                if wakes(woken, c.geom_a) != wakes(woken, c.geom_b) {
+                    for g in [c.geom_a, c.geom_b] {
+                        if tree[g] != NONE && !woken[tree[g] as usize] {
+                            woken[tree[g] as usize] = true;
+                            more = true;
+                        }
+                    }
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        let before = to.len();
+        to.extend(self.contacts.iter().filter(|c| wakes(woken, c.geom_a) || wakes(woken, c.geom_b)));
+        self.contacts.retain(|c| !(wakes(woken, c.geom_a) || wakes(woken, c.geom_b)));
+        if to.len() > before {
+            to.sort_by_key(|c| (c.geom_a, c.geom_b));
+        }
+        for t in (0..woken.len()).filter(|&t| woken[t]) {
+            (self.asleep[t], self.slow[t], self.fresh[t]) = (false, 0, false);
+        }
+        self.any = self.asleep.contains(&true);
+    }
+
+    /// The ranges of velocities and of rows of the mass matrix that belong to sleepers, in order.
+    fn ranges(&self, model: &Model, to: &mut [Vec<(usize, usize)>; 2]) {
+        to.iter_mut().for_each(|x| x.clear());
+        if self.any {
+            let joints = model.spins.iter().map(|spin| &model.joints[spin.joint]);
+            for j in joints.filter(|j| self.asleep[model.dof_tree[j.vadr] as usize]) {
+                to[0].push((j.vadr, j.vadr + 6));
+                to[1].push((model.row_at[j.vadr], model.row_at[j.vadr + 6]));
+            }
+        }
+    }
+
+    /// Add up what the sleepers press on each other with, by pair of bodies.
+    fn weigh(&mut self, model: &Model) {
+        self.pressed.clear();
+        for c in self.contacts.iter().filter(|c| c.impulse[0] > 0.0) {
+            let (t1, t2) = c.n.tangents();
+            let p = c.n * c.impulse[0] + t1 * c.impulse[1] + t2 * c.impulse[2];
+            let (a, b) = (model.geoms[c.geom_a].body, model.geoms[c.geom_b].body);
+            match self.pressed.iter_mut().find(|t| (t.0, t.1) == (a, b)) {
+                Some(t) => t.2 += p,
+                None => self.pressed.push((a, b, p)),
+            }
+        }
     }
 }
 
@@ -622,6 +774,7 @@ impl Sim {
             cut: vec![],
             look: 0,
             old_contacts: vec![],
+            sleep: Sleep::new(&model),
             limits: vec![],
             column: vec![],
             column_dof: vec![],
@@ -676,6 +829,7 @@ impl Sim {
         self.tree.qfrc.fill(0.0);
         self.tree.xfrc.fill((V3::ZERO, V3::ZERO));
         self.contacts.clear();
+        self.sleep.forget();
         self.joint_held.fill(Default::default());
         (self.newton.rest, self.newton.failed) = (0, 0);
         for (own, b) in self.tree.local.iter_mut().zip(&model.bodies) {
@@ -715,6 +869,8 @@ impl Sim {
         assert!(self.model.stands_still(body), "body {body} is not a still body of the world");
         self.tree.local[body] = pose;
         self.stale = true;
+        // What lay on it may lie in the air now.
+        self.wake_all();
     }
 
     /// Move a still body (see `place`) with this velocity of its origin and angular velocity,
@@ -723,6 +879,9 @@ impl Sim {
         assert!(self.model.stands_still(body), "body {body} is not a still body of the world");
         self.glide_next[body] = (linear, angular);
         self.gliding |= self.glide_next[body] != (V3::ZERO, V3::ZERO);
+        if self.gliding {
+            self.wake_all();
+        }
     }
 
     /// Velocity that the point `p` of `body` has from the moving base it is attached to: its mean
@@ -871,6 +1030,7 @@ impl Sim {
                 *a = ((new.0 - old.0) * (1.0 / dt), (new.1 - old.1) * (1.0 / dt));
             }
         }
+        self.rouse();
         // The last step ended with this, so it is needed only after a change from outside.
         if self.stale || self.gliding || self.tree.q != self.seen.0 || self.tree.v != self.seen.1 {
             self.forward();
@@ -937,6 +1097,7 @@ impl Sim {
             self.limits.clear();
             self.joint_held.fill(Default::default());
         }
+        self.nod();
         // Where forces are nearly constant over the step, the mean velocity makes the position second-order accurate.
         let start = start.filter(|v0| !self.again && self.is_smooth(v0, &self.tree.v));
         self.tree.land(model, start.as_deref());
@@ -947,6 +1108,10 @@ impl Sim {
         if !self.struck.is_empty() {
             self.keep_struck();
         }
+        if self.sleep.any {
+            let (q, v) = (&mut self.tree.q, &mut self.tree.v);
+            self.sleep.tuck_in(model, |k, x| x.map_or(q[k], |x| std::mem::replace(&mut q[k], x)), |k| v[k] = 0.0);
+        }
         self.advance_bases(dt);
         self.time += dt;
         self.forward();
@@ -955,6 +1120,111 @@ impl Sim {
         let push = (self.tree.budgeting && self.shifted).then(|| self.shift.iter().map(|x| x * dt).collect());
         if self.tree.budgeting && self.tree.limit(model, |t| self.work.get(t).copied().unwrap_or(0.0), push) {
             self.forward();
+        }
+    }
+
+    /// Wake sleepers after a change from outside: all of them if positions or velocities were written or a base
+    /// moves, and those that a force acts on, with all that lie with them.
+    fn rouse(&mut self) {
+        if !self.sleep.any {
+            return;
+        }
+        let model = self.shared_model();
+        if self.stale || self.gliding || self.tree.q != self.seen.0 || self.tree.v != self.seen.1 {
+            return self.wake_all();
+        }
+        self.sleep.woken.clear();
+        self.sleep.woken.resize(model.trees, false);
+        let mut any = false;
+        for t in self.forced().filter(|&t| self.sleep.asleep[t]).collect::<Vec<_>>() {
+            self.sleep.woken[t] = true;
+            any = true;
+        }
+        if any {
+            self.sleep.wake(&mut self.contacts);
+            self.sleep.weigh(&model);
+        }
+    }
+
+    fn wake_all(&mut self) {
+        if self.sleep.any {
+            self.sleep.woken.clear();
+            self.sleep.woken.extend_from_slice(&self.sleep.asleep);
+            self.sleep.wake(&mut self.contacts);
+            self.sleep.pressed.clear();
+        }
+    }
+
+    /// The trees that a force from outside acts on.
+    fn forced(&self) -> impl Iterator<Item = usize> + '_ {
+        let model = &*self.model;
+        let pushed = self.tree.xfrc.iter().enumerate().filter(|(_, f)| **f != (V3::ZERO, V3::ZERO));
+        let by_body = pushed.filter_map(|(b, _)| model.body_last_dof[b].map(|d| model.dof_tree[d] as usize));
+        by_body.chain(self.tree.qfrc.iter().enumerate().filter(|(_, f)| **f != 0.0).map(|(d, _)| model.dof_tree[d] as usize))
+    }
+
+    /// Let loose bodies fall asleep that have been slow for long enough, if all that they touch are as well. Then
+    /// nothing can change for any of them until something comes from outside. Called with the velocities of
+    /// the end of a step and its contacts.
+    fn nod(&mut self) {
+        let model = self.shared_model();
+        if !(model.sleep_speed > 0.0) || model.integrator != Integrator::SemiImplicit || self.gliding {
+            return;
+        }
+        let steps = (model.sleep_time / model.dt).ceil() as u32;
+        let sleep = &mut self.sleep;
+        let mut ready = false;
+        for (spin, reach) in model.spins.iter().zip(&sleep.reach) {
+            let at = model.joints[spin.joint].vadr;
+            let (t, v) = (model.dof_tree[at] as usize, &self.tree.v[at..at + 6]);
+            if sleep.asleep[t] {
+                continue;
+            }
+            // What is moved out of another body goes on without any velocity.
+            let u: [f64; 6] = std::array::from_fn(|k| if self.shifted { v[k] + self.shift[at + k] } else { v[k] });
+            let speed = v3(u[0], u[1], u[2]).norm() + v3(u[3], u[4], u[5]).norm() * reach;
+            // Not a number is not slow.
+            sleep.slow[t] = if speed <= model.sleep_speed { sleep.slow[t].saturating_add(1) } else { 0 };
+            ready |= sleep.slow[t] >= steps;
+        }
+        if !ready {
+            return;
+        }
+        for t in self.forced().collect::<Vec<_>>() {
+            self.sleep.slow[t] = 0;
+        }
+        let sleep = &mut self.sleep;
+        let group = &mut sleep.group;
+        group.clear();
+        group.extend(0..model.trees as u32);
+        let find = |group: &[u32], mut t: u32| {
+            while group[t as usize] != t {
+                t = group[t as usize];
+            }
+            t
+        };
+        for c in &self.contacts {
+            let (a, b) = (sleep.geom_tree[c.geom_a], sleep.geom_tree[c.geom_b]);
+            if a != NONE && b != NONE {
+                let (a, b) = (find(group, a), find(group, b));
+                group[a.max(b) as usize] = a.min(b);
+            }
+        }
+        (0..model.trees).for_each(|t| group[t] = find(group, t as u32));
+        // A group sleeps as a whole or not at all.
+        let may = &mut sleep.woken;
+        may.clear();
+        may.resize(model.trees, true);
+        for t in 0..model.trees {
+            if !(sleep.spin_of[t] != NONE && (sleep.asleep[t] || sleep.slow[t] >= steps)) {
+                may[group[t] as usize] = false;
+            }
+        }
+        for t in 0..model.trees {
+            if may[group[t] as usize] && !sleep.asleep[t] {
+                (sleep.asleep[t], sleep.fresh[t]) = (true, true);
+                (sleep.any, sleep.settling) = (true, true);
+            }
         }
     }
 
@@ -1093,15 +1363,56 @@ impl Sim {
     }
 
     fn detect(&mut self) {
-        let model = &*self.model;
         std::mem::swap(&mut self.contacts, &mut self.old_contacts);
+        self.find_contacts();
+        if !self.sleep.any {
+            return;
+        }
+        // What touches a sleeper wakes it and all that lie with it. The contacts that they have among each other
+        // were not looked for, so look again.
+        loop {
+            let sleep = &mut self.sleep;
+            sleep.woken.clear();
+            sleep.woken.resize(sleep.asleep.len(), false);
+            let mut any = false;
+            for c in &self.contacts {
+                for t in [c.geom_a, c.geom_b].map(|g| sleep.geom_tree[g]) {
+                    if t != NONE && sleep.asleep[t as usize] {
+                        sleep.woken[t as usize] = true;
+                        any = true;
+                    }
+                }
+            }
+            if !any {
+                break;
+            }
+            sleep.wake(&mut self.old_contacts);
+            sleep.weigh(&self.model);
+            self.find_contacts();
+        }
+        // Those who just fell asleep keep their contacts for the day they wake up.
+        if self.sleep.settling {
+            let mut kept = std::mem::take(&mut self.sleep.contacts);
+            kept.extend(self.old_contacts.iter().filter(|c| self.sleep.dozes(c.geom_a, c.geom_b)));
+            self.sleep.contacts = kept;
+            self.sleep.settling = false;
+            self.sleep.weigh(&self.model);
+        }
+    }
+
+    fn find_contacts(&mut self) {
+        let model = &*self.model;
         self.contacts.clear();
         self.fast.clear();
         self.fast_apart.clear();
         self.missed.clear();
         let mut old = 0; // Both lists follow the order of `pairs`.
+        let sleeping = self.sleep.any;
         for &pair in &self.near {
             let ((a, b), friction) = (model.pairs[pair as usize], model.pair_friction[pair as usize]);
+            if sleeping && self.sleep.dozes(a, b) {
+                continue;
+            }
             let (pa, pb) = (&self.tree.geom_pose[a], &self.tree.geom_pose[b]);
             let (ga, gb) = (&model.geoms[a], &model.geoms[b]);
             // What hangs on a moving base has a `way` that knows of it.
@@ -1349,6 +1660,9 @@ impl Sim {
         }
         model.flying.iter().any(|&(_, k, radius)| {
             let spin = &model.spins[k];
+            if self.sleep.any && self.sleep.asleep[model.dof_tree[model.joints[spin.joint].vadr] as usize] {
+                return false;
+            }
             let v = &self.tree.v[model.joints[spin.joint].vadr..];
             let (u, w) = (v3(v[0], v[1], v[2]), v3(v[3], v[4], v[5]));
             let r = radius + spin.com.norm();
@@ -1373,6 +1687,10 @@ impl Sim {
         }
         for &(g, k, radius) in &model.flying {
             let j = &model.joints[model.spins[k].joint];
+            if self.sleep.any && self.sleep.asleep[model.dof_tree[j.vadr] as usize] {
+                (self.goes[g], self.course[g]) = (0.0, (V3::ZERO, 0.0));
+                continue;
+            }
             let v = &self.tree.v[j.vadr..j.vadr + 6];
             let (u, w) = (v3(v[0], v[1], v[2]), v3(v[3], v[4], v[5]));
             let f = &self.tree.flights[k];
@@ -3603,6 +3921,17 @@ impl Sim {
         (h.l, h.a)
     }
 
+    /// What bodies that sleep press on each other and on the ground with: the two bodies and the impulse of a step,
+    /// as it was when they fell asleep.
+    pub fn sleeping_weights(&self) -> &[(usize, usize, V3)] {
+        &self.sleep.pressed
+    }
+
+    /// Which trees are asleep.
+    pub fn asleep(&self) -> &[bool] {
+        &self.sleep.asleep
+    }
+
     pub fn is_finite(&self) -> bool {
         self.tree.q.iter().chain(&self.tree.v).all(|x| x.is_finite())
     }
@@ -3653,6 +3982,17 @@ impl Team {
         fn scatter<A: Copy, B>(to: &mut [B], from: &[A], lane: impl Fn(A) -> B) {
             to.iter_mut().zip(from).for_each(|(to, x)| *to = lane(*x));
         }
+        /// `scatter` without the ranges `skip`, which are in order.
+        fn scatter_but<A: Copy, B>(to: &mut [B], from: &[A], skip: &[(usize, usize)], lane: impl Fn(A) -> B) {
+            let mut at = 0;
+            for &(from_here, until) in skip {
+                scatter(&mut to[at..from_here], &from[at..from_here], &lane);
+                at = until;
+            }
+            scatter(&mut to[at..], &from[at..], &lane);
+        }
+        // Nobody asks for the matrices of what sleeps: ranges of its velocities and of its rows of the mass matrix.
+        let mut abed: [[Vec<(usize, usize)>; 2]; WIDTH] = Default::default();
         gather(&mut t.q, sims, |s| &s.q);
         gather(&mut t.v, sims, |s| &s.v);
         gather(&mut t.ctrl, sims, |s| &s.ctrl);
@@ -3665,6 +4005,7 @@ impl Team {
             );
             t.local[b] = Pose::from_lanes(|i| sims[i].tree.local[b]);
         }
+        sims.iter_mut().for_each(|s| s.rouse());
         t.forward(model, None);
         let mut needed = [false; WIDTH];
         // Which of `sims` have the flights of this step?
@@ -3716,15 +4057,17 @@ impl Team {
             }
             for (i, s) in sims.iter_mut().enumerate() {
                 if needed[i] {
-                    scatter(&mut s.tree.root, &t.root, |x| x.lane(i));
-                    scatter(&mut s.tree.inv_root, &t.inv_root, |x| x.lane(i));
+                    s.sleep.ranges(model, &mut abed[i]);
+                    let [abed_v, abed_mass] = &abed[i];
+                    scatter_but(&mut s.tree.root, &t.root, abed_v, |x| x.lane(i));
+                    scatter_but(&mut s.tree.inv_root, &t.inv_root, abed_v, |x| x.lane(i));
                     scatter(&mut s.tree.free_w, &t.free_w, |x| x.lane(i));
                     scatter(&mut s.tree.dry_column, &t.dry_column, |x| x.lane(i));
                     scatter(&mut s.tree.dry_influence, &t.dry_influence, |x| x.lane(i));
-                    scatter(&mut s.tree.mass, &t.mass, |x| x.lane(i));
+                    scatter_but(&mut s.tree.mass, &t.mass, abed_mass, |x| x.lane(i));
                     scatter(&mut s.tree.inv_diag, &t.inv_diag, |x| x.lane(i));
                     if !s.contacts.is_empty() || model.any_fast() {
-                        scatter(&mut s.tree.s, &t.s, |x| Sv { a: x.a.lane(i), l: x.l.lane(i) });
+                        scatter_but(&mut s.tree.s, &t.s, abed_v, |x| Sv { a: x.a.lane(i), l: x.l.lane(i) });
                         model.links.iter().for_each(|&(g, _)| s.tree.geom_pose[g] = t.geom_pose[g].lane(i));
                     }
                     s.tree.held.resize(t.held.len(), 0.0);
@@ -3740,6 +4083,7 @@ impl Team {
                     s.work.clear();
                     s.joint_held.fill(Default::default());
                 }
+                s.nod();
                 s.time += model.dt;
                 after(i, s);
             }
@@ -3759,6 +4103,17 @@ impl Team {
                 }
                 t.q.iter_mut().zip(&s.tree.q).for_each(|(to, x)| to.set_lane(i, *x));
                 t.v.iter_mut().zip(&s.tree.v).for_each(|(to, x)| to.set_lane(i, *x));
+            }
+            for (i, s) in sims.iter_mut().enumerate().filter(|(_, s)| s.sleep.any) {
+                let (q, v) = (&mut t.q, &mut t.v);
+                let place = |k: usize, x: Option<f64>| {
+                    let old = q[k].lane(i);
+                    if let Some(x) = x {
+                        q[k].set_lane(i, x);
+                    }
+                    old
+                };
+                s.sleep.tuck_in(model, place, |k| v[k].set_lane(i, 0.0));
             }
             t.forward(model, None);
             t.restore_flight(model, u32::MAX);

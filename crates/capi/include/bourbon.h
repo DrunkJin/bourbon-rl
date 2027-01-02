@@ -59,6 +59,10 @@ int rl_model_create(rl_model **out);
 /* Without this call dt is 0.002 and gravity (0, 0, -9.81). */
 int rl_model_options(rl_model *, double dt, const double gravity[3] /* or NULL */, int integrator,
                      size_t solver_iterations, int self_collision);
+/* Loose bodies that stay slower than `speed` (m/s) for `seconds` fall asleep, alone or all that touch each other
+ * together: they stay where they are and cost next to nothing until something touches or pushes them, or their
+ * state is written. Speed 0 turns it off, as it is without this call. Not with RL_RK4. Try 0.001 and 0.5. */
+int rl_model_sleep(rl_model *, double speed, double seconds);
 int rl_model_body(rl_model *, size_t parent, const double position[3] /* or NULL */,
                   const double quaternion[4] /* or NULL */, size_t *id);
 /* Replaces the mass from geoms. inertia: xx, yy, zz, xy, xz, yz about com, body axes. Whether a body

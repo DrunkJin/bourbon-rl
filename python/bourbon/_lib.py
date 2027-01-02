@@ -75,6 +75,7 @@ _SIGNATURES = {
     "rl_env_step": [_P, _P, _S, _P, _S, _P, _P, _P, _S, _P, _S],
     "rl_model_create": [_P],
     "rl_model_options": [_P, _D, _P, _I, _S, _I],
+    "rl_model_sleep": [_P, _D, _D],
     "rl_model_body": [_P, _S, _P, _P, _P],
     "rl_model_mass": [_P, _S, _D, _P, _P],
     "rl_model_joint": [_P, _S, _I, _P, _P, _D, _D, _D, _D, _D, _P],

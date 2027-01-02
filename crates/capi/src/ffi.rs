@@ -314,6 +314,26 @@ pub unsafe extern "C" fn rl_model_options(
     })
 }
 
+/// Loose bodies that stay slower than `speed` (m/s) for `seconds` fall asleep until something touches or pushes
+/// them: see `Model::sleep_speed`. `speed` 0 turns it off, as it is without this call.
+#[no_mangle]
+pub unsafe extern "C" fn rl_model_sleep(model: *mut Model, speed: f64, seconds: f64) -> c_int {
+    guard(|| {
+        let m = handle_mut(model)?;
+        if !(speed >= 0.0 && speed.is_finite()) {
+            return Err(format!("the speed below which bodies fall asleep must be 0 or more, got {speed}"));
+        }
+        if !(seconds >= 0.0 && seconds.is_finite()) {
+            return Err(format!("the time after which bodies fall asleep must be 0 seconds or more, got {seconds}"));
+        }
+        if speed > 0.0 && m.integrator != Integrator::SemiImplicit {
+            return Err("bodies can only sleep with the default integrator, not with rk4".to_string());
+        }
+        (m.sleep_speed, m.sleep_time) = (speed, seconds);
+        Ok(())
+    })
+}
+
 /// Add a body to `parent` (0 is the world). `position` and `quaternion` may be NULL.
 #[no_mangle]
 pub unsafe extern "C" fn rl_model_body(

@@ -411,6 +411,13 @@ fn add_touches(s: &Sim, touch: &mut Vec<(usize, usize, V3, f64)>) {
             None => touch.push((a, b, p, c.approach.max(0.0))),
         }
     }
+    // What sleeps still presses on what it lies on.
+    for &(a, b, p) in s.sleeping_weights() {
+        match touch.iter_mut().find(|t| (t.0, t.1) == (a, b)) {
+            Some(t) => t.2 += p,
+            None => touch.push((a, b, p, 0.0)),
+        }
+    }
 }
 
 fn read_one(s: &Sim, field: Field, out: &mut [f64]) {
