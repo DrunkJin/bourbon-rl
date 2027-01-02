@@ -273,9 +273,9 @@ the bit and still report their contact forces. On an M1, with 16 worlds on one t
 
 | Scene | `sleep=False` | `sleep=True` |
 |---|---|---|
-| Heap of 16 boxes at rest | 21.6 | **5.4** |
-| The same heap while it tumbles | 18.8 | 18.8 |
-| Quadruped that walks, 12 boxes and balls at rest 2 m away | 17.0 | **8.6** |
+| Heap of 16 boxes at rest | 21.6 | **5.5** |
+| The same heap while it tumbles | 18.8 | 18.9 |
+| Quadruped that walks, 12 boxes and balls at rest 2 m away | 17.0 | **8.7** |
 | The quadruped alone | 3.7 | |
 
 - Awake again in the same step: whatever an awake body touches, with all that lie with it, also when a fast one
@@ -285,7 +285,9 @@ the bit and still report their contact forces. On an M1, with 16 worlds on one t
 - It is off by default because results change a little: sleepers stop completely, where they would creep by
   rounding errors otherwise, and the solver, which works on all contacts of a world at once, gives other bodies
   of the world slightly different numbers. Worlds stepped alone and in groups still agree to the bit.
-- `sleep=0.01` sets the speed in m/s below which a body counts as still. The speed that turning gives its surface counts too.
+- `sleep=0.01` sets the speed in m/s below which a body counts as still. The speed that turning gives its surface counts too,
+  and so does the speed that it would gain in half a second at the rate of the last step: what has just lost its
+  support is slow, but does not count as still.
 - Prediction, poses, and the broad phase of collisions are still computed for sleepers, which is why a sleeper
   is not free. Not with `integrator="rk4"`, and not on the graphics chip, where the option does nothing.
 - MuJoCo and most game engines have the same idea. No speed comparison with them has been made.

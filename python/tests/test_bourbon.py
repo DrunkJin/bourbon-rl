@@ -1910,6 +1910,27 @@ def test_what_is_moved_out_of_another_body_does_not_fall_asleep_on_the_way():
     assert awake[-1] == pytest.approx(.22, abs=.002) and np.abs(asleep - awake).max() < 1e-3
 
 
+@pytest.mark.parametrize("gravity, sleep, count", [(.1, True, 1), (.1, True, 4), (9.81, .05, 1), (9.81, .05, 4)])
+def test_what_is_let_go_does_not_fall_asleep_in_the_air(gravity, sleep, count):
+    # Held by a force for almost the time that it takes to fall asleep. In its first step of falling it is slow.
+    w = bb.World(dt=.005, gravity=(0, 0, -gravity), ground=False, sleep=sleep)
+    w.body("ball", at=(0, 0, 1), free=True).sphere(.1, mass=1)
+    s = bb.Sim(w, count, 1)
+    hold = np.zeros((count, 2, 6))
+    hold[:, 1, 2] = gravity
+    for held in (99, 100, 300):
+        s.write(np.ones(count, bool), s.read("q") * 0 + s.q0, np.zeros((count, s.nv)))
+        s.push(hold)
+        for _ in range(held):
+            s.step()
+        assert np.abs(s.read("q") - s.q0).max() < 1e-9 and np.abs(s.read("v")).max() < 1e-9
+        s.push(0 * hold)
+        for _ in range(200):
+            s.step()
+        assert s.read("v")[:, 2] == pytest.approx(-gravity, rel=1e-6), held
+        assert s.read("position")[:, 1, 2] == pytest.approx(1 - gravity / 2, abs=.01 * gravity), held
+
+
 def test_robots_do_not_sleep():
     # Nothing tells a sleeper that a motor pulls, so what has joints stays awake, and what lies on it as well.
     w = bb.World(dt=.004, sleep=True)
