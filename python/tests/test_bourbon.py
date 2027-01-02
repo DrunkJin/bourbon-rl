@@ -2019,6 +2019,51 @@ def test_a_contact_that_holds_nothing_up_puts_nothing_to_sleep(count):
     assert v[2] == pytest.approx(-.001, rel=1e-6) and q[1, 2] == pytest.approx(q0[1, 2], abs=1e-9)
 
 
+@pytest.mark.parametrize("count", [1, 4])
+def test_a_ball_that_the_ground_brakes_across_a_gap_does_not_sleep_above_it(count):
+    # It has been slow on a ledge for long enough. In the step in which it has left the ledge, the ground 1 mm
+    # below brakes it, by less than what counts as gaining speed. It lands before it sleeps.
+    def end(sleep):
+        w = bb.World(dt=.1, sleep=sleep, ground_friction=0) if sleep else bb.World(dt=.1, ground_friction=0)
+        w.fixed.box((1, 1, 1), at=(-.5, 0, -.499), friction=0)
+        w.body("ball", at=(-.075, 0, .006), free=True).sphere(.005, mass=1, friction=0)
+        s = bb.Sim(w, count, 1)
+        v = s.read("v")
+        v[:, 0] = .18
+        s.write(np.ones(count, bool), s.read("q"), v)
+        s.step(substeps=101)
+        q = s.read("q")
+        assert (q == q[0]).all()
+        return q[0, 2], s.read("v")[0], s.read("contact")[0, 1, 2]
+    (z, v, force), (z0, _, _) = end(.25), end(False)
+    assert not v.any() and z == pytest.approx(z0, abs=1e-9) and z < .0051
+    assert force == pytest.approx(9.81, rel=.011)  # What it sleeps with may be off by the hundredth that counts as calm.
+
+
+def test_without_waiting_time_nothing_sleeps_above_the_ground(monkeypatch):
+    # Only C and Rust can ask for no waiting time. Dropped from where the second step brakes it to the speed it had.
+    import bourbon.world as world
+    real = world.lib.rl_model_sleep
+    monkeypatch.setattr(world.lib, "rl_model_sleep", lambda model, speed, _: real(model, speed, 0.))
+    w = bb.World(dt=.02, sleep=.25)
+    w.body("ball", at=(0, 0, .1 + 2.001 * 9.81 * .02**2), free=True).sphere(.1, mass=1)
+    s = bb.Sim(w, 1, 1)
+    s.step(substeps=30)
+    assert not s.read("v").any() and s.read("q")[0, 2] - .1 < 1e-5
+    assert s.read("contact")[0, 1, 2] == pytest.approx(9.81, rel=.011)
+    # What is slow sleeps in its second step.
+    w = bb.World(dt=.02, gravity=(0, 0, 0), ground=False, sleep=.25)
+    w.body("ball", at=(0, 0, 1), free=True).sphere(.1, mass=1)
+    s = bb.Sim(w, 1, 1)
+    v = s.read("v")
+    v[0, 0] = .0005
+    s.write([True], s.read("q"), v)
+    s.step()
+    assert s.read("v")[0, 0] == .0005
+    s.step()
+    assert not s.read("v").any()
+
+
 def test_robots_do_not_sleep():
     # Nothing tells a sleeper that a motor pulls, so what has joints stays awake, and what lies on it as well.
     w = bb.World(dt=.004, sleep=True)

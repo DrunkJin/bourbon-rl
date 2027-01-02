@@ -1308,14 +1308,18 @@ impl Sim {
         // Where there is gravity, only what something that never moves holds up can be at rest: a group that
         // presses on nothing of that kind falls, however slowly it does so yet.
         // It has to reach every one of them through contacts that press: what is only near another, within the
-        // margin of contacts, belongs to its group, but is not held by it.
+        // margin of contacts, belongs to its group, but is not held by it. Nor does a contact hold that presses
+        // across a gap, to brake what comes: the body would sleep above what it was about to land on. At rest,
+        // gaps are as wide as the solver leaves them (see `solve_constraints`).
         if fall > 0.0 {
+            let closed = 1.5 * REST_GAP * SOLVED * fall.max(1e-3) * model.dt;
+            let holds = |c: &&Contact| c.impulse[0] > 0.0 && c.gap <= closed;
             let (hold, based) = (&mut sleep.hold, &mut sleep.based);
             hold.clear();
             hold.extend(0..model.trees as u32);
             based.clear();
             based.resize(model.trees, false);
-            for c in self.contacts.iter().filter(|c| c.impulse[0] > 0.0) {
+            for c in self.contacts.iter().filter(holds) {
                 let (a, b) = (sleep.geom_tree[c.geom_a], sleep.geom_tree[c.geom_b]);
                 if a != NONE && b != NONE {
                     let (a, b) = (find(hold, a), find(hold, b));
@@ -1323,7 +1327,7 @@ impl Sim {
                 }
             }
             (0..model.trees).for_each(|t| hold[t] = find(hold, t as u32));
-            for c in self.contacts.iter().filter(|c| c.impulse[0] > 0.0) {
+            for c in self.contacts.iter().filter(holds) {
                 let (a, b) = (sleep.geom_tree[c.geom_a], sleep.geom_tree[c.geom_b]);
                 if (a == NONE) != (b == NONE) {
                     based[hold[if a == NONE { b } else { a } as usize] as usize] = true;

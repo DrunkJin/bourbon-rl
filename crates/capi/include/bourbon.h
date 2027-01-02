@@ -62,7 +62,8 @@ int rl_model_options(rl_model *, double dt, const double gravity[3] /* or NULL *
 /* Loose bodies that stay slower than `speed` (m/s) for `seconds` fall asleep, alone or all that touch each other
  * together: they stay where they are and cost next to nothing until something touches or pushes them, or their
  * state is written. Speed 0 turns it off, as it is without this call. Not with RL_RK4: whichever of the two is
- * asked for second is refused. With 0 seconds, what is slow sleeps after one step. Try 0.001 and 0.5. */
+ * asked for second is refused. With 0 seconds, what is slow sleeps in its second step: the first one shows that it
+ * does not gain speed. Where there is gravity, only what rests on something fixed sleeps. Try 0.001 and 0.5. */
 int rl_model_sleep(rl_model *, double speed, double seconds);
 int rl_model_body(rl_model *, size_t parent, const double position[3] /* or NULL */,
                   const double quaternion[4] /* or NULL */, size_t *id);

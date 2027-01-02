@@ -282,16 +282,18 @@ the bit and still report their contact forces. On an M1, with 16 worlds on one t
   arrives from far away within the step; a body under a force from `s.push`; the whole world after it is reset or
   written, or after one of its bodies is placed with `s.place` or moved with `s.move`.
 - Bodies with joints never sleep, and nothing that touches them does: nothing would tell a sleeper that a motor pulls.
-- It is off by default because results change a little: sleepers stop completely, where they would creep by
-  rounding errors otherwise, and the solver, which works on all contacts of a world at once, gives other bodies
-  of the world slightly different numbers. Worlds stepped alone and in groups still agree to the bit.
+- It is off by default because results change: sleepers stop completely, where they would creep otherwise, and
+  the solver, which works on all contacts of a world at once, gives other bodies of the world slightly different
+  numbers. What only just moves is stopped for good: a ball balanced 1 µm off the top of another stays there,
+  where it rolls off within 4 s without sleep, and so does one on a slope without friction of 0.005 degrees. Worlds stepped alone and in groups still agree to the bit.
 - `sleep=0.01` sets the speed in m/s below which a body counts as still. The speed that turning gives its surface counts too,
   and so does the speed that it would gain in half a second at the rate of the last step: what has just lost its
   support is slow, but does not count as still.
-- Where there is gravity, only what presses on something that never moves sleeps, directly or through others
-  that press and sleep with it, and only if it gains less than a hundredth of the speed of free fall: nothing
-  sleeps in the air, or while it slides down a smooth wall, however weak the gravity. A sleeper lies where its last step awake began, which is where
-  the solver found what holds it.
+- Where there is gravity, only what rests on something that never moves sleeps, directly or through others that
+  sleep with it, with contacts that are closed and press. Nothing sleeps in the air. Nor does anything sleep that
+  gains more than a hundredth of the speed of free fall, so that weak gravity or long steps do not make what
+  falls or slides count as still; below that hundredth it does count. A sleeper lies where its last step awake
+  began, which is where the solver found what holds it, and the force that it reports is the one of that step.
 - Prediction, poses, and the broad phase of collisions are still computed for sleepers, which is why a sleeper
   is not free. Not with `integrator="rk4"`, and not on the graphics chip, where the option does nothing.
 - MuJoCo and most game engines have the same idea. No speed comparison with them has been made.
