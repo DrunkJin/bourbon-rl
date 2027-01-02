@@ -1931,6 +1931,50 @@ def test_what_is_let_go_does_not_fall_asleep_in_the_air(gravity, sleep, count):
         assert s.read("position")[:, 1, 2] == pytest.approx(1 - gravity / 2, abs=.01 * gravity), held
 
 
+def test_nothing_sleeps_that_nothing_holds_up():
+    # In gravity so weak that half a second of falling is slower than what counts as still.
+    for gravity in (.0009, .0002):
+        w = bb.World(dt=.005, gravity=(0, 0, -gravity), ground=False, sleep=True)
+        w.body("one", at=(0, 0, 1), free=True).sphere(.1, mass=1)
+        w.body("low", at=(1, 0, 1), free=True).box((.2, .2, .2), mass=1)
+        w.body("top", at=(1, 0, 1.2), free=True).box((.2, .2, .2), mass=1)  # These two touch, and fall together.
+        s = bb.Sim(w, 1, 1)
+        for _ in range(2000):
+            s.step()
+        assert s.read("v")[0, [2, 8, 14]] == pytest.approx(-gravity * 10, rel=1e-6)
+    # Without any gravity, what floats at rest may sleep.
+    w = bb.World(dt=.005, gravity=(0, 0, 0), ground=False, sleep=True)
+    w.body("one", at=(0, 0, 1), free=True).sphere(.1, mass=1)
+    s = bb.Sim(w, 1, 1)
+    s.write([True], s.read("q"), np.full((1, 6), 1e-5))
+    for _ in range(200):
+        s.step()
+    assert not s.read("v").any()
+
+
+@pytest.mark.parametrize("count", [1, 4])
+def test_a_ball_that_leaves_an_edge_does_not_sleep_in_the_air(count):
+    # Long steps and a high speed that still counts as slow: in the step in which it would fall asleep, the ball
+    # goes 18 mm, from the top of the box to beyond its edge. It sleeps where the box holds it, or it falls.
+    for start in np.linspace(-.12, -.06, 31):
+        w = bb.World(dt=.1, ground=False, sleep=.2)
+        w.fixed.box((1, 1, 1), at=(-.5, 0, -.5), friction=0)
+        w.body("ball", at=(start, 0, .005), free=True).sphere(.005, mass=1, friction=0)
+        s = bb.Sim(w, count, 1)
+        v = np.zeros((count, 6))
+        v[:, 0] = .18
+        s.write(np.ones(count, bool), s.read("q"), v)
+        for _ in range(60):
+            s.step()
+        q, v = s.read("q"), s.read("v")
+        assert (q == q[0]).all() and (v == v[0]).all()
+        if v[0].any():
+            assert q[0, 0] > 0 and q[0, 2] < -10, start
+        else:
+            assert q[0, 0] < 1e-9 and q[0, 2] == pytest.approx(.005, abs=1e-6), start
+            assert s.read("contact")[0, 1, 2] == pytest.approx(9.81, rel=1e-6), start
+
+
 def test_robots_do_not_sleep():
     # Nothing tells a sleeper that a motor pulls, so what has joints stays awake, and what lies on it as well.
     w = bb.World(dt=.004, sleep=True)

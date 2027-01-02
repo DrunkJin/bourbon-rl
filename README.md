@@ -273,8 +273,8 @@ the bit and still report their contact forces. On an M1, with 16 worlds on one t
 
 | Scene | `sleep=False` | `sleep=True` |
 |---|---|---|
-| Heap of 16 boxes at rest | 21.6 | **5.5** |
-| The same heap while it tumbles | 18.8 | 18.9 |
+| Heap of 16 boxes at rest | 21.6 | **5.4** |
+| The same heap while it tumbles | 18.8 | 19.0 |
 | Quadruped that walks, 12 boxes and balls at rest 2 m away | 17.0 | **8.7** |
 | The quadruped alone | 3.7 | |
 
@@ -288,6 +288,9 @@ the bit and still report their contact forces. On an M1, with 16 worlds on one t
 - `sleep=0.01` sets the speed in m/s below which a body counts as still. The speed that turning gives its surface counts too,
   and so does the speed that it would gain in half a second at the rate of the last step: what has just lost its
   support is slow, but does not count as still.
+- Where there is gravity, only what presses on something that never moves sleeps, directly or through others
+  that sleep with it: nothing sleeps in the air. A sleeper lies where its last step awake began, which is where
+  the solver found what holds it.
 - Prediction, poses, and the broad phase of collisions are still computed for sleepers, which is why a sleeper
   is not free. Not with `integrator="rk4"`, and not on the graphics chip, where the option does nothing.
 - MuJoCo and most game engines have the same idea. No speed comparison with them has been made.
