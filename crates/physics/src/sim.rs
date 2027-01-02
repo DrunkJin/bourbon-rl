@@ -283,6 +283,8 @@ struct Sleep {
     asleep: Vec<bool>,
     slow: Vec<u32>,
     fresh: Vec<bool>,
+    /// Asleep, with its contacts put away: no more are looked for between two of these.
+    settled: Vec<bool>,
     /// Is any asleep? Did any fall asleep since contacts were last looked for?
     any: bool,
     settling: bool,
@@ -335,6 +337,7 @@ impl Sleep {
         }
         Sleep {
             asleep: vec![false; model.trees],
+            settled: vec![false; model.trees],
             slow: vec![0; model.trees],
             fresh: vec![false; model.trees],
             bed: vec![[0.0; 7]; model.spins.len()],
@@ -365,16 +368,29 @@ impl Sleep {
         }
     }
 
-    /// Does nothing happen between these geoms, as both sleep or never move?
+    /// Does nothing happen between these geoms, as both sleep or never move, and are their contacts put away?
     #[inline(always)]
     fn dozes(&self, a: usize, b: usize) -> bool {
-        let rests = |g: usize| self.geom_tree[g] == NONE || self.asleep[self.geom_tree[g] as usize];
+        let rests = |g: usize| self.geom_tree[g] == NONE || self.settled[self.geom_tree[g] as usize];
         rests(a) && rests(b)
+    }
+
+    /// Those who just fell asleep were looked at once more, at the place where they lie now. Put away what they touch
+    /// of other sleepers and of what never moves: these contacts hold until they wake.
+    fn settle_in(&mut self, contacts: &mut Vec<Contact>, model: &Model) {
+        let (asleep, tree) = (&self.asleep, &self.geom_tree);
+        let lies = |c: &Contact| [c.geom_a, c.geom_b].iter().all(|&g| tree[g] == NONE || asleep[tree[g] as usize]);
+        self.contacts.extend(contacts.iter().filter(|c| lies(c)));
+        contacts.retain(|c| !lies(c));
+        self.settled.copy_from_slice(&self.asleep);
+        self.settling = false;
+        self.weigh(model);
     }
 
     /// Nobody sleeps, and nothing is known of what sleepers touched.
     fn forget(&mut self) {
         self.asleep.fill(false);
+        self.settled.fill(false);
         self.slow.fill(0);
         self.fresh.fill(false);
         (self.any, self.settling) = (false, false);
@@ -426,7 +442,7 @@ impl Sleep {
             to.sort_by_key(|c| (c.geom_a, c.geom_b));
         }
         for t in (0..woken.len()).filter(|&t| woken[t]) {
-            (self.asleep[t], self.slow[t], self.fresh[t]) = (false, 0, false);
+            (self.asleep[t], self.settled[t], self.slow[t], self.fresh[t]) = (false, false, 0, false);
         }
         self.any = self.asleep.contains(&true);
     }
@@ -1400,20 +1416,16 @@ impl Sim {
         if !self.sleep.any {
             return;
         }
+        if self.sleep.settling {
+            let model = self.shared_model();
+            self.sleep.settle_in(&mut self.contacts, model);
+        }
         // What touches a sleeper wakes it and all that lie with it. The contacts that they have among each other
         // were not looked for, so look again.
         while self.sleep.touched(&self.contacts) {
             self.sleep.wake(&mut self.old_contacts);
             self.sleep.weigh(&self.model);
             self.find_contacts();
-        }
-        // Those who just fell asleep keep their contacts for the day they wake up.
-        if self.sleep.settling {
-            let mut kept = std::mem::take(&mut self.sleep.contacts);
-            kept.extend(self.old_contacts.iter().filter(|c| self.sleep.dozes(c.geom_a, c.geom_b)));
-            self.sleep.contacts = kept;
-            self.sleep.settling = false;
-            self.sleep.weigh(&self.model);
         }
     }
 
@@ -1766,6 +1778,19 @@ impl Sim {
         }
     }
 
+    /// Where a loose body is at the end of the step if nothing stops it. A sleeper stays where it is: the speed that
+    /// gravity has given it in this step is taken away again unless it wakes.
+    fn lands(&self, k: usize) -> Landed {
+        let model = &*self.model;
+        let (spin, j) = (&model.spins[k], &model.joints[model.spins[k].joint]);
+        if !(self.sleep.any && self.sleep.asleep[model.dof_tree[j.vadr] as usize]) {
+            return self.tree.landed(model, k);
+        }
+        let q = &self.tree.q[j.qadr..j.qadr + 7];
+        let pose = Pose { p: v3(q[0], q[1], q[2]), q: Quat { w: q[3], v: v3(q[4], q[5], q[6]) } };
+        Landed { pose, v: Sv::default(), from: pose.apply(spin.com), way: V3::ZERO }
+    }
+
     /// Pose of a geom at the start of the step, from the coordinates of its body if that is free.
     fn geom_at_start(&self, g: usize) -> Pose {
         let model = &*self.model;
@@ -1923,11 +1948,13 @@ impl Sim {
             }
             self.again = true;
             self.add_found();
-            // A fast body reached a sleeper from further away than `detect` looks. The sleeper has not moved, so
-            // the contacts it slept with are still right: they are solved again with the others.
+            // A fast body reached a sleeper from further away than `detect` looks. The contacts that the sleeper
+            // was put away with were found where it lies: they are solved again with the others.
             if self.sleep.any && self.sleep.touched(&self.contacts) {
                 self.sleep.wake(&mut self.contacts);
                 self.sleep.weigh(model);
+                // What was kept as the best so far had them asleep, without the contacts that hold them.
+                (self.best.sunk, last) = (f64::INFINITY, f64::INFINITY);
             }
             self.tree.v.copy_from_slice(&self.start.0);
             self.tree.free_w.copy_from_slice(&self.start.1);
@@ -1947,7 +1974,7 @@ impl Sim {
         self.find_ways();
         self.look = self.look.wrapping_add(1);
         for &(_, k, _) in &model.flying {
-            self.landed[k] = (self.look, self.tree.landed(model, k));
+            self.landed[k] = (self.look, self.lands(k));
         }
         let mut hits = std::mem::take(&mut self.hits);
         let mut parts = vec![1.0f64; model.spins.len()];
@@ -2049,7 +2076,7 @@ impl Sim {
             hits.iter().fold(0.0f64, |deep, h| deep.max(-h.gap))
         };
         if self.landed[k].0 != self.look {
-            self.landed[k] = (self.look, self.tree.landed(model, k));
+            self.landed[k] = (self.look, self.lands(k));
         }
         let end = self.landed[k].1;
         let there = end.pose * local;
@@ -2289,10 +2316,10 @@ impl Sim {
         let start = [a, b].map(|g| self.geom_at_start(g));
         let end = [a, b].map(|g| match model.geom_flight[g] {
             Some((k, local)) => {
-                let to = &mut self.landed[k];
-                if to.0 != look {
-                    *to = (look, self.tree.landed(model, k));
+                if self.landed[k].0 != look {
+                    self.landed[k] = (look, self.lands(k));
                 }
+                let to = &self.landed[k];
                 Landed { pose: to.1.pose * local, ..to.1 }
             }
             None => {

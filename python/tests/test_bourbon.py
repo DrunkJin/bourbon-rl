@@ -1831,6 +1831,30 @@ def test_a_fast_ball_wakes_the_sleeper_that_it_reaches_within_a_step(substeps, n
     assert np.array_equal(four[:, 3], asleep[:, 0]) and np.array_equal(four[:, 4], asleep[:, 0])
 
 
+def test_a_ball_that_falls_on_a_sleeper_does_not_sink_into_it():
+    # The sleeper does not fall by the speed that gravity gives it within a step: with long steps that was 4 mm.
+    def deepest(sleep, gap):
+        w = bb.World(dt=.02, sleep=sleep)
+        w.body("low", at=(0, 0, .1), free=True).sphere(.1, mass=1)
+        w.body("high", at=(0, 0, .3 + gap), free=True).sphere(.1, mass=1)
+        s = bb.Sim(w, 1, 1)
+        hold = np.zeros((1, s.nb, 6))
+        hold[0, 2, 2] = 9.81  # Held, until the lower one sleeps.
+        s.push(hold)
+        for _ in range(40):
+            s.step()
+        assert not s.read("v")[0, :6].any()
+        s.push(0 * hold)
+        deep = 0
+        for _ in range(30):
+            s.step()
+            x = s.read("position")[0]
+            deep = max(deep, .2 - np.linalg.norm(x[2] - x[1]))
+        return deep
+    for gap in np.linspace(.04, .07, 31):
+        assert deepest(True, gap) < deepest(False, gap) + 1e-5, gap
+
+
 def test_sleep_gives_the_same_bits_alone_and_in_groups():
     def heap(sleep):
         w, r = bb.World(dt=.004, sleep=sleep), np.random.default_rng(3)
@@ -1923,7 +1947,12 @@ def test_sleep_takes_true_false_or_a_speed():
     w.body("off", at=(3, 0, 0), free=True).sphere(.01, at=(1, 0, 0), mass=1)
     s = bb.Sim(w, 1, 1)
     q, v = s.read("q"), s.read("v")
-    v[0, 5], v[0, 11] = 100, 5e-4  # The ball of the second one goes around at 0.5 mm/s.
+    v[0, 5], v[0, 11] = 100, 5e-3  # The ball of the second one goes around at 5 mm/s, far from its origin.
+    s.write([True], q, v)
+    for _ in range(300):
+        s.step()
+    assert s.read("v")[0, 5] == pytest.approx(100) and s.read("v")[0, 11] == pytest.approx(5e-3)
+    v[0, 11] = 5e-4  # At 0.5 mm/s it is still.
     s.write([True], q, v)
     for _ in range(300):
         s.step()

@@ -298,18 +298,18 @@ pub unsafe extern "C" fn rl_model_options(
         if !(dt > 0.0 && dt <= 0.1) {
             return Err(format!("dt must be between 0 and 0.1 seconds, got {dt}"));
         }
-        m.dt = dt;
-        m.gravity = vec3(gravity, m.gravity)?;
+        // Nothing is changed before all of it is known to be right.
+        let gravity = vec3(gravity, m.gravity)?;
         let integrator = match integrator {
             0 => Integrator::SemiImplicit,
             1 if m.sleep_speed > 0.0 => return Err("bodies can only sleep with the default integrator, not with rk4".to_string()),
             1 => Integrator::Rk4,
             other => return Err(format!("unknown integrator {other}")),
         };
-        m.integrator = integrator;
         if solver_iterations > 100_000 {
             return Err(format!("solver_iterations must be at most 100000, got {solver_iterations}"));
         }
+        (m.dt, m.gravity, m.integrator) = (dt, gravity, integrator);
         m.solver_iterations = solver_iterations.max(1);
         m.self_collision = self_collision != 0;
         Ok(())
